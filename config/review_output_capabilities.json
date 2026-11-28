@@ -1,0 +1,106 @@
+{
+  "version": "review_output_capabilities_v1",
+  "schema_hash": "5a6fd271c03a2abf3a19904854076affa52e06380f5c6abad3c1349f9f36ec62",
+  "synthetic_only": true,
+  "document_content_sent": false,
+  "entries": [
+    {
+      "base_url": "https://43.143.151.41:3000/v1",
+      "model": "Qwen",
+      "protocol": "chat_completions",
+      "stream_responses": true,
+      "thinking_mode": null,
+      "schema_hash": "0bab0a82eb9572c9aaeea69c3a4376a19704105b14ce94268ab2abc245991d0f",
+      "strict_supported": true,
+      "verification": "strict_schema_observed",
+      "probe_files": ["result.json"],
+      "source_report_directory": "outputs/missing_votes_qwen_schema_probe_20261110",
+      "verified_at": "2026-11-10T16:19:01+08:00",
+      "negative_control": "conflicting unexpected top-level field rejected in favor of the actual V8 schema",
+      "semantic_review_approval": false
+    },
+    {
+      "base_url": "https://43.143.151.41:3000/v1",
+      "model": "Qwen",
+      "protocol": "chat_completions",
+      "stream_responses": false,
+      "thinking_mode": null,
+      "schema_hash": "5a6fd271c03a2abf3a19904854076affa52e06380f5c6abad3c1349f9f36ec62",
+      "strict_supported": true,
+      "verification": "strict_schema_observed",
+      "fallback_review_contract_passed": null,
+      "probe_files": [
+        "smoke_judge_a.json",
+        "nonce_confirmation_judge_a.json",
+        "actual_review_schema_judge_a.json"
+      ],
+      "verified_at": "2026-11-04T10:04:37.997072+00:00"
+    },
+    {
+      "base_url": "https://43.143.151.41:3000/v1",
+      "model": "Qwen",
+      "protocol": "chat_completions",
+      "stream_responses": true,
+      "thinking_mode": null,
+      "schema_hash": "5a6fd271c03a2abf3a19904854076affa52e06380f5c6abad3c1349f9f36ec62",
+      "strict_supported": true,
+      "verification": "strict_schema_observed",
+      "fallback_review_contract_passed": null,
+      "probe_files": [
+        "large_review_stream.json",
+        "long_review_stream.json"
+      ],
+      "source_report_directory": "outputs/qwen_gateway_probe_20261105",
+      "verified_at": "2026-11-05T07:19:43.000996+00:00"
+    },
+    {
+      "base_url": "https://43.143.151.41:3000/v1",
+      "model": "Gemma",
+      "protocol": "chat_completions",
+      "stream_responses": true,
+      "thinking_mode": null,
+      "schema_hash": "5a6fd271c03a2abf3a19904854076affa52e06380f5c6abad3c1349f9f36ec62",
+      "strict_supported": false,
+      "verification": "schema_ignored",
+      "fallback_review_contract_passed": true,
+      "probe_files": [
+        "smoke_judge_b.json",
+        "fixed_template_fallback_judge_b.json"
+      ],
+      "verified_at": "2026-11-04T10:04:53.804123+00:00"
+    },
+    {
+      "base_url": "https://api.deepseek.com",
+      "model": "deepseek-flash",
+      "protocol": "chat_completions",
+      "stream_responses": false,
+      "thinking_mode": "disabled",
+      "schema_hash": "5a6fd271c03a2abf3a19904854076affa52e06380f5c6abad3c1349f9f36ec62",
+      "strict_supported": false,
+      "verification": "schema_rejected",
+      "fallback_review_contract_passed": true,
+      "probe_files": [
+        "smoke_judge_c.json",
+        "fixed_template_fallback_judge_c.json"
+      ],
+      "verified_at": "2026-11-04T10:04:31.703673+00:00"
+    },
+    {
+      "base_url": "https://43.143.151.41:3000/v1",
+      "model": "Qwen",
+      "stream_responses": true,
+      "thinking_mode": null,
+      "schema_hash": "d5b695a3c0496ba28ea0caad63a3901972a391597df7326ff3cfb906148d52fa",
+      "verified_at": "2026-11-06T07:37:04.171590+00:00",
+      "protocol": "chat_completions",
+      "strict_supported": true,
+      "verification": "strict_schema_observed",
+      "fallback_review_contract_passed": null,
+      "probe_files": [
+        "qwen_v7_schema_probe.json"
+      ],
+      "source_report_directory": "outputs/review_four_axes_20261106"
+    }
+  ],
+  "source_report_directory": "outputs/review_output_structure_20261104"
+}
