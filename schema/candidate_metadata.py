@@ -1,4 +1,4 @@
-"""Exact metadata binding before a candidate revision is frozen for review."""
+"""Resolve extraction hints and exact names before freezing review metadata."""
 from copy import deepcopy
 
 from ontologyBuild.ontology_adapter import iter_classes, normalize_name
@@ -21,7 +21,7 @@ def unique_class_id(classes, value):
 
 
 def bind_metadata(candidate, ontology, *, extraction_hints=None):
-    """Bind only declared unique names; neither signatures nor similarity prove types.
+    """Bind legal extraction hints or unique names; neither is semantic approval.
 
     This returns a copy and must be called before persisting the revision. It does
     not approve semantics, change source expressions, or grant graph admission.
@@ -29,14 +29,20 @@ def bind_metadata(candidate, ontology, *, extraction_hints=None):
     result = deepcopy(candidate)
     triple = result['triple']
     registry = RelationRegistry(ontology)
+    hints = extraction_hints or {}
     if not triple.get('relation_id'):
-        resolved = registry.resolve_references(triple.get('surface_relation'), triple.get('relation_label'))
+        hint = hints.get('relation_id_candidate')
+        resolved = ({'relation_id': hint} if isinstance(hint, str) and hint in registry.properties else
+                    registry.resolve_references(hint) if isinstance(hint, str) and hint.strip() else {'relation_id': None})
+        source = 'extraction_relation_hint'
+        if not resolved.get('relation_id'):
+            resolved = registry.resolve_references(triple.get('surface_relation'), triple.get('relation_label'))
+            source = 'unique_alias_auto_bind'
         if resolved.get('relation_id'):
             triple.update(relation_id=resolved['relation_id'],
                           relation_label=registry.properties[resolved['relation_id']].get('label'),
-                          relation_mapping_source='unique_alias_auto_bind', mapping_status='pending_semantic_review')
+                          relation_mapping_source=source, mapping_status='pending_semantic_review')
     classes = {str(item['id']): item for item in iter_classes(ontology)}
-    hints = extraction_hints or {}
     for side in ('head', 'tail'):
         if side == 'tail' and triple.get('tail_kind', 'entity') != 'entity':
             triple['tail_type'] = None

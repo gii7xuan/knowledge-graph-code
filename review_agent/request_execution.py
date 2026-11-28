@@ -136,6 +136,11 @@ def judge_typed(voter, proposal, repository, *, task_type, binding, invoke, vali
 
 def durable_attempt(repository, key, owner, binding, voter, proposal, feedback, timeout, invoke, *, task_type='triple_review'):
     from .llm_clients import OpenAICompatibleClient
+    if task_type == 'triple_review':
+        exhausted = repository.review_timeout_failures(key)
+        if exhausted >= 2:
+            return {**binding, 'response_status': 'timeout', 'error_code': 'REQUEST_TIMEOUT_RETRIES_EXHAUSTED',
+                    'retryable': False, 'actual_calls': 0, 'error': 'one timeout retry already exhausted'}
     started=time.monotonic()
     skey=service_key(voter)
     paused=repository.service_pause(skey)
@@ -173,6 +178,7 @@ def durable_attempt(repository, key, owner, binding, voter, proposal, feedback, 
         repository.finish_request_attempt(attempt_id,owner,result)
         return result
     client=voter['client']
+    process = None
     if isinstance(client,OpenAICompatibleClient):
         # Independent OS process survives termination of the candidate process.
         # Credentials travel only through an anonymous pipe, not argv or the DB.
@@ -213,14 +219,40 @@ def durable_attempt(repository, key, owner, binding, voter, proposal, feedback, 
                 pass
         deadline=time.time()+max(0.,timeout-(time.monotonic()-started))
         threading.Thread(target=run,daemon=True,name='durable-mock-request').start()
+    def timeout_result():
+        stopped = False
+        if process is not None and task_type == 'triple_review':
+            try:
+                if process.poll() is None:
+                    process.terminate()
+                    try: process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=2)
+                stopped = process.poll() is not None
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        latest = repository.request_attempt(attempt_id)
+        if latest['state'] in {'completed', 'failed', 'not_sent'}:
+            return latest['result']
+        previous = latest.get('result') or {}
+        result = {**previous, **binding, 'response_status': 'timeout', 'verdict': None,
+            'previous_timeout_classification': {field: previous.get(field) for field in ('error_code', 'outcome_unknown', 'retryable')},
+            'retryable': stopped, 'outcome_unknown': not stopped,
+            'remote_outcome_unknown': True, 'worker_terminated': stopped,
+            'error_code': 'REQUEST_TIMEOUT_RETRYABLE' if stopped else 'HARD_REQUEST_TIMEOUT',
+            'error': 'local request worker stopped; bounded retry permitted; remote execution remains unconfirmed' if stopped
+                     else 'caller deadline reached; local request termination unconfirmed',
+            'attempt_id': attempt_id, 'request_key': key, 'latency_ms': int((time.monotonic()-started)*1000)}
+        repository.finish_request_attempt(attempt_id, owner, result)
+        latest = repository.request_attempt(attempt_id)
+        return latest['result'] or result
     while time.monotonic()-started < timeout:
         row=repository.request_attempt(attempt_id)
         if row['state'] in {'completed','failed','not_sent'} or row['state']=='unknown' and row.get('result'):
+            if (row['state'] == 'unknown' and process is not None and task_type == 'triple_review'
+                    and (row['result'].get('response_status') == 'timeout' or row['result'].get('error_code') == 'GATEWAY_REQUEST_OUTCOME_UNKNOWN')):
+                return timeout_result()
             return row['result']
         time.sleep(min(.025,max(.001,timeout-(time.monotonic()-started))))
-    result={**binding,'response_status':'timeout','verdict':None,'retryable':False,'outcome_unknown':True,
-        'error_code':'HARD_REQUEST_TIMEOUT','error':'caller wait deadline reached; original request may complete later',
-        'attempt_id':attempt_id,'request_key':key,'latency_ms':int((time.monotonic()-started)*1000)}
-    repository.finish_request_attempt(attempt_id,owner,result)
-    latest=repository.request_attempt(attempt_id)
-    return latest['result'] if latest['state'] in {'completed','failed'} else result
+    return timeout_result()

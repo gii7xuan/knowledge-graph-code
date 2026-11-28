@@ -182,6 +182,8 @@ def prepare(guard, candidate, bundle, context, context_policy, policy, lookup=No
         room = max(0, context_policy['limits']['max_properties'] - len(desired))
         desired |= {identity for _, identity in ranked[:min(room, context_policy['limits']['top_k_properties'])]}
         class_ids = {identity for e in entities.values() for identity in e['type_candidate_ids']}
+        class_ids.update(identity for entity in entities.values()
+                         for identity in _class_matches(guard.classes, entity['assigned_type']))
         expanded = {**lookup, 'retrieval_property_ids': sorted(desired),
                     'retrieval_class_ids': sorted(set(lookup.get('retrieval_class_ids', [])) | class_ids)}
         try:
@@ -240,6 +242,11 @@ def prepare(guard, candidate, bundle, context, context_policy, policy, lookup=No
             proposal_blockers.append(side+':source_grounded_type_material_missing')
     if not viable:proposal_blockers.append('no_joint_source_grounded_endpoint_mapping')
     repairable = []
+    repairable_fields = {'formal_relation_id_unassigned', 'relation_mapping_ambiguous',
+                         'endpoint_type_unassigned_or_ambiguous', 'endpoint_type_not_retrieved'}
+    if modern and not triple.get('relation_id') and rows and any(not row['missing_information'] for row in rows) and not excluded:
+        if all(set(blocker['fields']) <= repairable_fields for blocker in blockers):
+            repairable.append('ONTOLOGY_MAPPING_REPAIRABLE')
     if triple.get('tail_kind') in {'event','proposition'}:
         proposal_blockers.append('bound_property_signatures_cannot_represent_event_or_proposition')
         if modern:

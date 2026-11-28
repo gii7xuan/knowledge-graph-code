@@ -118,7 +118,11 @@ def validate_admission(candidate, decision, ontology_release, source_snapshot, e
         policy=(decision.get('admission_policy') or {}).get('scope_policy') or DEFAULT_POLICY
         scopes={a.get('knowledge_scope') for a in assessments if a.get('role')=='support'}
         expressions={a.get('expression_status') for a in assessments if a.get('role')=='support'}
-        if not scopes or None in scopes or 'unresolved' in scopes or len(scopes)!=1:
+        action_scope = (decision.get('consensus') or {}).get('review_axes', {}).get('scope', {})
+        same_include_action = (bool((decision.get('admission_policy') or {}).get('tiered_routing'))
+            and bool(scopes) and scopes <= {'general', 'conditional'}
+            and action_scope.get('status') == 'include' and action_scope.get('classification_confirmed'))
+        if not scopes or None in scopes or 'unresolved' in scopes or len(scopes)!=1 and not same_include_action:
             reasons.append('KNOWLEDGE_SCOPE_CONFIRMATION_REQUIRED')
         if scopes & set(policy.get('excluded_scopes',[])): reasons.append('EXCLUDED_BY_SCOPE')
         if expressions!={'faithful'}: reasons.append('FAITHFUL_EXPRESSION_CONFIRMATION_REQUIRED')

@@ -185,10 +185,20 @@ def aggregate_tiered_axes(votes, proposal, consensus):
               'contradicted' if not hard and not supported and quorum(contradicted, min(2, required), min(2, families)) else 'unresolved')
     findings = [dict(f, voter_id=v['voter_id']) for v in votes for f in v.get('expression_findings', [])]
     responded = len(votes) >= min(2, required)
-    expression = ('semantic_revision' if responded and agreeing('expression', 'semantic_revision') else
-                  'lossless_normalization' if responded and agreeing('expression', 'lossless_normalization') else
-                  'standard' if quorum(agreeing('expression', 'standard')) and not agreeing('expression', 'unresolved')
-                  and consensus.get('expression_complete', True) else 'unresolved')
+    standard_votes = agreeing('expression', 'standard')
+    semantic_votes = agreeing('expression', 'semantic_revision')
+    normalization_votes = agreeing('expression', 'lossless_normalization')
+    standard_quorum = quorum(standard_votes)
+    revision_quorum = quorum(semantic_votes, min(2, required), min(2, families))
+    normalization_quorum = quorum(normalization_votes, min(2, required), min(2, families))
+    if standard_quorum and not revision_quorum and consensus.get('expression_complete', True):
+        expression = 'standard'
+    elif responded and semantic_votes and (revision_quorum or not standard_quorum):
+        expression = 'semantic_revision'
+    elif responded and normalization_votes and (normalization_quorum or not standard_quorum):
+        expression = 'lossless_normalization'
+    else:
+        expression = 'unresolved'
     guard = proposal.get('ontology_check') or {}
     valid_mapping = agreeing('mapping', 'valid')
     opposing_mapping = agreeing('mapping', 'conflict')
@@ -202,19 +212,22 @@ def aggregate_tiered_axes(votes, proposal, consensus):
         if not preparation['judgment_ready']:
             mapping = 'context_incomplete'
     policy = proposal.get('review_scope_policy') or DEFAULT_POLICY
-    groups = {}
+    include_votes, exclude_votes = [], []
+    excluded_set = set(policy.get('excluded_scopes', []))
     for vote in votes:
         category = vote.get('knowledge_scope') or opinion(vote, 'scope').get('knowledge_scope')
-        if category and category != 'unresolved':
-            groups.setdefault(category, []).append(vote)
+        if category in policy.get('categories', {}) and category != 'unresolved':
+            (exclude_votes if category in excluded_set else include_votes).append((category, vote))
+    def pick_category(pairs, prefer_conditional=False):
+        from collections import Counter
+        counts = Counter(category for category, _ in pairs)
+        return min(counts, key=lambda category: (-counts[category],
+            0 if prefer_conditional and category == 'conditional' else 1, category))
     scope, confirmed = 'unresolved', False
-    if len(groups) == 1:
-        category, items = next(iter(groups.items()))
-        excluded = category in policy.get('excluded_scopes', [])
-        confirmed = quorum(items, min(2, required) if excluded else required,
-                           min(2, families) if excluded else families)
-        if confirmed:
-            scope = category
+    if include_votes and not exclude_votes and quorum([v for _, v in include_votes]):
+        scope, confirmed = pick_category(include_votes, True), True
+    elif exclude_votes and not include_votes and quorum([v for _, v in exclude_votes], min(2, required), min(2, families)):
+        scope, confirmed = pick_category(exclude_votes), True
     return {'version': VERSION, 'source': {'status': source,
                 'core_relation_status': consensus.get('core_source_support_result'),
                 'evidence_ids': sorted({eid for v in votes for key in ('supporting_evidence_ids', 'counter_evidence_ids') for eid in v.get(key, [])})},

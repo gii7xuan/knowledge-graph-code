@@ -57,6 +57,42 @@ class RequestRepository:
             except (ValueError,KeyError): continue
             connection.execute('INSERT OR IGNORE INTO validation_request_families VALUES(?,?)',(row['request_key'],semantic))
 
+    def review_timeout_failures(self, request_key):
+        """Timeout retry limits span equivalent keys and fresh audit namespaces."""
+        with self.connect() as connection:
+            return connection.execute("""SELECT COUNT(*) FROM request_attempts a
+                WHERE json_extract(a.metadata_json,'$.task_type')='triple_review'
+                AND json_extract(a.result_json,'$.error_code') IN ('REQUEST_TIMEOUT_RETRYABLE','REQUEST_TIMEOUT_EXPIRED')
+                AND (a.request_key=? OR a.request_key IN (
+                    SELECT f.request_key FROM validation_request_families f
+                    JOIN validation_request_families matched ON matched.semantic_key=f.semantic_key
+                    WHERE matched.request_key=?))""", (request_key, request_key)).fetchone()[0]
+
+    def expire_review_timeouts(self, connection, *, grace_seconds=180):
+        """Fence aged review timeouts before allowing a new reservation.
+
+        Preserve the old remote uncertainty as provenance. This is an explicit
+        bounded timeout retry policy, not evidence that a provider never ran.
+        """
+        cutoff = time.time() - max(0, grace_seconds)
+        rows = connection.execute("SELECT * FROM request_attempts WHERE state='unknown' AND deadline_at<?", (cutoff,)).fetchall()
+        for row in rows:
+            metadata = json.loads(row['metadata_json'])
+            vote = json.loads(row['result_json'] or '{}')
+            if metadata.get('task_type') != 'triple_review' or vote.get('error_code') not in {
+                    'HARD_REQUEST_TIMEOUT', 'GATEWAY_REQUEST_OUTCOME_UNKNOWN'}:
+                continue
+            original = {key: vote.get(key) for key in ('error_code', 'retryable', 'outcome_unknown')}
+            vote.update(error_code='REQUEST_TIMEOUT_EXPIRED', retryable=True, outcome_unknown=False,
+                        remote_outcome_unknown=True, previous_classification=original)
+            connection.execute("UPDATE request_attempts SET state='timed_out_expired',result_json=? WHERE attempt_id=? AND state='unknown'",
+                               (canonical_json(vote), row['attempt_id']))
+            connection.execute("UPDATE validation_requests SET status='failed',vote_json=?,updated_at=? WHERE request_key=? AND owner=? AND status='unknown'",
+                               (canonical_json(vote), str(time.time()), row['request_key'], row['owner_token']))
+            connection.execute('INSERT INTO request_attempt_events VALUES(?,?,?,?,?)',
+                (uuid4().hex, row['attempt_id'], 'timed_out_expired', time.time(), canonical_json({'grace_seconds': grace_seconds,
+                    'late_write_fenced': True, 'remote_outcome_unknown': True})))
+
     def begin_request_attempt(self, key, owner, timeout, metadata, recovery_reason=None):
         from .repository import ConflictError
         attempt_id = 'attempt_' + uuid4().hex
@@ -108,7 +144,7 @@ class RequestRepository:
             row = c.execute('SELECT * FROM request_attempts WHERE attempt_id=?', (attempt_id,)).fetchone()
             if not row or row['owner_token'] != owner:
                 raise ConflictError('attempt owner changed')
-            if row['state'] in {'completed','failed','not_sent'}:
+            if row['state'] in {'completed','failed','not_sent','timed_out_expired'}:
                 return False  # A waiting caller cannot replace a committed late result with timeout.
             metadata = json.loads(row['metadata_json'])
             correction=(metadata.get('feedback') or {}).get('correction_id')

@@ -106,6 +106,11 @@ def extract_source_scope(scope, *, index, ontology, llm_client, model, settings=
                 raise
             if not isinstance(payload, dict) or not isinstance(payload.get("triplets"), list):
                 raise ValueError("invalid extraction response contract")
+            if record['finish_reason'] != 'length':
+                from review_agent.schema_validation import schema_errors
+                errors = schema_errors(payload, RESPONSE_SCHEMA)
+                if errors:
+                    raise ValueError('invalid extraction response contract: ' + '; '.join(map(str, errors[:6])))
             coverage = payload.get("coverage_status", "unknown")
             if coverage not in {"complete_for_supplied_scope", "partial", "truncated", "unknown"}:
                 coverage = "unknown"

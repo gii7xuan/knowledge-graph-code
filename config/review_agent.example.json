@@ -70,8 +70,8 @@
     {"id": "judge_b", "model_env": "KG_JUDGE_B_MODEL", "family_env": "KG_JUDGE_B_FAMILY", "api_key_env": "KG_JUDGE_B_API_KEY", "base_url_env": "KG_JUDGE_B_BASE_URL"},
     {"id": "judge_c", "model_env": "KG_JUDGE_C_MODEL", "family_env": "KG_JUDGE_C_FAMILY", "api_key_env": "KG_JUDGE_C_API_KEY", "base_url_env": "KG_JUDGE_C_BASE_URL"}
   ],
-  "consensus": {"version": "committee_qwen_gemma_deepseek_v1", "committee_size": 3, "required_votes": 3, "minimum_distinct_families": 3, "weighted_quorum_enabled": false, "max_rounds": 2},
-  "budget": {"max_planner_steps": 6, "max_validation_rounds": 2, "max_tool_calls": 8, "max_llm_calls_per_candidate": 24, "max_total_tokens": 64000, "max_evidence_items": 12, "max_evidence_chars": 12000, "per_call_timeout_seconds": 45, "total_timeout_seconds": 240, "max_retries_per_request": 1, "max_parallel_validators": 3, "max_parallel_candidates": 2},
+  "consensus": {"version": "committee_qwen_gemma_deepseek_v2", "committee_size": 3, "required_votes": 2, "minimum_distinct_families": 2, "weighted_quorum_enabled": false, "max_rounds": 2},
+  "budget": {"max_planner_steps": 6, "max_validation_rounds": 2, "max_tool_calls": 8, "max_llm_calls_per_candidate": 24, "max_total_tokens": 64000, "max_evidence_items": 12, "max_evidence_chars": 12000, "per_call_timeout_seconds": 90, "total_timeout_seconds": 360, "max_retries_per_request": 1, "max_parallel_validators": 3, "max_parallel_candidates": 2},
   "calibration": {"enabled": true, "feature_schema_version": "review_features_v3", "model_path": "confidence/calibrator.joblib", "policy_path": "confidence/risk_policy.json", "target_precision": 0.95, "min_policy_selected": 100},
   "routing": {"auto_routing_enabled": true, "auto_accept_enabled": true, "auto_revise_enabled": true, "semantic_auto_reject_enabled": true, "allow_contradicted_reject_without_threshold": true, "cold_start_fallback_enabled": true, "max_auto_revisions": 1, "knowledge_value_min_score": 0.6, "knowledge_value_reject_max_score": 0.35, "random_audit_fraction": 0.05},
   "memory": {"enabled": true, "max_positive_cases": 3, "max_negative_cases": 3, "snapshot_policy": "freeze_per_audit"},

@@ -6,7 +6,7 @@ rule buckets are ordinal evidence assessments, never invented probabilities.
 from copy import deepcopy
 import math
 
-VERSION = 'tiered_routing_v5'
+VERSION = 'tiered_routing_v7'
 REPAIRABLE_REASONS = frozenset({
     'CONDITION_MISSING', 'QUALIFIER_MISMATCH', 'DIRECTION_MISMATCH',
     'EXPRESSION_REVISION_NEEDED', 'QUALIFIER_INCOMPLETE',
@@ -119,6 +119,7 @@ def classify_axes(axes, *, complete=True, guard=None):
     global_blocks, admission, repairs, actions = [], [], [], []
     source, expression, mapping, scope = (statuses[k] for k in ('source', 'expression', 'mapping', 'scope'))
     preparation = (axes.get('mapping') or {}).get('preflight') or {}
+    mapping_repair = 'ONTOLOGY_MAPPING_REPAIRABLE' in preparation.get('repairable_reason_codes', [])
     endpoint_repair = ('PROPOSITION_ENDPOINT_REQUIRES_REVISION' in preparation.get('repairable_reason_codes', [])
                        and any(not row.get('missing_information') for row in preparation.get('relation_candidates', []))
                        and not guard.get('ontology_definition_missing'))
@@ -148,7 +149,7 @@ def classify_axes(axes, *, complete=True, guard=None):
     if mapping != 'valid' and scope != 'exclude':
         if endpoint_repair:
             pass  # Endpoint decomposition is reviewed before a new mapping.
-        elif guard.get('relation_known') and not guard.get('type_unknown') and not guard.get('ontology_definition_missing'):
+        elif mapping_repair or guard.get('relation_known') and not guard.get('type_unknown') and not guard.get('ontology_definition_missing'):
             repairs.append('ONTOLOGY_MAPPING_REPAIRABLE')
         else:
             global_blocks.append('ONTOLOGY_DEFINITION_MISSING')
@@ -157,6 +158,7 @@ def classify_axes(axes, *, complete=True, guard=None):
             'axes_repairable': sorted(set(repairs)), 'axes_definitive_reject': scope == 'exclude',
             'axes_contradicted': source == 'contradicted',
             'endpoint_revision_required': endpoint_repair,
+            'mapping_material_repairable': mapping_repair,
             'ready_for_admission': all(statuses[k] == v for k, v in
                 zip(('source', 'expression', 'mapping', 'scope'), ('supported', 'standard', 'valid', 'include')))
                 and complete, 'pending_actions': sorted(set(actions + [x.lower() for x in global_blocks])),
@@ -179,7 +181,7 @@ def routing_global_blockers(guard, evidence, consensus, axes, gaps=None):
     if consensus.get('responded_votes', 0) < min(2, int(consensus.get('required_votes') or 3)):
         blockers.append('INSUFFICIENT_RESPONSES')
     blockers.extend(axes.get('axes_global_blocking') or [])
-    if (guard.get('type_unknown') and not axes.get('endpoint_revision_required')) or guard.get('ontology_definition_missing'):
+    if (guard.get('type_unknown') and not (axes.get('endpoint_revision_required') or axes.get('mapping_material_repairable'))) or guard.get('ontology_definition_missing'):
         blockers.append('ONTOLOGY_DEFINITION_MISSING')
     return blockers
 

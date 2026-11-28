@@ -285,7 +285,14 @@ def aggregate_votes(
         result_payload['source_support_consensus']['support_votes'] = len(result_payload['source_support_consensus']['support_voter_ids'])
         result_payload['source_support_consensus']['contradiction_voter_ids'] = [v['voter_id'] for v in eligible if v['review_axes']['source']['status'] == 'contradicted']
         result_payload['source_support_consensus']['contradiction_votes'] = len(result_payload['source_support_consensus']['contradiction_voter_ids'])
-        ready = (result_payload['admission_consensus']['result'] == 'accept_consensus' and
+        tiered = bool((proposal.get('admission_policy') or {}).get('tiered_routing'))
+        if tiered:
+            result_payload['knowledge_scope'] = axes['scope'].get('knowledge_scope', 'unresolved')
+            result_payload['scope_confirmed'] = axes['scope'].get('classification_confirmed', False)
+        admission_quorum = (bool(result_payload.get('accept_review_completed')) and not admission_blocked
+            and not unresolved_counterevidence and not unresolved_support_conflict) if tiered else (
+            result_payload['admission_consensus']['result'] == 'accept_consensus')
+        ready = (admission_quorum and
                  axes['source']['status'] == 'supported' and axes['expression']['status'] == 'standard' and
                  axes['mapping']['status'] == 'valid' and axes['scope']['status'] == 'include')
         result_payload['admission_consensus']['result'] = 'accept_consensus' if ready else 'unresolved'

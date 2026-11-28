@@ -183,6 +183,7 @@ def _judge_validator_once(voter: Mapping[str, Any], proposal: Mapping[str, Any],
         parsed = _parse_content(response.content)
     except TimeoutError as exc:
         return {**base, "response_status": "timeout", "verdict": None, "error": str(exc),
+                'timeout_recovery_candidate': True,
                 "retryable": False, "outcome_unknown": True,
                 "latency_ms": int((time.monotonic() - started) * 1000),
                 'raw_response':getattr(getattr(exc,'llm_response',None),'content',None),
@@ -207,7 +208,7 @@ def _judge_validator_once(voter: Mapping[str, Any], proposal: Mapping[str, Any],
         status = "timeout" if "timeout" in type(exc).__name__.lower() else "api_error"
         return {**base, "response_status": status, "verdict": None, "error": str(exc),
                 **api_error_fields(exc),
-                **({"retryable": False, "outcome_unknown": True} if status == "timeout" else {}),
+                **({"retryable": False, "outcome_unknown": True, 'timeout_recovery_candidate': True} if status == "timeout" else {}),
                 "latency_ms": int((time.monotonic() - started) * 1000),
                 'raw_response':getattr(getattr(exc,'llm_response',None),'content',None),
                 **response_metadata(getattr(exc,'llm_response',None)), **exception_metadata(exc)}

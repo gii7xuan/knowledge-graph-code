@@ -365,6 +365,7 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
     def claim_validation_request(self, request_key, owner, *, semantic_key=None):
         """Only a known failed request may be retried; unknown/in-flight work stays fenced."""
         with self.transaction(immediate=True) as connection:
+            self.expire_review_timeouts(connection)
             if semantic_key:
                 blocked=connection.execute("SELECT r.request_key FROM validation_requests r JOIN validation_request_families f ON f.request_key=r.request_key WHERE f.semantic_key=? AND r.request_key<>? AND r.status IN ('running','unknown') LIMIT 1",(semantic_key,request_key)).fetchone()
                 if blocked:

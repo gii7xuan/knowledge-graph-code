@@ -5,15 +5,21 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.dont_write_bytecode = True
 import json
+import argparse
+import os
 import random
 import secrets
 import sqlite3
-import threading
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('directory', nargs='?', type=Path)
+    parser.add_argument('--sample-from', type=Path, help='Re-review the fixed IDs from an earlier sample in a fresh database')
+    args = parser.parse_args()
+    os.environ.setdefault('PYTHONDONTWRITEBYTECODE', '1')
     from review_agent.service import load_config
     from review_agent.repository import ReviewRepository
     from review_agent.cli import _configured_validators
@@ -24,10 +30,12 @@ def main():
     from document.hierarchy_index import load_document_index
     from confidence.calibrator import load_calibrator
     from confidence.risk_policy import load_policy
-    directory = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / 'review_logs' / ('random_review5_' + datetime.now().strftime('%Y%m%d_%H%M%S'))
+    directory = args.directory.resolve() if args.directory else ROOT / 'review_logs' / ('random_review5_' + datetime.now().strftime('%Y%m%d_%H%M%S'))
     if not directory.is_relative_to(ROOT / 'review_logs'):
         raise ValueError('review output must remain inside review_logs')
     resume = (directory / 'sample.json').exists()
+    if resume and args.sample_from:
+        raise ValueError('re-review requires a fresh output directory')
     directory.mkdir(exist_ok=resume)
     def save(name, value):
         target = directory / name
@@ -42,7 +50,8 @@ def main():
     source = ReviewRepository(source_path)
     with sqlite3.connect(source_path.resolve().as_uri() + '?mode=ro', uri=True) as connection:
         population = sorted(row[0] for row in connection.execute('SELECT candidate_id FROM candidates'))
-    prior = json.loads((directory / 'sample.json').read_text(encoding='utf-8')) if resume else None
+    prior_path = args.sample_from if args.sample_from else directory / 'sample.json' if resume else None
+    prior = json.loads(prior_path.read_text(encoding='utf-8')) if prior_path else None
     seed = prior['seed'] if prior else secrets.randbits(64)
     selected = prior['candidate_ids'] if prior else random.Random(seed).sample(population, 5)
     repository = ReviewRepository(directory / 'review.sqlite3')
@@ -58,15 +67,11 @@ def main():
         for candidate in candidates:
             repository.add_candidate(candidate)
     save('sample.json', {'seed': seed, 'population': len(population), 'candidate_ids': selected,
-        'selection': 'uniform random without replacement; no readiness or outcome filtering',
+        'selection': 'same fixed candidates from previous review' if args.sample_from else 'uniform random without replacement; no readiness or outcome filtering',
+        'sample_from': str(args.sample_from.resolve()) if args.sample_from else None,
+        'consensus': config.get('consensus'), 'budget': config.get('budget'),
         'source_database': str(source_path), 'mode': 'shadow', 'routing': config['routing'],
         'production_written': False})
-    semaphore = threading.BoundedSemaphore(3)
-    class GatedClient:
-        def __init__(self, client): self.client = client
-        def __getattr__(self, name): return getattr(self.client, name)
-        def complete_json(self, *args, **kwargs):
-            with semaphore: return self.client.complete_json(*args, **kwargs)
     completed = []
     def audit(identity):
         try:
@@ -75,9 +80,7 @@ def main():
             document = load_document_index(manifest['document_path'], candidate.get('source_index_hash'), require_verified=True)
             release = load_release(candidate['ontology_release_path'])
             voters = _configured_validators(config)
-            for voter in voters: voter['client'] = GatedClient(voter['client'])
             planner = create_planner_client(config)
-            planner = GatedClient(planner) if planner else None
             calibration = config.get('calibration') or {}
             def asset(key):
                 value = calibration.get(key) or ('confidence/calibrator.joblib' if key == 'model_path' else 'confidence/risk_policy.json')
@@ -92,7 +95,9 @@ def main():
             return {'candidate_id': identity, 'status': 'failed', 'error': redact(type(exc).__name__ + ': ' + str(exc))}
     print(json.dumps({'directory': str(directory), 'seed': seed, 'selected': selected}), flush=True)
     save('status.json', {'status': 'running', 'selected': selected, 'completed': []})
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    # Keep the concrete provider client so durable OS request workers remain
+    # available; one candidate uses at most the three committee seats at once.
+    with ThreadPoolExecutor(max_workers=1) as pool:
         for future in as_completed([pool.submit(audit, identity) for identity in selected]):
             row = future.result()
             completed.append(row)

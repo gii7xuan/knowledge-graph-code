@@ -2,7 +2,6 @@
 
 from copy import deepcopy
 from document.snapshot import json_hash
-from schema.relation_registry import RelationRegistry
 from schema.entity_registry import local_entity_id
 from review_agent.contracts import candidate_id_for
 
@@ -10,11 +9,12 @@ CONTRACT_VERSION = "extraction_candidate_v4"
 QUALIFIER_FIELDS = ("polarity", "condition", "time_scope", "applicability", "modality", "quantifier")
 STATUS_VALUES = {"extracted", "not_stated", "unknown"}
 MODALITIES = {"asserted", "assumed", "can", "may", "must", "usually", "possible", "necessary", "unknown"}
+ABSENCE_PLACEHOLDERS = {'', 'unspecified', 'none', 'null', '无', '未提及'}
 
 ITEM_PROPERTIES = {
     "head": {"type": "string", "minLength": 1}, "surface_relation": {"type": "string", "minLength": 1},
     "tail": {"type": "string", "minLength": 1},
-    **{key: {"type": ["string", "null"]} for key in ("head_type_candidate", "tail_type_candidate", "relation_id_candidate")},
+    **{key: {"type": ["string", "null"], "minLength": 1} for key in ("head_type_candidate", "tail_type_candidate", "relation_id_candidate")},
     "schema_hint": {"type": "string", "enum": ["matched_local_schema", "needs_full_schema_lookup", "unknown"]},
     "tail_kind": {"enum": ["entity", "literal", "event", "proposition"]}, "value": {"type": ["string", "number", "boolean", "null"]},
     **{key: {"type": ["string", "null"]} for key in ("datatype", "unit", "language")},
@@ -28,7 +28,8 @@ from .semantic_context import SCHEMA as SEMANTIC_SCHEMA
 ITEM_PROPERTIES['semantic_context'] = deepcopy(SEMANTIC_SCHEMA)
 RESPONSE_SCHEMA = {"type": "object", "additionalProperties": False,
                    "properties": {"triplets": {"type": "array", "items": {"type": "object", "properties": ITEM_PROPERTIES,
-                       "required": ["head", "surface_relation", "tail", "qualifiers", "qualifier_status", "evidence_quotes"],
+                       "required": ["head", "surface_relation", "tail", "head_type_candidate", "tail_type_candidate",
+                                    "relation_id_candidate", "tail_kind", "qualifiers", "qualifier_status", "evidence_quotes"],
                        "additionalProperties": False}},
                        "coverage_status": {"enum": ["complete_for_supplied_scope", "partial", "truncated", "unknown"]}},
                    "required": ["triplets", "coverage_status"]}
@@ -47,6 +48,8 @@ def normalize_qualifiers(raw):
             value, state = None, "unknown"
         if state not in STATUS_VALUES:
             state = "unknown"
+        if state == 'not_stated' and (value is None or isinstance(value, str) and value.strip().casefold() in ABSENCE_PLACEHOLDERS):
+            value = None
         if state == "extracted" and not value or state == "not_stated" and value not in (None, "", "unspecified"):
             issues.append("INCONSISTENT_QUALIFIER_" + field.upper())
             state = "unknown"
@@ -121,14 +124,12 @@ def normalize_candidate(raw, *, index, scope, ontology, release_binding, run_id,
         raise ValueError("evidence_quotes must be an array")
     anchors, quote_issues = quote_anchors(quotes, scope, index)
     issues.extend(quote_issues)
-    mapping = RelationRegistry(ontology).resolve(raw["surface_relation"])
-    relation = RelationRegistry(ontology).properties.get(mapping["relation_id"], {})
     identity = candidate_id_for(run_id, index["document_id"], scope["source_chunk_id"], ordinal)
     triple = {"head": raw["head"], "surface_relation": raw["surface_relation"], "tail": raw["tail"],
               "head_entity_id": local_entity_id(index["document_id"], index["document_version"], raw["head"]),
               "tail_entity_id": local_entity_id(index["document_id"], index["document_version"], raw["tail"]) if raw.get("tail_kind", "entity") == "entity" else None,
-              "relation_id": mapping["relation_id"], "relation_label": relation.get("label"),
-              "mapping_status": mapping["status"], "head_type": None, "tail_type": None,
+              "relation_id": None, "relation_label": None,
+              "mapping_status": 'unassigned', "head_type": None, "tail_type": None,
               **{key: raw.get(key) for key in ("value", "datatype", "unit", "language")},
               "tail_kind": raw.get("tail_kind", "entity"), "qualifiers": qualifiers, "qualifier_status": states}
     if raw.get('semantic_context') is not None:
@@ -136,8 +137,6 @@ def normalize_candidate(raw, *, index, scope, ontology, release_binding, run_id,
         triple['semantic_context'] = attach_context(raw['semantic_context'],anchors,scope)
     from schema.candidate_metadata import bind_metadata
     triple = bind_metadata({'triple': triple}, ontology, extraction_hints=raw)['triple']
-    if triple.get('relation_id'):
-        triple.update(relation_mapping_source='unique_alias_auto_bind', mapping_status='pending_semantic_review')
     candidate = {"schema_version": CONTRACT_VERSION, "contract_version": CONTRACT_VERSION,
                  "candidate_id": identity, "revision": 1, "run_id": run_id, "source_ordinal": ordinal,
                  "document_id": index["document_id"], "document_version": index["document_version"],
@@ -147,13 +146,13 @@ def normalize_candidate(raw, *, index, scope, ontology, release_binding, run_id,
                  "source_scope": deepcopy(scope), "triple": triple, "evidence_items": anchors,
                  "extraction_quote": quotes[0] if quotes else None, "evidence_quotes": quotes,
                  "extraction_hints": {key: raw.get(key) for key in ("relation_id_candidate", "head_type_candidate", "tail_type_candidate", "schema_hint")},
-                 "contract_issues": issues, "extraction_prompt_version": "extraction_v5_semantic_scope_v1",
+                 "contract_issues": issues, "extraction_prompt_version": "extraction_v5_semantic_scope_v2",
                  "extraction_contract_hash": json_hash(RESPONSE_SCHEMA),
                  "extraction_prompt_hash": prompt_hash, "fact_identity_version": "source_local_fact_v1",
                  "fact_key_state": "provisional", **release_binding}
     if not anchors:
         candidate["contract_issues"].append("NO_VERIFIED_SOURCE_ANCHOR")
-    if (not triple.get('semantic_context') and triple.get('relation_id') and anchors and not issues and all(state != "unknown" for state in states.values())
+    if (triple.get('relation_id') and anchors and not issues and all(state != "unknown" for state in states.values())
             and qualifiers["polarity"] in {"positive", "negative"}):
         candidate["fact_key_state"] = "canonical"
     from review_agent.contracts import fact_key_for
