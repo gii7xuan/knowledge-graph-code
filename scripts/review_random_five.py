@@ -1,4 +1,4 @@
-"""Run five genuinely random, real-model V8 reviews in a small isolated database."""
+"""Run random or explicitly selected real-model V8 reviews in an isolated database."""
 import sys
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +18,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', nargs='?', type=Path)
     parser.add_argument('--sample-from', type=Path, help='Re-review the fixed IDs from an earlier sample in a fresh database')
+    parser.add_argument('--candidate-id', action='append', help='Review only the specified candidate (repeatable)')
     args = parser.parse_args()
     os.environ.setdefault('PYTHONDONTWRITEBYTECODE', '1')
     from review_agent.service import load_config
@@ -34,7 +35,7 @@ def main():
     if not directory.is_relative_to(ROOT / 'review_logs'):
         raise ValueError('review output must remain inside review_logs')
     resume = (directory / 'sample.json').exists()
-    if resume and args.sample_from:
+    if resume and (args.sample_from or args.candidate_id):
         raise ValueError('re-review requires a fresh output directory')
     directory.mkdir(exist_ok=resume)
     def save(name, value):
@@ -53,7 +54,11 @@ def main():
     prior_path = args.sample_from if args.sample_from else directory / 'sample.json' if resume else None
     prior = json.loads(prior_path.read_text(encoding='utf-8')) if prior_path else None
     seed = prior['seed'] if prior else secrets.randbits(64)
-    selected = prior['candidate_ids'] if prior else random.Random(seed).sample(population, 5)
+    selected = args.candidate_id or (prior['candidate_ids'] if prior else random.Random(seed).sample(population, 5))
+    if len(selected) != len(set(selected)) or not set(selected) <= set(population):
+        raise ValueError('candidate selection contains duplicate or unknown IDs')
+    if prior and not set(selected) <= set(prior['candidate_ids']):
+        raise ValueError('candidate selection is outside the original sample')
     repository = ReviewRepository(directory / 'review.sqlite3')
     repository.initialize()
     candidates = [source.get_revision(identity) for identity in selected]
@@ -67,7 +72,7 @@ def main():
         for candidate in candidates:
             repository.add_candidate(candidate)
     save('sample.json', {'seed': seed, 'population': len(population), 'candidate_ids': selected,
-        'selection': 'same fixed candidates from previous review' if args.sample_from else 'uniform random without replacement; no readiness or outcome filtering',
+        'selection': 'explicit candidate IDs' if args.candidate_id else 'same fixed candidates from previous review' if args.sample_from else 'uniform random without replacement; no readiness or outcome filtering',
         'sample_from': str(args.sample_from.resolve()) if args.sample_from else None,
         'consensus': config.get('consensus'), 'budget': config.get('budget'),
         'source_database': str(source_path), 'mode': 'shadow', 'routing': config['routing'],
@@ -102,14 +107,14 @@ def main():
             row = future.result()
             completed.append(row)
             save('results.json', completed)
-            save('status.json', {'status': 'completed' if len(completed) == 5 else 'running',
+            save('status.json', {'status': 'completed' if len(completed) == len(selected) else 'running',
                 'selected': selected, 'completed': [r['candidate_id'] for r in completed]})
             result = row.get('result') or {}
             print(json.dumps({'candidate_id': row['candidate_id'], 'status': row['status'],
                 'decision': result.get('shadow_decision', result.get('decision')), 'error': row.get('error')}, ensure_ascii=True), flush=True)
     with repository.connect() as connection:
         attempts = connection.execute('SELECT state,result_json FROM request_attempts').fetchall()
-    save('summary.json', {'selected': 5, 'completed': sum(r['status'] == 'completed' for r in completed),
+    save('summary.json', {'selected': len(selected), 'completed': sum(r['status'] == 'completed' for r in completed),
         'failed': sum(r['status'] != 'completed' for r in completed), 'request_attempts': len(attempts),
         'known_input_tokens': sum((json.loads(r[1] or '{}').get('input_tokens') or 0) for r in attempts),
         'known_output_tokens': sum((json.loads(r[1] or '{}').get('output_tokens') or 0) for r in attempts),

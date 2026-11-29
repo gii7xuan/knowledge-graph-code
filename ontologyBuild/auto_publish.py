@@ -7,7 +7,7 @@ import math
 from .ontology_adapter import iter_classes, normalize_name
 from review_agent.ontology_guard import validate_ontology
 
-VERSION = 'ontology_auto_lint_v1'
+VERSION = 'ontology_auto_lint_v3'
 
 
 class OntologyLintError(ValueError):
@@ -56,7 +56,7 @@ def property_rows(schema, kind):
                 yield item
 
 
-def export_project_schema(base, candidates, *, source_chunks=()):
+def export_project_schema(base, candidates, *, source_chunks=(), allow_new_concepts=True):
     """Materialize structurally validated candidates instead of a preview-only copy."""
     schema = deepcopy(base)
     schema['classes'] = {}
@@ -93,22 +93,43 @@ def export_project_schema(base, candidates, *, source_chunks=()):
     schema.pop('datatype_properties', None)
     exported, skipped = [], []
     source_texts = {chunk['chunk_id']: chunk.get('content', '') for chunk in source_chunks}
+    from schema.candidate_metadata import unique_class_id
+    profile_semantics = (base.get('application_profile') or {}).get('constraint_semantics', 'allowed_any')
 
-    def eligible(item):
+    def eligibility(item):
         # Dependency-pending references are resolved jointly in the final schema.
         if item.get('validation_status') == 'passed':
-            return item.get('format_passed') is not False and item.get('evidence_passed') is not False
+            for field in ('format_passed', 'evidence_passed', 'business_passed'):
+                if item.get(field) is False:
+                    return False, field + '_failed'
+            return True, 'validated'
         if item.get('validation_status') == 'dependency_pending':
             evidence = item.get('evidence') or []
-            return bool(evidence) and all(isinstance(piece, dict) and piece.get('text')
-                and piece.get('chunk_id') in source_texts and piece['text'] in source_texts[piece['chunk_id']] for piece in evidence)
-        return False
+            if not evidence:
+                return False, 'source_evidence_missing'
+            whitespace_match = False
+            for piece in evidence:
+                if not isinstance(piece, dict) or not isinstance(piece.get('text'), str) or not piece['text'].strip():
+                    return False, 'source_evidence_invalid'
+                text = source_texts.get(piece.get('chunk_id'))
+                if text is None:
+                    return False, 'source_chunk_unavailable'
+                if piece['text'] not in text:
+                    if ' '.join(piece['text'].split()) not in ' '.join(text.split()):
+                        return False, 'source_quote_mismatch'
+                    whitespace_match = True
+            return True, 'source_whitespace_normalized' if whitespace_match else 'source_exact_match'
+        return False, 'validation_status_not_publishable'
 
     def identity(item, kind, collection):
         label = str(item.get('normalized_name') or item.get('name') or item.get('property_name') or '').strip()
         if not label:
             raise ValueError('cannot export an unnamed ontology candidate')
         explicit = item.get('matched_existing_class') or item.get('matched_existing_property') or item.get('matched_existing_constraint')
+        if isinstance(explicit, dict):
+            explicit = explicit.get('id') or explicit.get('property_id')
+        if not isinstance(explicit, str):
+            explicit = None
         matches = [key for key, row in collection.items() if normalize_name(label) in {normalize_name(n) for n in names(row)}]
         return (explicit if explicit in collection else matches[0] if len(matches) == 1 else
                 str(item.get('id') or kind + '_' + hashlib.sha256(label.encode('utf-8')).hexdigest()[:20])), label
@@ -119,10 +140,16 @@ def export_project_schema(base, candidates, *, source_chunks=()):
         ('candidate_datatype_properties', schema['data_properties'], 'data_property'),
         ('candidate_constraints', schema['object_properties'], 'object_property')):
         for item in candidates.get(section, []):
-            if not eligible(item):
-                skipped.append({'candidate_id': item.get('candidate_id'), 'validation_status': item.get('validation_status')})
+            eligible, reason = eligibility(item)
+            if not eligible:
+                skipped.append({'candidate_id': item.get('candidate_id'), 'validation_status': item.get('validation_status'),
+                                'section': section, 'reason': reason, 'validation_issues': deepcopy(item.get('validation_issues') or [])})
                 continue
             key, label = identity(item, kind, collection)
+            if not allow_new_concepts and key not in collection:
+                skipped.append({'candidate_id': item.get('candidate_id'), 'validation_status': item.get('validation_status'),
+                                'section': section, 'reason': 'new_concepts_disabled'})
+                continue
             row = collection.setdefault(key, {'id': key, 'label': label})
             row.setdefault('aliases', [])
             row['aliases'] = sorted(set(values(row['aliases']) + values(item.get('aliases'))))
@@ -133,32 +160,88 @@ def export_project_schema(base, candidates, *, source_chunks=()):
                 if item.get('parent_candidate') and not row.get('parents') and not row.get('parent'):
                     row['parents'] = values(item['parent_candidate'])
             else:
-                for field in ('domain', 'range'):
-                    if item.get(field + '_candidate') and not row.get(field):
-                        row[field] = values(item[field + '_candidate'])
+                pair = {}
+                for field in ('domain', 'range') if kind == 'object_property' else ('domain',):
+                    incoming = values(item.get(field + '_candidate'))
+                    if not incoming:
+                        continue
+                    resolved = [unique_class_id(schema['classes'], ref) for ref in incoming]
+                    legal = sorted({ref for ref in resolved if ref})
+                    if any(ref is None for ref in resolved):
+                        export_repairs.append({'code': 'UNRESOLVED_ENDPOINT_OBSERVATION', 'id': key,
+                            'field': field, 'candidate_id': item.get('candidate_id'), 'references': incoming})
+                    previous = values(row.get(field))
+                    canonical = [unique_class_id(schema['classes'], ref) or ref for ref in previous]
+                    semantics = row.get(field + '_semantics', 'all' if profile_semantics == 'required_all' else 'any')
+                    if semantics == 'all' and previous and set(legal) - set(canonical):
+                        export_repairs.append({'code': 'INTERSECTION_CONSTRAINT_PRESERVED', 'id': key,
+                            'field': field, 'candidate_id': item.get('candidate_id'), 'observed': legal,
+                            'message': 'Existing all/intersection semantics require an explicit ontology change.'})
+                        continue
+                    if previous:
+                        merged = sorted(set(canonical) | set(legal))
+                        if merged != sorted(set(canonical)):
+                            export_repairs.append({'code': 'ENDPOINT_CONSTRAINTS_EXPANDED', 'id': key,
+                                'field': field, 'previous': canonical, 'updated': merged,
+                                'candidate_id': item.get('candidate_id'), 'source_basis': reason})
+                        row[field] = merged
+                    else:
+                        # Unresolved new signatures still use the separately
+                        # reported lint fallback; never widen an existing one
+                        # to Thing merely because a reference failed lookup.
+                        row[field] = legal or incoming
+                    if semantics != 'all':
+                        row[field + '_semantics'] = 'any'
+                    if legal:
+                        pair[field] = legal
+                if kind == 'object_property' and set(pair) == {'domain', 'range'}:
+                    observation = {**pair, 'candidate_id': item.get('candidate_id'),
+                                   'evidence': deepcopy(item.get('evidence') or [])}
+                    row.setdefault('observed_endpoint_pairs', []).append(observation)
                 if kind == 'data_property' and item.get('range_datatype') and not row.get('datatype'):
                     row['datatype'] = item['range_datatype']
-            exported.append({'candidate_id': item.get('candidate_id'), 'schema_id': key})
+            exported.append({'candidate_id': item.get('candidate_id'), 'schema_id': key, 'eligibility_basis': reason})
+    for section in ('ontology_mapping', 'uncertain_candidates'):
+        for item in candidates.get(section, []):
+            skipped.append({'candidate_id': item.get('candidate_id'), 'validation_status': item.get('validation_status'),
+                            'section': section, 'reason': 'not_a_formal_schema_element'})
     schema.setdefault('normalization', {}).update(candidate_policy='deterministic_auto_publish', exported_candidates=exported,
                                                  excluded_candidates=skipped, export_repairs=export_repairs)
+    from collections import Counter
+    schema['normalization']['export_stats'] = {'exported_count': len(exported), 'excluded_count': len(skipped),
+        'excluded_by_reason': dict(Counter(item['reason'] for item in skipped)), 'allow_new_concepts': allow_new_concepts}
     return schema
 
 
-def auto_lint_and_enrich_ontology(ontology):
+def auto_lint_and_enrich_ontology(ontology, *, root_fallback_warning_ratio=0.5):
     """Return a new schema and a full repair report, or fail before publication."""
     if not isinstance(ontology, dict) or not ontology.get('classes'):
         raise ValueError('empty ontology or illegal ontology structure')
+    if type(root_fallback_warning_ratio) not in (int, float) or not math.isfinite(root_fallback_warning_ratio) or not 0 <= root_fallback_warning_ratio <= 1:
+        raise ValueError('root fallback warning ratio must be between zero and one')
     result = deepcopy(ontology)
     report = {'version': VERSION, 'repairs': deepcopy((result.get('normalization') or {}).get('export_repairs', [])),
               'warnings': [], 'llm_calls': 0}
     repairs = report['repairs']
+    redirects = {}
 
     def collect(rows, kind):
         merged = {}
-        for item in rows:
-            key = str(item.get('id') or '').strip()
+        normalized_ids = {}
+        for item in sorted(rows, key=lambda item: str(item.get('id') or '')):
+            original_key = str(item.get('id') or '')
+            key = original_key.strip()
             if not key:
                 raise ValueError('ontology element is missing an ID')
+            if kind in {'object', 'data'}:
+                key = normalized_ids.setdefault(normalize_name(key), key)
+                if key != original_key:
+                    redirects[original_key] = key
+                    item = deepcopy(item)
+                    item['id'] = key
+                    item['aliases'] = sorted(set(values(item.get('aliases')) + [original_key]))
+                    repairs.append({'code': 'NORMALIZED_RELATION_ID_MERGED', 'id': key,
+                                    'original_id': original_key, 'kind': kind})
             if key not in merged:
                 merged[key] = deepcopy(item)
                 merged[key]['id'] = key
@@ -176,11 +259,36 @@ def auto_lint_and_enrich_ontology(ontology):
         return merged
 
     classes = collect(iter_classes(result), 'class')
+    if not classes:
+        report.update(passed=False, repair_count=len(repairs), validation={'valid': False,
+            'errors': [{'code': 'EMPTY_ONTOLOGY'}]})
+        raise OntologyLintError(report)
     objects = collect(property_rows(result, 'object'), 'object')
     data = collect(property_rows(result, 'data'), 'data')
-    if set(objects) & set(data):
-        raise ValueError('property ID used for both object and data properties')
-    root = next((key for key in sorted(classes) if normalize_name(classes[key].get('label') or key) in {'entity', 'thing'}), None)
+    kind_conflicts = sorted({normalize_name(key) for key in objects} & {normalize_name(key) for key in data})
+    if kind_conflicts:
+        report.update(passed=False, repair_count=len(repairs), validation={'valid': False,
+            'errors': [{'code': 'PROPERTY_KIND_CONFLICT', 'normalized_ids': kind_conflicts}]})
+        raise OntologyLintError(report)
+    for row in {**objects, **data}.values():
+        for field in ('inverse_of', 'equivalent_to', 'subproperty_of'):
+            value = row.get(field)
+            if isinstance(value, str):
+                row[field] = redirects.get(value, value)
+            elif isinstance(value, list):
+                row[field] = sorted(set(redirects.get(ref, ref) for ref in value))
+    if redirects:
+        retired = result.setdefault('retired_schema_ids', {})
+        retired.update(redirects)
+        for key, value in list(retired.items()):
+            retired[key] = redirects.get(value, value)
+        for item in (result.get('normalization') or {}).get('exported_candidates', []):
+            item['schema_id'] = redirects.get(item['schema_id'], item['schema_id'])
+        profile = result.get('application_profile') or {}
+        if 'blocked_relation_ids' in profile:
+            profile['blocked_relation_ids'] = sorted(set(redirects.get(ref, ref) for ref in profile['blocked_relation_ids']))
+    report['relation_id_redirects'] = redirects
+    root = next((key for key in sorted(classes) if any(normalize_name(name) in {'entity', 'thing'} for name in names(classes[key]))), None)
     class_names = {}
     for identity, item in classes.items():
         for name in names(item):
@@ -239,7 +347,8 @@ def auto_lint_and_enrich_ontology(ontology):
                     fallback = fallback or root_id()
                     resolved = [ref or fallback for ref in resolved] or [fallback]
                     repairs.append({'code': 'ENDPOINT_CONSTRAINT_FALLBACK', 'id': key, 'field': field,
-                                    'original': refs, 'fallback': fallback})
+                                    'original': refs, 'fallback': fallback,
+                                    'fallback_kind': 'root' if fallback == root else 'cluster_parent'})
                 row[field] = sorted(set(resolved))
             if kind == 'data' and not (row.get('datatype') or row.get('range_datatype') or row.get('datatypes')):
                 row['datatype'] = 'string'
@@ -297,6 +406,30 @@ def auto_lint_and_enrich_ontology(ontology):
     if not isinstance(result['application_profile'], dict):
         raise ValueError('illegal ontology application profile')
     validation = validate_ontology(result)
+    from collections import Counter
+    relations = {**objects, **data}
+    fallbacks = [repair for repair in repairs if repair.get('code') == 'ENDPOINT_CONSTRAINT_FALLBACK']
+    root_fallbacks = [repair for repair in fallbacks if repair.get('fallback_kind') == 'root']
+    root_relation_ids = sorted({repair['id'] for repair in root_fallbacks})
+    relation_count = len(relations)
+    constraint_count = len(objects) * 2 + len(data)
+    root_ratio = len(root_relation_ids) / relation_count if relation_count else 0.0
+    template_count = sum(row.get('definition_source') == 'deterministic_contract_fallback'
+                         for row in [*classes.values(), *relations.values()])
+    export_stats = deepcopy((result.get('normalization') or {}).get('export_stats') or {})
+    report.update(repair_counts_by_code=dict(Counter(repair['code'] for repair in repairs)), candidate_export_stats=export_stats,
+        quality_metrics={'relation_count': relation_count, 'endpoint_constraint_count': constraint_count,
+            'endpoint_fallback_count': len(fallbacks), 'root_fallback_count': len(root_fallbacks),
+            'root_fallback_relation_count': len(root_relation_ids), 'root_fallback_relation_ids': root_relation_ids,
+            'root_fallback_relation_ratio': root_ratio,
+            'root_fallback_endpoint_ratio': len(root_fallbacks) / constraint_count if constraint_count else 0.0,
+            'template_definition_count': template_count,
+            'template_definition_ratio': template_count / (len(classes) + relation_count),
+            'root_fallback_warning_threshold': root_fallback_warning_ratio})
+    if root_ratio > root_fallback_warning_ratio:
+        report['warnings'].append({'code': 'HIGH_ROOT_FALLBACK_RATIO', 'ratio': root_ratio,
+            'threshold': root_fallback_warning_ratio, 'relation_ids': root_relation_ids,
+            'message': '根类回退关系比例偏高，请检查抽取的端点类型与约束材料。'})
     report.update(validation=validation, passed=validation['valid'], repair_count=len(repairs))
     if not validation['valid']:
         raise OntologyLintError(report)

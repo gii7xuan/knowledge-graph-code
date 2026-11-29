@@ -41,6 +41,58 @@ class AgentRuntime:
         from .issue_ledger import IssueLedger
         IssueLedger(self.state).open(code, description, critical)
 
+    def record_token_budget_exhaustion(self, description):
+        """An exhausted budget cannot invalidate an already complete clean ballot."""
+        from .issue_ledger import IssueLedger
+        state = self.state
+        # Use the exact current validation key, rather than a stale round or a
+        # partially resolved ballot that still requires additional review work.
+        current = state.validations.get(state.validation_key())
+        consensus = (current or {}).get('consensus') or {}
+        votes = (current or {}).get('votes') or []
+        axes = consensus.get('review_axes') or {}
+        gaps = self.policy.final_gaps(state)
+        seats = set(self.orchestrator.committee.voter_ids)
+        complete = bool(
+            current and state.ontology_checked and state.guard.get('status') == 'pass'
+            and current.get('evidence_hash') == state.bundle.get('evidence_hash')
+            and state.bundle.get('anchor_validation_complete')
+            and set(consensus.get('eligible_voter_ids', [])) == seats
+            and len(votes) == len(seats)
+            and consensus.get('valid_votes') == len(seats)
+            and consensus.get('accept_review_completed')
+            and consensus.get('conflict_level') == 'none'
+            and all(v.get('response_status') == 'ok' and v.get('verdict') == 'valid'
+                    and v.get('proposal_digest') == current.get('proposal_digest')
+                    and v.get('round_id') == current.get('round_id')
+                    and not v.get('requested_context') for v in votes)
+            and all((axes.get(axis) or {}).get('status') == status for axis, status in
+                    (('source', 'supported'), ('expression', 'standard'),
+                     ('mapping', 'valid'), ('scope', 'include')))
+            and (axes.get('scope') or {}).get('classification_confirmed')
+            and not (state.context.get('resolution_snapshot') or {}).get('new_obligations')
+            and not any(gaps.get(key) for key in (
+                'ontology_not_checked', 'validation_missing', 'version_stale',
+                'protected_evidence_omitted', 'unreviewed_discovered_evidence',
+                'unresolved_counterevidence', 'unresolved_support_conflict',
+                'ontology_disagreement', 'need_more_evidence'))
+            and not any(i.get('critical') and i.get('code') != 'token_budget'
+                        for i in state.issues if i.get('status', 'open') != 'resolved')
+            and not state.revision_drafts and not state.pending_extension_id
+            and (not state.pending_action or state.pending_action.get('action') == 'finish_review')
+        )
+        ledger = IssueLedger(state)
+        issue = ledger.open('token_budget', description, critical=not complete)
+        # Preserve the warning and its proof in the issue history, including when
+        # a recovered completed validation permits downgrading an earlier issue.
+        severity = 'warning' if complete else 'critical'
+        changed = issue.get('severity') != severity or issue.get('critical') != (not complete)
+        issue.update(critical=not complete, severity=severity)
+        if changed:
+            ledger.event(issue, 'budget_severity_assessed',
+                (current or {}).get('proposal_digest'), severity=severity,
+                completed_review=complete, evidence_hash=state.bundle.get('evidence_hash'))
+
     def learn_handoff_experience(self,result):
         from .experience import attach_handoff
         result=attach_handoff(self.orchestrator.config,self.repository,self.state.candidate,self.state.audit_id,result)
@@ -355,7 +407,7 @@ class AgentRuntime:
             'evidence_dispute' if action['action'] in {'review_dispute','search_evidence','inspect_context','recover_validation','review_semantic_contract'} else 'preprocessing')
         if budget.exhausted():
             state.stop_reason = "token_budget_exhausted"
-            self.issue("token_budget", "规划调用实际 token 已达到预算，工具不再执行", critical=True)
+            self.record_token_budget_exhaustion("规划调用实际 token 已达到预算，工具不再执行")
             return
         if not budget.consume_tool():
             state.stop_reason = "tool_budget_exhausted"
@@ -445,7 +497,7 @@ class AgentRuntime:
                 self.check_live()
                 if budget.exhausted():
                     state.stop_reason = "token_budget_exhausted"
-                    self.issue("token_budget", "实际报告 token 达到预算上限", critical=True)
+                    self.record_token_budget_exhaustion("实际报告 token 达到预算上限")
                     break
                 if state.pending_action:
                     self.execute(state.pending_action)
@@ -559,6 +611,8 @@ class AgentRuntime:
                 from .resolution_obligations import resolution_obligations,human_cards
                 obligations=resolution_obligations(state,budget)
                 state.context.update(resolution_obligations=obligations,human_problem_cards=human_cards(state,obligations))
+            if state.stop_reason == 'token_budget_exhausted':
+                self.record_token_budget_exhaustion('实际报告 token 达到预算上限，已停止新增调用')
             gaps = {**self.policy.final_gaps(state), "stop_reason": state.stop_reason}
             state.context.update(executed_strategy=state.executed_strategy, agent_stop_reason=state.stop_reason,
                 agent_budget=budget.snapshot(), unresolved_issues=[i for i in state.issues if i.get("status", "open") != "resolved"],

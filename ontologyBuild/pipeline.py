@@ -548,9 +548,11 @@ def run_ontology_pipeline(
                     accepted = {item['candidate_id'] for item in review_result.get('accepted_candidates', [])}
                     publication_candidates = {section: [item for item in items if item.get('candidate_id') in accepted]
                                               for section, items in publication_candidates.items()}
+                manifest['stage_status']['auto_publish'] = 'linting'
                 formal_schema, lint_report = auto_lint_and_enrich_ontology(export_formal_schema(
-                    ontology, publication_candidates, source_chunks=chunks))
+                    ontology, publication_candidates, source_chunks=chunks, allow_new_concepts=config.auto_accept_new))
                 lint_report['run_id'] = run_id
+                lint_report['upstream_validation_summary'] = validation.get('quality_report', {})
                 formal_path = Path(config.project_root) / 'ontology' / 'ontology.json' if write_compatibility else run_dir / 'ontology.json'
                 if config.corpus_role in {'validation', 'test'}:
                     # These explicitly held-out inputs may publish only within
@@ -559,9 +561,12 @@ def run_ontology_pipeline(
                     expected_base_release_id = None
                 write_json(run_dir / 'auto_publish_report.json', lint_report)
                 write_json(run_dir / 'formal_schema.json', formal_schema)
+                manifest['stage_status']['auto_publish'] = 'publishing'
                 release = publish_and_activate_release(formal_schema, release_root, formal_path=formal_path,
                     report=lint_report, expected_base_release_id=expected_base_release_id)
                 manifest.update(release.binding(), auto_publish_summary={'repair_count': lint_report['repair_count'],
+                    'quality_metrics': lint_report['quality_metrics'], 'warnings': lint_report['warnings'],
+                    'candidate_export_stats': lint_report['candidate_export_stats'],
                     'report_path': str(release.path / 'auto_publish_report.json'), 'formal_path': str(formal_path),
                     'message': '已自动体检并发布'})
                 review_result.update(release.binding(), auto_publish_summary=manifest['auto_publish_summary'],
@@ -618,6 +623,12 @@ def run_ontology_pipeline(
         if hasattr(exc, 'report'):
             write_json(run_dir / 'auto_publish_report.json', exc.report)
             manifest['stage_status']['auto_publish'] = 'lint_failed'
+        elif manifest['stage_status'].get('auto_publish') == 'linting':
+            manifest['stage_status']['auto_publish'] = 'lint_failed'
+            write_json(run_dir / 'auto_publish_report.json', {'passed': False, 'run_id': run_id,
+                'validation': {'valid': False, 'errors': [{'code': 'LINT_OR_EXPORT_FAILED', 'detail': str(exc)}]}})
+        elif manifest['stage_status'].get('auto_publish') == 'publishing':
+            manifest['stage_status']['auto_publish'] = 'publish_failed'
         manifest["status"] = "failed"
         manifest["finished_at"] = now_iso()
         manifest["errors"].append({"message": str(exc), "type": type(exc).__name__})

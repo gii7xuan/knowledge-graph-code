@@ -67,8 +67,14 @@ def parse_args(argv=None):
     parser.add_argument("--chain-id", required=True)
     parser.add_argument("--base-policy", choices=["strict", "draft"], default="draft")
     parser.add_argument("--ontology-release", help="已发布 release 目录或 release_manifest.json；提供时跳过候选构建")
+    parser.add_argument("--rebuild-ontology", action="store_true", help="重新构建并发布本体，不跳过构建阶段")
     parser.add_argument("--max-chunks", type=int, help="候选v4抽取的来源范围上限；未处理范围记录为不完整")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.rebuild_ontology and args.ontology_release:
+        parser.error('--rebuild-ontology and --ontology-release are mutually exclusive')
+    if Path(args.chain_id).name != args.chain_id or args.chain_id in {'.', '..'}:
+        parser.error('chain-id must be a single directory name')
+    return args
 
 
 def main(argv=None) -> int:
@@ -78,6 +84,8 @@ def main(argv=None) -> int:
     review_config = (ROOT / args.review_config).resolve() if not Path(args.review_config).is_absolute() else Path(args.review_config)
     run_dir = ROOT / "runs" / "chains" / args.chain_id
     status_path = run_dir / "status.json"
+    if status_path.exists():
+        raise FileExistsError('chain already exists; choose a new chain-id')
     state: dict[str, Any] = {
         "chain_id": args.chain_id,
         "status": "starting",
@@ -90,6 +98,8 @@ def main(argv=None) -> int:
         "triplet_exit_code": None,
         "errors": [],
         "note": "仅使用显式发布的 release 抽取；本体候选生成成功不代表发布成功。",
+        "rebuild_ontology": args.rebuild_ontology,
+        "worker_pid": os.getpid(),
     }
     write_json(status_path, state)
 
@@ -112,7 +122,7 @@ def main(argv=None) -> int:
             if str(release_path) != "current" and not release_path.is_absolute():
                 release_path = ROOT / release_path
             release = select_release(release_path, root=ROOT / "runs" / "ontology_releases")
-        else:
+        elif not args.rebuild_ontology:
             release = ReleaseCatalog(ROOT / "runs" / "ontology_releases").current()
         if release is not None:
             state.update(release.binding())
@@ -120,8 +130,16 @@ def main(argv=None) -> int:
         else:
             ontology_config = OntologyPipelineConfig.from_env(
                 base_policy=args.base_policy, review_mode="manual",
+                max_chunks=args.max_chunks,
+                checkpoint_dir=str(run_dir / 'checkpoints' / 'ontology'),
             )
-            ontology_manifest = run_ontology_pipeline(input_path, ontology_config, write_compatibility=True)
+            def ontology_progress(manifest):
+                state.update(ontology_run_id=manifest.get('run_id'),
+                    ontology_manifest=str(ROOT / 'runs' / 'ontology' / str(manifest.get('run_id')) / 'manifest.json'),
+                    progress=manifest.get('progress'), stage_status=manifest.get('stage_status'), updated_at=now_iso())
+                write_json(status_path, state)
+            ontology_manifest = run_ontology_pipeline(input_path, ontology_config,
+                write_compatibility=True, progress_callback=ontology_progress)
             state["ontology_run_id"] = ontology_manifest.get("run_id")
             state["ontology_status"] = ontology_manifest.get("status")
             state["ontology_manifest"] = str(
@@ -142,6 +160,11 @@ def main(argv=None) -> int:
         state["stage"] = "triplet_extraction"
         state["status"] = "running"
         state["triplet_started_at"] = now_iso()
+        state.pop('progress', None)
+        extraction_run_id = 'run_' + args.chain_id
+        state['extraction_run_id'] = extraction_run_id
+        extraction_state_path = ROOT / 'runs' / 'v3' / (extraction_run_id + '.pending') / 'status.json'
+        state['extraction_status_path'] = str(extraction_state_path)
         write_json(status_path, state)
 
         command = [
@@ -162,10 +185,28 @@ def main(argv=None) -> int:
         ]
         if args.max_chunks is not None:
             command.extend(["--max-chunks", str(args.max_chunks)])
-        completed = subprocess.run(command, cwd=ROOT, env=os.environ.copy(), check=False)
-        state["triplet_exit_code"] = completed.returncode
+        child_env = {**os.environ, 'KG_RUN_ID': extraction_run_id, 'PYTHONDONTWRITEBYTECODE': '1'}
+        child = subprocess.Popen(command, cwd=ROOT, env=child_env)
+        state['extraction_worker_pid'] = child.pid
+        write_json(status_path, state)
+        while True:
+            try:
+                returncode = child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                returncode = None
+            if extraction_state_path.exists():
+                try:
+                    extraction_state = json.loads(extraction_state_path.read_text(encoding='utf-8'))
+                    state.update(progress=extraction_state.get('progress'),
+                        extraction_status=extraction_state.get('status'), updated_at=now_iso())
+                    write_json(status_path, state)
+                except (OSError, ValueError):
+                    pass  # Next poll reads the producer's next atomic snapshot.
+            if returncode is not None:
+                break
+        state["triplet_exit_code"] = returncode
         state["finished_at"] = now_iso()
-        if completed.returncode == 0:
+        if returncode == 0:
             state["status"] = "succeeded"
             state["stage"] = "complete"
         else:
@@ -173,11 +214,11 @@ def main(argv=None) -> int:
             state["errors"].append(
                 {
                     "type": "TripletExtractionFailed",
-                    "message": f"三元组抽取退出码为 {completed.returncode}",
+                    "message": f"三元组抽取退出码为 {returncode}",
                 }
             )
         write_json(status_path, state)
-        return completed.returncode
+        return returncode
     except Exception as exc:
         state["status"] = "failed"
         state["finished_at"] = now_iso()

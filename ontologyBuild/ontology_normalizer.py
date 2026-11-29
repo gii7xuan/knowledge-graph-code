@@ -354,8 +354,8 @@ def apply_leakage_policy(candidates, corpus_role, allow_new_concepts):
             item["corpus_role"] = corpus_role
             item["formal_write_policy"] = (
                 "candidate_only"
-                if corpus_role != "train" or not allow_new_concepts
-                else "eligible_after_review"
+                if corpus_role not in {'build', 'train'} or not allow_new_concepts
+                else "eligible_after_deterministic_lint"
             )
             is_new = item.get("status") in {"new_candidate", "instance_like"} or item.get("constraint_status") in {
                 "new_candidate",
@@ -365,7 +365,7 @@ def apply_leakage_policy(candidates, corpus_role, allow_new_concepts):
                 add_issue(
                     item,
                     "experiment_data_leakage_guard",
-                    "该候选来自非训练写入模式，只允许用于主题定位或进入人工审核队列，不自动加入基础本体。",
+                    "当前新概念写入配置或验证/测试隔离策略仅允许保留候选，不自动加入基础本体。",
                 )
     return candidates
 
@@ -507,13 +507,15 @@ def build_normalized_ontology(base_ontology, candidates, corpus_role, allow_new_
         {
             "generated_at": now_iso(),
             "corpus_role": corpus_role,
-            "allow_new_concepts_without_review": allow_new_concepts,
+            "allow_new_concepts_without_review": allow_new_concepts and corpus_role in {'build', 'train'},
             "leakage_guard": (
                 "enabled"
-                if corpus_role != "train" or not allow_new_concepts
-                else "explicit_train_merge_mode"
+                if corpus_role in {'validation', 'test'}
+                else "explicit_build_merge_mode" if allow_new_concepts else "candidate_only"
             ),
-            "candidate_policy": "new concepts remain candidates until human review",
+            "candidate_policy": ("new concepts are eligible for deterministic lint and publication"
+                                 if allow_new_concepts and corpus_role in {'build', 'train'}
+                                 else "new concepts remain candidates"),
         }
     )
     # Conservative default: do not mutate the formal class/property schema from
@@ -524,10 +526,10 @@ def build_normalized_ontology(base_ontology, candidates, corpus_role, allow_new_
     return ontology
 
 
-def export_formal_schema(base_ontology, candidates, *, source_chunks=()):
+def export_formal_schema(base_ontology, candidates, *, source_chunks=(), allow_new_concepts=True):
     """Export the completed build for deterministic lint and automatic publication."""
     from .auto_publish import export_project_schema
-    return export_project_schema(base_ontology, candidates, source_chunks=source_chunks)
+    return export_project_schema(base_ontology, candidates, source_chunks=source_chunks, allow_new_concepts=allow_new_concepts)
 
 
 def normalize_candidate_data(

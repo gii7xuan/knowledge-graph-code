@@ -6,7 +6,7 @@ rule buckets are ordinal evidence assessments, never invented probabilities.
 from copy import deepcopy
 import math
 
-VERSION = 'tiered_routing_v7'
+VERSION = 'tiered_routing_v8'
 REPAIRABLE_REASONS = frozenset({
     'CONDITION_MISSING', 'QUALIFIER_MISMATCH', 'DIRECTION_MISMATCH',
     'EXPRESSION_REVISION_NEEDED', 'QUALIFIER_INCOMPLETE',

@@ -119,6 +119,12 @@ def validate_admission(candidate, decision, ontology_release, source_snapshot, e
         scopes={a.get('knowledge_scope') for a in assessments if a.get('role')=='support'}
         expressions={a.get('expression_status') for a in assessments if a.get('role')=='support'}
         action_scope = (decision.get('consensus') or {}).get('review_axes', {}).get('scope', {})
+        if ((decision.get('admission_policy') or {}).get('tiered_routing')
+                and action_scope.get('aggregation_policy') == 'scope_action_majority_v1'
+                and action_scope.get('status') == 'include' and action_scope.get('classification_confirmed')):
+            scope_voters = set(action_scope.get('action_support_voter_ids') or [])
+            scopes = {a.get('knowledge_scope') for a in assessments
+                      if a.get('role') == 'support' and a.get('voter_id') in scope_voters}
         same_include_action = (bool((decision.get('admission_policy') or {}).get('tiered_routing'))
             and bool(scopes) and scopes <= {'general', 'conditional'}
             and action_scope.get('status') == 'include' and action_scope.get('classification_confirmed'))

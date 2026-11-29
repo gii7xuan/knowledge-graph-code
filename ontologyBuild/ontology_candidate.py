@@ -352,6 +352,7 @@ def extract_candidates_from_chunk(
 4. 如果文档表达的关系可以映射到已有关系属性，应优先使用已有关系。
 5. 如果必须提出新关系，必须有明确证据。
 6. 每个对象属性必须尽可能给出 domain_candidate 和 range_candidate。
+   同一语义关系若由原文支持多组合法类别对，分别保留各组 domain_candidate/range_candidate 及对应证据；不要只保留最高频的一组，也不要把通用组成或支持关系限定为单个例子。没有来源支持时不得自行扩展到其他类或 Thing。
 7. 如果 domain 或 range 不确定，使用 null，不要猜测。
 
 【数据属性抽取规则】

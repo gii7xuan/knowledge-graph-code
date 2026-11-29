@@ -224,14 +224,23 @@ def aggregate_tiered_axes(votes, proposal, consensus):
         return min(counts, key=lambda category: (-counts[category],
             0 if prefer_conditional and category == 'conditional' else 1, category))
     scope, confirmed = 'unresolved', False
-    if include_votes and not exclude_votes and quorum([v for _, v in include_votes]):
+    include_quorum = quorum([v for _, v in include_votes])
+    exclude_quorum = quorum([v for _, v in exclude_votes], min(2, required), min(2, families))
+    if not hard and include_quorum and not exclude_quorum and len(include_votes) > len(exclude_votes):
         scope, confirmed = pick_category(include_votes, True), True
-    elif exclude_votes and not include_votes and quorum([v for _, v in exclude_votes], min(2, required), min(2, families)):
+    elif not hard and exclude_quorum and not include_quorum and len(exclude_votes) > len(include_votes):
         scope, confirmed = pick_category(exclude_votes), True
+    scope_result = classification_decision(scope, confirmed, policy)
+    supporters = include_votes if scope_result['status'] == 'include' else exclude_votes if scope_result['status'] == 'exclude' else []
+    dissenters = exclude_votes if scope_result['status'] == 'include' else include_votes if scope_result['status'] == 'exclude' else []
+    scope_result.update(aggregation_policy='scope_action_majority_v1',
+        action_vote_counts={'include': len(include_votes), 'exclude': len(exclude_votes)},
+        action_support_voter_ids=sorted(v['voter_id'] for _, v in supporters),
+        dissenting_opinions=[{'voter_id': v['voter_id'], 'knowledge_scope': category} for category, v in dissenters])
     return {'version': VERSION, 'source': {'status': source,
                 'core_relation_status': consensus.get('core_source_support_result'),
                 'evidence_ids': sorted({eid for v in votes for key in ('supporting_evidence_ids', 'counter_evidence_ids') for eid in v.get(key, [])})},
             'expression': {'status': expression, 'findings': findings},
             'mapping': {'status': mapping, 'effective_mapping_status': consensus.get('effective_mapping_status'),
                         'reason_codes': guard.get('reason_codes', []), **({'preflight': preparation} if preparation else {})},
-            'scope': classification_decision(scope, confirmed, policy)}
+            'scope': scope_result}

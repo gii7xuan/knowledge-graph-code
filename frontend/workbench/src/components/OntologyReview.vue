@@ -388,6 +388,17 @@ onUnmounted(() => {
             <span>{{ result.run_status || 'run' }} · {{ result.base_policy || basePolicy }}</span>
             <strong>{{ result.run_id }}</strong>
           </div>
+          <div v-if="result.auto_publish_summary?.candidate_export_stats" class="subtle">
+            候选导出 {{ result.auto_publish_summary.candidate_export_stats.exported_count ?? 0 }} 项，
+            排除 {{ result.auto_publish_summary.candidate_export_stats.excluded_count ?? 0 }} 项（原因见发布报告）。
+          </div>
+          <div v-if="result.auto_publish_summary?.quality_metrics" class="subtle">
+            根类回退涉及 {{ result.auto_publish_summary.quality_metrics.root_fallback_relation_count }} 个关系，
+            占 {{ (100 * result.auto_publish_summary.quality_metrics.root_fallback_relation_ratio).toFixed(1) }}%。
+          </div>
+          <div v-if="result.auto_publish_summary?.warnings?.length" class="quality-notes">
+            <p v-for="warning in result.auto_publish_summary.warnings" :key="warning.code">{{ warning.message }}</p>
+          </div>
           <div v-if="result.model?.model" class="subtle run-path">模型：{{ result.model.name }} · {{ result.model.model }}</div>
           <div v-if="result.run_dir" class="subtle run-path">{{ result.run_dir }}</div>
         </div>

@@ -35,7 +35,7 @@ def _legacy_candidate_defaults() -> dict[str, str]:
 class OntologyPipelineConfig:
     extraction_engine: str = "llm"
     review_mode: str = "manual"
-    auto_accept_new: bool = False
+    auto_accept_new: bool = True
     corpus_role: str = "build"
     timeout_seconds: int = 180
     max_retries: int = 2
@@ -94,7 +94,7 @@ class OntologyPipelineConfig:
             "module_rules": json.loads(env.get("ONTOLOGY_MODULE_RULES") or "[]"),
             "extraction_engine": env.get("ONTOLOGY_EXTRACTION_ENGINE", "llm").strip().lower(),
             "review_mode": env.get("ONTOLOGY_REVIEW_MODE", "manual").strip().lower(),
-            "auto_accept_new": bool_env("ONTOLOGY_AUTO_ACCEPT_NEW", False),
+            "auto_accept_new": bool_env("ONTOLOGY_AUTO_ACCEPT_NEW", True),
             "corpus_role": env.get("ONTOLOGY_CORPUS_ROLE", "build").strip().lower(),
             "timeout_seconds": int_env("ONTOLOGY_TIMEOUT_SECONDS", 180),
             "max_retries": int_env("ONTOLOGY_MAX_RETRIES", 2),
@@ -131,7 +131,7 @@ class OntologyPipelineConfig:
         return config
 
     def validate(self) -> None:
-        for name in ('skip_llm_ontology_review', 'skip_human_ontology_review', 'auto_publish_ontology'):
+        for name in ('skip_llm_ontology_review', 'skip_human_ontology_review', 'auto_publish_ontology', 'auto_accept_new'):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(name + ' must be a boolean')
         if self.ontology_max_workers < 1 or self.rpm_limit < 0 or self.tpm_limit < 0:
