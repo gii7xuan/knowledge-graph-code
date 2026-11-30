@@ -26,10 +26,8 @@ def now_iso() -> str:
 
 
 def write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temporary, path)
+    from ontologyBuild.pipeline import write_json as write_pipeline_json
+    write_pipeline_json(path, data)
 
 
 def load_llm_config(path: Path) -> None:
@@ -51,10 +49,10 @@ def load_llm_config(path: Path) -> None:
         timeout = str(llm["timeout"])
         os.environ.setdefault("ONTOLOGY_TIMEOUT_SECONDS", timeout)
         os.environ.setdefault("KG_LLM_TIMEOUT_SECONDS", timeout)
-    if llm.get("max_tokens"):
-        os.environ.setdefault("ONTOLOGY_MAX_OUTPUT_TOKENS", str(llm["max_tokens"]))
-    if llm.get("retry_count") is not None:
-        os.environ.setdefault("ONTOLOGY_MAX_RETRIES", str(llm["retry_count"]))
+    # This YAML is shared with older, short-output tasks. Ontology extraction
+    # has its own default; an explicit ontology environment setting still wins.
+    os.environ.setdefault("ONTOLOGY_MAX_OUTPUT_TOKENS", str(llm.get('ontology_max_output_tokens') or 8192))
+    os.environ.setdefault("ONTOLOGY_MAX_RETRIES", str(llm.get('ontology_max_retries', 4)))
 
 
 def parse_args(argv=None):
@@ -68,8 +66,12 @@ def parse_args(argv=None):
     parser.add_argument("--base-policy", choices=["strict", "draft"], default="draft")
     parser.add_argument("--ontology-release", help="已发布 release 目录或 release_manifest.json；提供时跳过候选构建")
     parser.add_argument("--rebuild-ontology", action="store_true", help="重新构建并发布本体，不跳过构建阶段")
+    parser.add_argument("--ontology-only", action="store_true", help="只重新构建本体，完成后退出，不启动三元组抽取")
+    parser.add_argument("--resume-ontology-successes", type=Path, help="经过来源、本体和载荷核对的成功片段复用回执")
     parser.add_argument("--max-chunks", type=int, help="候选v4抽取的来源范围上限；未处理范围记录为不完整")
     args = parser.parse_args(argv)
+    if args.ontology_only:
+        args.rebuild_ontology = True
     if args.rebuild_ontology and args.ontology_release:
         parser.error('--rebuild-ontology and --ontology-release are mutually exclusive')
     if Path(args.chain_id).name != args.chain_id or args.chain_id in {'.', '..'}:
@@ -99,6 +101,8 @@ def main(argv=None) -> int:
         "errors": [],
         "note": "仅使用显式发布的 release 抽取；本体候选生成成功不代表发布成功。",
         "rebuild_ontology": args.rebuild_ontology,
+        "ontology_only": args.ontology_only,
+        "triplet_extraction_enabled": not args.ontology_only,
         "worker_pid": os.getpid(),
     }
     write_json(status_path, state)
@@ -139,7 +143,8 @@ def main(argv=None) -> int:
                     progress=manifest.get('progress'), stage_status=manifest.get('stage_status'), updated_at=now_iso())
                 write_json(status_path, state)
             ontology_manifest = run_ontology_pipeline(input_path, ontology_config,
-                write_compatibility=True, progress_callback=ontology_progress)
+                write_compatibility=True, progress_callback=ontology_progress,
+                resume_successes_path=args.resume_ontology_successes)
             state["ontology_run_id"] = ontology_manifest.get("run_id")
             state["ontology_status"] = ontology_manifest.get("status")
             state["ontology_manifest"] = str(
@@ -156,6 +161,14 @@ def main(argv=None) -> int:
                     'message': '自动发布未启用或仍有待审候选；请发布本体后指定 --ontology-release'})
                 write_json(status_path, state)
                 return 2
+
+        if args.ontology_only:
+            build_status = ontology_manifest.get('status')
+            succeeded = build_status in {'succeeded', 'succeeded_empty'}
+            state.update(status='succeeded' if succeeded else build_status,
+                stage='complete', finished_at=now_iso(), ontology_build_status=build_status)
+            write_json(status_path, state)
+            return 0 if succeeded else 2
 
         state["stage"] = "triplet_extraction"
         state["status"] = "running"

@@ -52,8 +52,10 @@ def retryable_error(error):
     name = type(error).__name__.lower()
     text = str(error).lower()
     return (isinstance(error, (TimeoutError, ConnectionError))
+            or name in {'remoteprotocolerror', 'apiconnectionerror', 'readerror', 'writeerror'}
             or "timeout" in name or "connection" in name
-            or any(marker in text for marker in ("timed out", "timeout", "429", "502", "503", "504")))
+            or any(marker in text for marker in ("timed out", "timeout", "429", "502", "503", "504",
+                'incomplete chunked read', 'peer closed connection')))
 
 
 def retry_delay(attempt):

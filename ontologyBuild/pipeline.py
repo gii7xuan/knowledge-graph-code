@@ -89,7 +89,14 @@ def write_json(path: str | Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp_path, path)
+    for attempt in range(8):
+        try:
+            os.replace(tmp_path, path)
+            break
+        except PermissionError:
+            if attempt == 7:
+                raise
+            time.sleep(min(.1 * 2 ** attempt, 1))
 
 
 def sha256_file(path: str | Path) -> str:
@@ -159,6 +166,8 @@ class _MockResponse:
 
 class MockOntologyClient:
     """Offline client for tests and smoke checks."""
+
+    is_mock_ontology_client = True
 
     class _Chat:
         class _Completions:
@@ -252,6 +261,7 @@ def extract_with_llm(
     module_index: dict[str, Any],
     run_id: str,
     progress_callback=None,
+    verified_successes=None,
 ) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]], dict[str, Any]]:
     ordered = {}
     retry_count = config.max_retries + 1
@@ -264,14 +274,17 @@ def extract_with_llm(
         context = context_builder.for_chunk(chunk)
         key = fingerprint(["ontology_chunk_v2", source_version, chunk, context, config.model,
                            config.openai_base_url or config.qwen_base_url, config.extraction_engine,
-                           config.max_output_tokens, config.adaptive_retry_chunk_size, config.adaptive_retry_chunk_overlap])
+                           config.max_output_tokens, config.stream_responses, config.thinking_mode, config.adaptive_retry_chunk_size, config.adaptive_retry_chunk_overlap])
         try:
-            chunk_result = checkpoint.get(key)
+            reused = (verified_successes or {}).get(chunk['chunk_id'])
+            chunk_result = deepcopy(reused['payload']) if reused else checkpoint.get(key)
             resumed = chunk_result is not None
             if not resumed:
                 chunk_result = extract_candidates_from_chunk(
                     chunk, retry_count=retry_count, ontology_context=context, llm_client=client,
                     model=config.model or "mock-model", max_output_tokens=config.max_output_tokens,
+                    stream_responses=config.stream_responses and config.extraction_engine != 'mock',
+                    thinking_mode=config.thinking_mode,
                     adaptive_retry_chunk_size=config.adaptive_retry_chunk_size,
                     adaptive_retry_chunk_overlap=config.adaptive_retry_chunk_overlap,
                     request_gate=gate, split_pool=split_pool,
@@ -288,7 +301,12 @@ def extract_with_llm(
                 raise
             return None, {"chunk_id": chunk["chunk_id"], "status": "failed", "error": str(exc)}
     with SplitPool(config.ontology_max_workers) as split_pool:
-        for ordinal, result in bounded_results(extract, chunks, config.ontology_max_workers):
+        # Materialize proven successes first; keep source ordinals for the final
+        # merge so scheduling order never changes the resulting source order.
+        work_items = sorted(enumerate(chunks),
+            key=lambda item: (item[1]['chunk_id'] not in (verified_successes or {}), item[0]))
+        for scheduled_ordinal, result in bounded_results(extract, [item[1] for item in work_items], config.ontology_max_workers):
+            ordinal = work_items[scheduled_ordinal][0]
             ordered[ordinal] = result
             state = result[1]
             detail = {"completed_chunks": len(ordered), "total_chunks": total_chunks,
@@ -382,6 +400,7 @@ def run_ontology_pipeline(
     write_compatibility: bool = True,
     base_ontology_path=None,
     llm_ontology_reviewer=None,
+    resume_successes_path=None,
 ) -> dict[str, Any]:
     config = config or OntologyPipelineConfig.from_env()
     config.validate()
@@ -453,6 +472,29 @@ def run_ontology_pipeline(
             raise RuntimeError("文档过滤后没有可抽取正文片段")
 
         ontology = load_ontology(base_path)
+        verified_successes = {}
+        if resume_successes_path:
+            receipt = json.loads(Path(resume_successes_path).read_text(encoding='utf-8'))
+            prior = json.loads((RUNS_DIR / receipt['previous_run_id'] / 'manifest.json').read_text(encoding='utf-8'))
+            if (receipt['source_snapshot'] != prior['input_snapshot']
+                    or receipt['source_snapshot']['markdown']['sha256'] != sha256_file(markdown_path)
+                    or receipt['source_snapshot']['ontology']['sha256'] != sha256_file(base_path)
+                    or receipt['previous_model'] != config.model):
+                raise ValueError('successful checkpoint source/ontology/model binding mismatch')
+            for field in ('chunk_size', 'chunk_overlap', 'context_max_chars', 'domain', 'module_rules'):
+                if prior['config'].get(field) != public_config(config).get(field):
+                    raise ValueError('successful checkpoint context configuration changed: ' + field)
+            included_ids = {chunk['chunk_id'] for chunk in chunks}
+            for identity, record in receipt['chunks'].items():
+                original = json.loads(Path(record['checkpoint_file']).read_text(encoding='utf-8'))
+                if (identity not in included_ids or original['payload'] != record['payload']
+                        or original['payload_hash'] != fingerprint(record['payload'])
+                        or record['payload_hash'] != original['payload_hash']):
+                    raise ValueError('successful checkpoint receipt does not match its immutable payload')
+                verified_successes[identity] = record
+            manifest['checkpoint_reuse'] = {'previous_run_id': receipt['previous_run_id'],
+                'verified_chunks': len(verified_successes), 'receipt': str(Path(resume_successes_path).resolve()),
+                'old_model_outputs_preserved': True}
         context_builder = OntologyContextBuilder(
             ontology,
             ontology_path=base_path,
@@ -478,6 +520,7 @@ def run_ontology_pipeline(
             module_index=preprocess["module_index"],
             run_id=run_id,
             progress_callback=extraction_progress,
+            verified_successes=verified_successes,
         )
         candidate_count = sum(len(raw_candidates.get(field, [])) for field in RESULT_FIELDS)
         extraction_status = run_status_from_stats(extraction_stats, candidate_count)

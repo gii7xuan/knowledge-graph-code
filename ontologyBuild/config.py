@@ -38,11 +38,13 @@ class OntologyPipelineConfig:
     auto_accept_new: bool = True
     corpus_role: str = "build"
     timeout_seconds: int = 180
-    max_retries: int = 2
+    max_retries: int = 4
     context_max_chars: int = 8000
     chunk_size: int = 600
     chunk_overlap: int = 80
-    max_output_tokens: int = 1500
+    max_output_tokens: int = 8192
+    stream_responses: bool = True
+    thinking_mode: str = 'disabled'
     adaptive_retry_chunk_size: int = 400
     adaptive_retry_chunk_overlap: int = 40
     base_policy: str = "strict"
@@ -57,7 +59,7 @@ class OntologyPipelineConfig:
     domain: str = ""
     ontology_name: str = ""
     module_rules: tuple = ()
-    ontology_max_workers: int = 8
+    ontology_max_workers: int = 2
     rpm_limit: int = 0
     tpm_limit: int = 0
     resume_from_checkpoint: bool = True
@@ -97,11 +99,13 @@ class OntologyPipelineConfig:
             "auto_accept_new": bool_env("ONTOLOGY_AUTO_ACCEPT_NEW", True),
             "corpus_role": env.get("ONTOLOGY_CORPUS_ROLE", "build").strip().lower(),
             "timeout_seconds": int_env("ONTOLOGY_TIMEOUT_SECONDS", 180),
-            "max_retries": int_env("ONTOLOGY_MAX_RETRIES", 2),
+            "max_retries": int_env("ONTOLOGY_MAX_RETRIES", 4),
             "context_max_chars": int_env("ONTOLOGY_CONTEXT_MAX_CHARS", 8000),
             "chunk_size": int_env("ONTOLOGY_CHUNK_SIZE", 600),
             "chunk_overlap": int_env("ONTOLOGY_CHUNK_OVERLAP", 80),
-            "max_output_tokens": int_env("ONTOLOGY_MAX_OUTPUT_TOKENS", 1500),
+            "max_output_tokens": int_env("ONTOLOGY_MAX_OUTPUT_TOKENS", 8192),
+            "stream_responses": boolean(env.get('ONTOLOGY_STREAM_RESPONSES', 'true')),
+            "thinking_mode": env.get('ONTOLOGY_THINKING_MODE', 'disabled').strip().lower(),
             "adaptive_retry_chunk_size": int_env("ONTOLOGY_ADAPTIVE_RETRY_CHUNK_SIZE", 400),
             "adaptive_retry_chunk_overlap": int_env("ONTOLOGY_ADAPTIVE_RETRY_CHUNK_OVERLAP", 40),
             "base_policy": env.get("ONTOLOGY_BASE_POLICY", "strict").strip().lower(),
@@ -115,7 +119,7 @@ class OntologyPipelineConfig:
             "openai_base_url": env.get("OPENAI_BASE_URL", ""),
             "qwen_base_url": env.get("QWEN_BASE_URL") or legacy_defaults.get("base_url", ""),
             "max_chunks": max_chunks,
-            "ontology_max_workers": int_env("ONTOLOGY_MAX_WORKERS", 8),
+            "ontology_max_workers": int_env("ONTOLOGY_MAX_WORKERS", 2),
             "rpm_limit": int_env("KG_LLM_RPM_LIMIT", 0),
             "tpm_limit": int_env("KG_LLM_TPM_LIMIT", 0),
             "resume_from_checkpoint": boolean(env.get("KG_RESUME_FROM_CHECKPOINT", "true")),
@@ -131,7 +135,9 @@ class OntologyPipelineConfig:
         return config
 
     def validate(self) -> None:
-        for name in ('skip_llm_ontology_review', 'skip_human_ontology_review', 'auto_publish_ontology', 'auto_accept_new'):
+        if self.thinking_mode not in {'enabled', 'disabled', 'unset'}:
+            raise ValueError('ONTOLOGY_THINKING_MODE must be enabled, disabled or unset')
+        for name in ('skip_llm_ontology_review', 'skip_human_ontology_review', 'auto_publish_ontology', 'auto_accept_new', 'stream_responses'):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(name + ' must be a boolean')
         if self.ontology_max_workers < 1 or self.rpm_limit < 0 or self.tpm_limit < 0:
@@ -218,7 +224,7 @@ def create_llm_client(config: OntologyPipelineConfig, *, environ: Optional[dict[
             timeout=config.timeout_seconds,
             max_retries=0,
         )
-    return OpenAI(
+    client = OpenAI(
         api_key=api_key,
         base_url=base_url,
         timeout=config.timeout_seconds,
@@ -231,6 +237,10 @@ def create_llm_client(config: OntologyPipelineConfig, *, environ: Optional[dict[
                                 max_keepalive_connections=max(8, config.ontology_max_workers)),
         ),
     )
+    # Each source request owns its connection pool. Closing one failed stream
+    # must never close the shared pool underneath another extraction worker.
+    client._ontology_client_factory = lambda: create_llm_client(config, environ=environ)
+    return client
 
 
 def public_config(config: OntologyPipelineConfig) -> dict[str, Any]:
@@ -249,6 +259,8 @@ def public_config(config: OntologyPipelineConfig) -> dict[str, Any]:
         "chunk_size": config.chunk_size,
         "chunk_overlap": config.chunk_overlap,
         "max_output_tokens": config.max_output_tokens,
+        "stream_responses": config.stream_responses,
+        "thinking_mode": config.thinking_mode,
         "adaptive_retry_chunk_size": config.adaptive_retry_chunk_size,
         "adaptive_retry_chunk_overlap": config.adaptive_retry_chunk_overlap,
         "base_policy": config.base_policy,

@@ -53,10 +53,10 @@ REVIEW_JSON_PATH = "ontologyBuild/ontology_candidates_review.json"
 PROCESSING_LOG_PATH = "ontologyBuild/ontology_candidates_processing.json"
 
 DEFAULT_LLM_TIMEOUT_SECONDS = 180
-RETRY_BACKOFF_BASE_SECONDS = 1.0
-RETRY_BACKOFF_MAX_SECONDS = 8.0
+RETRY_BACKOFF_BASE_SECONDS = 2.0
+RETRY_BACKOFF_MAX_SECONDS = 30.0
 RETRY_BACKOFF_JITTER_RATIO = 0.2
-DEFAULT_MAX_OUTPUT_TOKENS = 1500
+DEFAULT_MAX_OUTPUT_TOKENS = 8192
 DEFAULT_ADAPTIVE_RETRY_CHUNK_SIZE = 400
 DEFAULT_ADAPTIVE_RETRY_CHUNK_OVERLAP = 40
 
@@ -129,7 +129,7 @@ def retry_backoff_seconds(
         raise ValueError("退避时间必须大于 0")
     if jitter_ratio < 0:
         raise ValueError("jitter_ratio 不能小于 0")
-    exponential = min(max_seconds, base_seconds * (2 ** (failed_attempt - 1)))
+    exponential = min(max_seconds, (2., 5., 10., 20.)[min(failed_attempt - 1, 3)] * base_seconds / 2.)
     jitter = random.uniform(0.0, exponential * jitter_ratio)
     return min(max_seconds, exponential + jitter)
 
@@ -252,6 +252,59 @@ def normalize_extraction_result(parsed, chunk):
     return parsed
 
 
+class OutputTruncatedError(ValueError):
+    """The provider exhausted its output budget before completing the JSON."""
+
+
+def _complete_json_text(llm_client, request_gate, *, stream_responses, thinking_mode='disabled', **kwargs):
+    """Drain SSE inside the gate so stream lifetime counts towards concurrency."""
+    from types import SimpleNamespace
+    use_stream = stream_responses and not getattr(llm_client, 'is_mock_ontology_client', False)
+
+    def consume(client, request):
+        response = client.chat.completions.create(**request)
+        if hasattr(response, 'choices'):
+            choice = response.choices[0]
+            return SimpleNamespace(text=choice.message.content,
+                finish_reason=getattr(choice, 'finish_reason', None), usage=getattr(response, 'usage', None))
+        parts, finish, usage = [], None, None
+        try:
+            for chunk in response:
+                usage = getattr(chunk, 'usage', None) or usage
+                for choice in getattr(chunk, 'choices', []) or []:
+                    content = getattr(getattr(choice, 'delta', None), 'content', None)
+                    if content:
+                        parts.append(content)
+                    finish = getattr(choice, 'finish_reason', None) or finish
+            if finish is None:
+                raise ConnectionError('stream ended without a terminal completion; provider outcome unknown')
+            return SimpleNamespace(text=''.join(parts), finish_reason=finish, usage=usage)
+        finally:
+            close = getattr(response, 'close', None)
+            if close:
+                close()
+
+    def complete(**request):
+        factory = getattr(llm_client, '_ontology_client_factory', None)
+        client = factory() if factory else llm_client
+        try:
+            return consume(client, request)
+        finally:
+            if factory:
+                client.close()
+
+    if use_stream:
+        kwargs.update(stream=True, stream_options={'include_usage': True})
+    if thinking_mode not in {'enabled', 'disabled', 'unset'}:
+        raise ValueError('unsupported ontology thinking mode')
+    if thinking_mode != 'unset' and not getattr(llm_client, 'is_mock_ontology_client', False):
+        kwargs['extra_body'] = {'thinking': {'type': thinking_mode}}
+    response = request_gate.call(complete, **kwargs)
+    if response.finish_reason in {'length', 'max_tokens', 'incomplete'}:
+        raise OutputTruncatedError('ontology output truncated: finish_reason=' + response.finish_reason)
+    return response.text, response.finish_reason
+
+
 def extract_candidates_from_chunk(
     chunk,
     retry_count=3,
@@ -267,13 +320,17 @@ def extract_candidates_from_chunk(
     split_pool=None,
     checkpoint=None,
     checkpoint_namespace="",
+    stream_responses=True,
+    split_depth=0,
+    max_split_depth=2,
+    thinking_mode='disabled',
 ):
     """调用 LLM，从一个文档片段中抽取候选类别、关系、domain 和 range。"""
     ontology_context = ontology_context or {}
     llm_client = llm_client or create_default_client()
     model = model or MODEL
     if request_gate is None:
-        options = performance_options(prefix="ONTOLOGY")
+        options = performance_options({'max_workers': int(os.environ.get('ONTOLOGY_MAX_WORKERS', 2))}, prefix="ONTOLOGY")
         request_gate = RequestGate(options["max_workers"], options["rpm_limit"], options["tpm_limit"])
     if not model:
         raise ValueError("缺少 ONTOLOGY_MODEL，不能执行真实 LLM 本体抽取")
@@ -579,7 +636,7 @@ chunk_text:
     retry_feedback = ""
     attempts = []
     checkpoint_key = fingerprint(["ontology_request_v1", checkpoint_namespace, system_prompt, user_prompt,
-                                  model, max_output_tokens, str(getattr(llm_client, "base_url", ""))])
+                                  model, max_output_tokens, stream_responses, thinking_mode, str(getattr(llm_client, "base_url", ""))])
     cached = checkpoint.get(checkpoint_key) if checkpoint else None
     if cached is not None:
         return cached
@@ -591,7 +648,9 @@ chunk_text:
                     "\n\n【上一次输出错误，请修正后重新输出】\n"
                     f"{retry_feedback}"
                 )
-            response = request_gate.call(llm_client.chat.completions.create,
+            text, finish_reason = _complete_json_text(llm_client, request_gate,
+                stream_responses=stream_responses,
+                thinking_mode=thinking_mode,
                 model=model,
                 messages=[
                     {"role": "system", "content": system_prompt},
@@ -601,18 +660,11 @@ chunk_text:
                 temperature=0.0,
                 max_tokens=max_output_tokens,
             )
-            parsed = json.loads(response.choices[0].message.content)
+            parsed = json.loads(text)
             result = normalize_extraction_result(parsed, chunk)
             if checkpoint:
                 checkpoint.put(checkpoint_key, result)
             return result
-        except json.JSONDecodeError as error:
-            attempts.append({"attempt": attempt, "error_type": "json_decode", "message": str(error)})
-            print(
-                f"片段 {chunk['chunk_id']} 第 {attempt}/{retry_count} 次 JSON 解析失败，"
-                f"要求 LLM 重新输出: {error}"
-            )
-            retry_feedback = f"上一次输出不是合法 JSON：{error}"
         except SchemaValidationError as error:
             attempts.append({"attempt": attempt, "error_type": "schema_validation", "message": str(error)})
             print(
@@ -623,24 +675,36 @@ chunk_text:
         except Exception as error:
             if getattr(error, 'abort_source_dispatch', False):
                 raise
-            attempts.append({"attempt": attempt, "error_type": type(error).__name__, "message": str(error)})
+            chain, cause, seen = [], error, set()
+            while cause is not None and id(cause) not in seen:
+                seen.add(id(cause))
+                chain.append({'error_type': type(cause).__name__, 'message': str(cause)})
+                cause = cause.__cause__ or cause.__context__
+            from review_agent.review_observability import redact
+            chain = redact(chain)
+            attempts.append({"attempt": attempt, "error_type": type(error).__name__, "message": str(error),
+                             'error_chain': chain, 'split_depth': split_depth})
+            print(f"片段 {chunk['chunk_id']} 异常链: {json.dumps(chain, ensure_ascii=False)}", flush=True)
             print(
                 f"片段 {chunk['chunk_id']} 第 {attempt}/{retry_count} 次抽取失败: {error}"
             )
             if (
-                attempt == 1
+                (attempt == 1 or isinstance(error, (OutputTruncatedError, json.JSONDecodeError)))
                 and adaptive_split_on_timeout
-                and is_timeout_error(error)
-                and len(str(chunk.get("content") or "")) > adaptive_retry_chunk_size
+                and split_depth < max_split_depth
+                and (is_timeout_error(error) or isinstance(error, (OutputTruncatedError, json.JSONDecodeError)))
+                and len(str(chunk.get("content") or "")) > 150
             ):
                 wait_before_retry(chunk["chunk_id"], attempt)
+                child_size = max(150, min(adaptive_retry_chunk_size,
+                    len(str(chunk.get('content') or '')) // 2))
                 parts = split_chunk_for_timeout_retry(
                     chunk,
-                    chunk_size=adaptive_retry_chunk_size,
-                    chunk_overlap=adaptive_retry_chunk_overlap,
+                    chunk_size=child_size,
+                    chunk_overlap=min(adaptive_retry_chunk_overlap, child_size // 8),
                 )
                 print(
-                    f"片段 {chunk['chunk_id']} 首次超时，拆分为 {len(parts)} 个子片段后重试。"
+                    f"片段 {chunk['chunk_id']} 首次超时、截断或 JSON 不完整，拆分为 {len(parts)} 个子片段后重试。"
                 )
                 def extract_part(part):
                     part_chunk = dict(chunk)
@@ -653,16 +717,20 @@ chunk_text:
                             model=model,
                             allow_empty_on_failure=allow_empty_on_failure,
                             max_output_tokens=max_output_tokens,
-                            adaptive_split_on_timeout=False,
-                            adaptive_retry_chunk_size=adaptive_retry_chunk_size,
+                            adaptive_split_on_timeout=adaptive_split_on_timeout,
+                            split_depth=split_depth + 1,
+                            max_split_depth=max_split_depth,
+                            adaptive_retry_chunk_size=child_size,
                             adaptive_retry_chunk_overlap=adaptive_retry_chunk_overlap,
                             request_gate=request_gate,
                             split_pool=split_pool,
                             checkpoint=checkpoint,
                             checkpoint_namespace=checkpoint_namespace,
+                            stream_responses=stream_responses,
+                            thinking_mode=thinking_mode,
                         )
                 if split_pool is None:
-                    with SplitPool(performance_options(prefix="ONTOLOGY")["max_workers"]) as local_pool:
+                    with SplitPool(int(os.environ.get('ONTOLOGY_MAX_WORKERS', 2))) as local_pool:
                         part_results = local_pool.map(extract_part, parts)
                 else:
                     part_results = split_pool.map(extract_part, parts)
@@ -670,7 +738,13 @@ chunk_text:
                 if checkpoint:
                     checkpoint.put(checkpoint_key, result)
                 return result
-            if not retryable_error(error):
+            if isinstance(error, OutputTruncatedError):
+                # Smaller fragments still cannot fit: preserve the explicit
+                # failure rather than repeating the same exhausted allowance.
+                break
+            if isinstance(error, json.JSONDecodeError):
+                retry_feedback = f"上一次输出不是合法 JSON：{error}"
+            elif not retryable_error(error):
                 break
             if attempt < retry_count:
                 wait_before_retry(chunk["chunk_id"], attempt)
@@ -684,7 +758,12 @@ chunk_text:
 
 def extract_ontology_candidates(chunks, ontology_context=None, llm_client=None, model=None, *, settings=None):
     """Bounded chunk extraction, merged in input order."""
-    settings = settings or {}
+    settings = dict(settings or {})
+    from llm_runtime import boolean
+    settings.setdefault('max_workers', int(os.environ.get('ONTOLOGY_MAX_WORKERS', 2)))
+    stream_responses = boolean(settings.get('stream_responses', os.environ.get('ONTOLOGY_STREAM_RESPONSES', 'true')))
+    thinking_mode = settings.get('thinking_mode', os.environ.get('ONTOLOGY_THINKING_MODE', 'disabled'))
+    max_output_tokens = int(settings.get('max_output_tokens', os.environ.get('ONTOLOGY_MAX_OUTPUT_TOKENS', 8192)))
     options = performance_options(settings, prefix="ONTOLOGY")
     llm_client = llm_client or create_default_client()
     gate = RequestGate(options["max_workers"], options["rpm_limit"], options["tpm_limit"])
@@ -696,12 +775,14 @@ def extract_ontology_candidates(chunks, ontology_context=None, llm_client=None, 
         def extract(chunk):
             key = fingerprint(["ontology_candidates_v2", chunk, ontology_context, model or MODEL,
                                str(getattr(llm_client, "base_url", "")),
-                               source_version])
+                               source_version, stream_responses, max_output_tokens, thinking_mode])
             cached = checkpoint.get(key) if checkpoint else None
             if cached is not None:
                 return cached
             result = extract_candidates_from_chunk(chunk, ontology_context=ontology_context,
                 llm_client=llm_client, model=model, request_gate=gate, split_pool=split_pool,
+                stream_responses=stream_responses, max_output_tokens=max_output_tokens,
+                thinking_mode=thinking_mode,
                 checkpoint=checkpoint, checkpoint_namespace=source_version)
             if checkpoint:
                 checkpoint.put(key, result)
