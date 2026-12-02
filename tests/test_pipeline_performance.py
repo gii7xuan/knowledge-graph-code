@@ -102,16 +102,16 @@ class PipelinePerformanceTests(unittest.TestCase):
                                     run_id="run_fixture", settings={"checkpoint_dir": directory})
         self.assertEqual(result["model_calls"], 1)
 
-    def test_split_children_run_concurrently_without_worker_deadlock(self):
+    def test_partial_coverage_is_not_repeatedly_split(self):
         text = "A relates B. C relates D. E relates F. G relates H."
         index = build_document_index(split_markdown_text(text, "fixture", 600, 0))
         def respond(source):
             return {"triplets": [], "coverage_status": "partial" if len(source["core_text"]) > 25 else "complete_for_supplied_scope"}
         client = ConcurrentClient(respond)
         result = self.extract(index, client, max_workers=2, max_split_depth=2, min_scope_chars=4)
-        self.assertEqual(result["status"], "completed_for_selected_policy")
-        self.assertTrue(result["requests"][0]["recovered_by_subscopes"])
-        self.assertEqual(client.peak, 2)
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(len(client.calls), 1)
+        self.assertNotIn('recovered_by_subscopes', result['requests'][0])
 
     def test_permanent_http_failure_is_not_retried(self):
         class BadRequest(Exception):

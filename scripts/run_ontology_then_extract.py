@@ -68,8 +68,15 @@ def parse_args(argv=None):
     parser.add_argument("--rebuild-ontology", action="store_true", help="重新构建并发布本体，不跳过构建阶段")
     parser.add_argument("--ontology-only", action="store_true", help="只重新构建本体，完成后退出，不启动三元组抽取")
     parser.add_argument("--resume-ontology-successes", type=Path, help="经过来源、本体和载荷核对的成功片段复用回执")
+    parser.add_argument("--retry-failed-ontology-run", type=Path, help="只重新请求指定本体运行的失败段，复用成功段")
+    parser.add_argument("--model-config-id", help="config/workbench_models.json 中的模型连接 ID")
+    parser.add_argument("--use-model-env", action="store_true", help="使用进程环境中的模型连接，不从配置文件覆盖凭据")
     parser.add_argument("--max-chunks", type=int, help="候选v4抽取的来源范围上限；未处理范围记录为不完整")
     args = parser.parse_args(argv)
+    if args.use_model_env and args.model_config_id:
+        parser.error('--use-model-env and --model-config-id are mutually exclusive')
+    if args.retry_failed_ontology_run:
+        args.ontology_only = True
     if args.ontology_only:
         args.rebuild_ontology = True
     if args.rebuild_ontology and args.ontology_release:
@@ -115,7 +122,18 @@ def main(argv=None) -> int:
         if not review_config.is_file():
             raise FileNotFoundError(f"找不到审核配置: {review_config}")
 
-        load_llm_config(llm_config)
+        if args.use_model_env:
+            if not all(os.environ.get(key) for key in ('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'ONTOLOGY_MODEL')):
+                raise ValueError('model connection environment is incomplete')
+        elif args.model_config_id:
+            models = json.loads((ROOT / 'config/workbench_models.json').read_text(encoding='utf-8'))['models']
+            selected = next(m for m in models if m['id'] == args.model_config_id)
+            if not all(selected.get(key) for key in ('api_key', 'base_url', 'model')):
+                raise ValueError('selected model connection is incomplete')
+            os.environ.update(OPENAI_API_KEY=selected['api_key'], OPENAI_BASE_URL=selected['base_url'],
+                              OPENAI_MODEL=selected['model'], ONTOLOGY_MODEL=selected['model'])
+        else:
+            load_llm_config(llm_config)
         state["model"] = os.environ["ONTOLOGY_MODEL"]
         state["status"] = "running"
         write_json(status_path, state)
@@ -144,7 +162,8 @@ def main(argv=None) -> int:
                 write_json(status_path, state)
             ontology_manifest = run_ontology_pipeline(input_path, ontology_config,
                 write_compatibility=True, progress_callback=ontology_progress,
-                resume_successes_path=args.resume_ontology_successes)
+                resume_successes_path=args.resume_ontology_successes,
+                retry_failed_run_path=args.retry_failed_ontology_run)
             state["ontology_run_id"] = ontology_manifest.get("run_id")
             state["ontology_status"] = ontology_manifest.get("status")
             state["ontology_manifest"] = str(

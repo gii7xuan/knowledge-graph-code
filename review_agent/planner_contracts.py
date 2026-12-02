@@ -170,6 +170,7 @@ def argument_schemas(include_disputes=False,include_resolution=False):
     changes['properties']['qualifiers']['properties']['polarity']={'enum':['positive','negative','unknown']}
     changes['properties']['qualifiers']['properties']['modality']={'enum':[None,*sorted(MODALITIES)]}
     changes['properties']['value']={'type':['string','number','boolean','null']}
+    changes['properties']['tail_kind']={'enum':['entity','literal','event','proposition']}
     if include_resolution:
         from copy import deepcopy
         from extract_triplets.semantic_context import SCHEMA

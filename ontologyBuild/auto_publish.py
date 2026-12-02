@@ -11,8 +11,9 @@ VERSION = 'ontology_auto_lint_v3'
 
 
 class OntologyLintError(ValueError):
-    def __init__(self, report):
+    def __init__(self, report, ontology=None):
         self.report = report
+        self.ontology = ontology
         super().__init__('ontology auto lint failed: ' + str(report.get('validation', {}).get('errors', [])))
 
 
@@ -329,6 +330,11 @@ def auto_lint_and_enrich_ontology(ontology, *, root_fallback_warning_ratio=0.5):
                 repairs.append({'code': 'DANGLING_PARENT_REATTACHED', 'id': key, 'reference': parent, 'target': target})
                 if key == target:
                     continue
+            if key == target:
+                repairs.append({'code': 'SELF_PARENT_REMOVED', 'id': key,
+                                'reference': parent, 'target': target,
+                                'reason': 'A class cannot be its own strict superclass, including through an alias.'})
+                continue
             resolved.append(target)
         row['parents'] = sorted(set(resolved))
         row['parent'] = row['parents'][0] if row['parents'] else None
@@ -432,7 +438,7 @@ def auto_lint_and_enrich_ontology(ontology, *, root_fallback_warning_ratio=0.5):
             'message': '根类回退关系比例偏高，请检查抽取的端点类型与约束材料。'})
     report.update(validation=validation, passed=validation['valid'], repair_count=len(repairs))
     if not validation['valid']:
-        raise OntologyLintError(report)
+        raise OntologyLintError(report, ontology=result)
     report['ontology_version'] = hashlib.sha256(json.dumps(result, ensure_ascii=False, sort_keys=True,
         separators=(',', ':'), allow_nan=False).encode('utf-8')).hexdigest()
     return result, report

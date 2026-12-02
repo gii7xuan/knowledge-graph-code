@@ -13,6 +13,30 @@ from pathlib import Path
 from uuid import uuid4
 
 
+def atomic_write_json(path, payload, *, replace_attempts=8):
+    """Publish JSON atomically, tolerating brief Windows reader/file-indexer locks."""
+    if replace_attempts < 1:
+        raise ValueError('replace_attempts must be positive')
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(target.name + '.' + uuid4().hex + '.tmp')
+    try:
+        with temporary.open('w', encoding='utf-8') as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        for attempt in range(replace_attempts):
+            try:
+                os.replace(temporary, target)
+                return
+            except PermissionError:
+                if attempt + 1 == replace_attempts:
+                    raise
+                time.sleep(min(0.05 * 2 ** attempt, 1.0))
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def fingerprint(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
                                      separators=(",", ":")).encode("utf-8")).hexdigest()

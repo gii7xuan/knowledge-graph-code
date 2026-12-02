@@ -324,6 +324,7 @@ def extract_candidates_from_chunk(
     split_depth=0,
     max_split_depth=2,
     thinking_mode='disabled',
+    compact_output=False,
 ):
     """调用 LLM，从一个文档片段中抽取候选类别、关系、domain 和 range。"""
     ontology_context = ontology_context or {}
@@ -633,6 +634,19 @@ chunk_text:
 }}
 """.strip()
 
+    if compact_output:
+        # Keep the six-field contract while avoiding verbose optional material.
+        user_prompt = user_prompt[:user_prompt.index('  "ontology_mapping": [')] + (
+            '  "ontology_mapping": [],\n  "uncertain_candidates": []\n}')
+        compact_rules = (
+            '\n\n【本次精简抽取模式，优先于前述可选候选规则】\n'
+            'ontology_mapping 和 uncertain_candidates 必须固定返回空数组 []。'
+            '不输出无法确认的候选；保留有原文证据的类别、对象属性、数据属性和约束。'
+            'reason 使用简短理由，evidence 使用足以支持候选的最短原文片段。'
+            '不得为缩短输出而遗漏有证据的类别、关系或合法 domain/range 组合。')
+        system_prompt += compact_rules
+        user_prompt += compact_rules
+
     retry_feedback = ""
     attempts = []
     checkpoint_key = fingerprint(["ontology_request_v1", checkpoint_namespace, system_prompt, user_prompt,
@@ -661,6 +675,8 @@ chunk_text:
                 max_tokens=max_output_tokens,
             )
             parsed = json.loads(text)
+            if compact_output and (parsed.get('ontology_mapping') or parsed.get('uncertain_candidates')):
+                raise SchemaValidationError('精简模式要求 ontology_mapping 和 uncertain_candidates 均为空数组')
             result = normalize_extraction_result(parsed, chunk)
             if checkpoint:
                 checkpoint.put(checkpoint_key, result)
@@ -728,6 +744,7 @@ chunk_text:
                             checkpoint_namespace=checkpoint_namespace,
                             stream_responses=stream_responses,
                             thinking_mode=thinking_mode,
+                            compact_output=compact_output,
                         )
                 if split_pool is None:
                     with SplitPool(int(os.environ.get('ONTOLOGY_MAX_WORKERS', 2))) as local_pool:
@@ -763,6 +780,7 @@ def extract_ontology_candidates(chunks, ontology_context=None, llm_client=None, 
     settings.setdefault('max_workers', int(os.environ.get('ONTOLOGY_MAX_WORKERS', 2)))
     stream_responses = boolean(settings.get('stream_responses', os.environ.get('ONTOLOGY_STREAM_RESPONSES', 'true')))
     thinking_mode = settings.get('thinking_mode', os.environ.get('ONTOLOGY_THINKING_MODE', 'disabled'))
+    compact_output = boolean(settings.get('compact_output', os.environ.get('ONTOLOGY_COMPACT_OUTPUT', 'false')))
     max_output_tokens = int(settings.get('max_output_tokens', os.environ.get('ONTOLOGY_MAX_OUTPUT_TOKENS', 8192)))
     options = performance_options(settings, prefix="ONTOLOGY")
     llm_client = llm_client or create_default_client()
@@ -775,7 +793,7 @@ def extract_ontology_candidates(chunks, ontology_context=None, llm_client=None, 
         def extract(chunk):
             key = fingerprint(["ontology_candidates_v2", chunk, ontology_context, model or MODEL,
                                str(getattr(llm_client, "base_url", "")),
-                               source_version, stream_responses, max_output_tokens, thinking_mode])
+                               source_version, stream_responses, max_output_tokens, thinking_mode, compact_output])
             cached = checkpoint.get(key) if checkpoint else None
             if cached is not None:
                 return cached
@@ -783,6 +801,7 @@ def extract_ontology_candidates(chunks, ontology_context=None, llm_client=None, 
                 llm_client=llm_client, model=model, request_gate=gate, split_pool=split_pool,
                 stream_responses=stream_responses, max_output_tokens=max_output_tokens,
                 thinking_mode=thinking_mode,
+                compact_output=compact_output,
                 checkpoint=checkpoint, checkpoint_namespace=source_version)
             if checkpoint:
                 checkpoint.put(key, result)

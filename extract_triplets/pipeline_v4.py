@@ -6,6 +6,9 @@ import hashlib
 import json
 import time
 import threading
+import os
+from copy import deepcopy
+from types import SimpleNamespace
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
@@ -17,7 +20,7 @@ from document.index_integrity import validate_document_index
 from schema.subontology_retriever import SubOntologyRetriever
 from .candidate_contract import RESPONSE_SCHEMA, normalize_candidate
 from llm_runtime import (CallBudget, JsonCheckpoint, RequestGate, fingerprint,
-                         performance_options, retryable_error, retry_delay)
+                         performance_options, retryable_error, retry_delay, atomic_write_json, boolean)
 
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "extraction_v5.txt"
 
@@ -25,6 +28,76 @@ PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "extraction_v5.t
 def prompt_template():
     text = PROMPT_PATH.read_text(encoding="utf-8")
     return text, hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def compact_contract():
+    """A wire example, rather than a full repeated JSON Schema."""
+    fields = ('polarity', 'condition', 'time_scope', 'applicability', 'modality', 'quantifier')
+    item = {'head': '主体原文', 'surface_relation': '谓词原文', 'tail': '客体原文',
+        'head_type_candidate': None, 'tail_type_candidate': None, 'relation_id_candidate': None,
+        'schema_hint': 'needs_full_schema_lookup', 'tail_kind': 'entity',
+        'qualifiers': dict.fromkeys(fields), 'qualifier_status': dict.fromkeys(fields, 'not_stated'),
+        'semantic_context': {'entity_mentions': {side: {'entity_surface': None,
+            'canonical_entity': None, 'referent_scope': None} for side in ('head', 'tail')},
+            'relation_meaning': {'semantic_equivalence': 'unresolved', 'note': '说明映射依据或不确定性'},
+            'qualifier_attachments': [], 'knowledge_scope': 'unresolved'},
+        'evidence_quotes': ['逐字原文引文']}
+    return '\n输出结构示例（填入实际事实，不要照抄占位值；tail 始终是字符串）：\n' + json.dumps(
+        {'triplets': [item], 'coverage_status': 'complete_for_supplied_scope'}, ensure_ascii=False,
+        separators=(',', ':')) + (
+        '\nqualifier_attachments 每项字段为 qualifier_kind、attachment、value、scope_id。'
+        'qualifier_kind 只能取 polarity、condition、time、applicability、modality、quantity、'
+        'approximation、degree、discourse、unresolved。时间用time，数量/量词用quantity；'
+        '不得使用time_scope或quantifier作为qualifier_kind。'
+        '\n存在有证据的事实时应提取；类或关系ID不确定时填null，不能仅因缺映射返回空数组。')
+
+
+def completion_response(client, *, stream_responses=True, **request):
+    """Hold the request slot until an SSE response and its usage have finished."""
+    factory = vars(client).get('_extraction_client_factory')
+    if factory is not None:
+        fresh = factory()
+        try:
+            return completion_response(fresh, stream_responses=stream_responses, **request)
+        finally:
+            fresh.close()
+    from openai import OpenAI
+    stream = stream_responses and (isinstance(client, OpenAI)
+        or getattr(client, 'supports_streaming', False) is True)
+    if not stream:
+        return client.chat.completions.create(**request)
+    response = client.chat.completions.create(**request, stream=True, stream_options={'include_usage': True})
+    parts, finish, usage, model, identity = [], None, None, None, None
+    try:
+        for piece in response:
+            usage = getattr(piece, 'usage', None) or usage
+            model = getattr(piece, 'model', None) or model
+            identity = getattr(piece, 'id', None) or identity
+            for choice in getattr(piece, 'choices', []) or []:
+                content = getattr(getattr(choice, 'delta', None), 'content', None)
+                if content:
+                    parts.append(content)
+                finish = getattr(choice, 'finish_reason', None) or finish
+        if finish is None:
+            raise ConnectionError('extraction stream ended without a terminal completion')
+        return SimpleNamespace(choices=[SimpleNamespace(finish_reason=finish,
+            message=SimpleNamespace(content=''.join(parts)))], usage=usage, model=model, id=identity)
+    finally:
+        response.close()
+
+
+def audit_record(event, record, *, full_payload=False):
+    if full_payload:
+        return {'event': event, **record}
+    fields = {'scope', 'attempt', 'model_requested', 'model_returned', 'prompt_hash', 'request_hash',
+        'status', 'coverage_status', 'finish_reason', 'usage', 'latency_ms', 'error_type', 'error',
+        'response_id', 'reused_from_checkpoint', 'not_sent', 'generation_settings', 'thinking_mode', 'failure_phase'}
+    fields.add('triplet_count')
+    result = {'event': event, **{k: v for k, v in record.items() if k in fields}}
+    if record.get('raw_response') is not None:
+        result['raw_response_hash'] = json_hash(record['raw_response'])
+        result['raw_response_chars'] = len(record['raw_response'])
+    return result
 
 
 def source_scope(index, chunk, start=None, end=None, neighbors=2):
@@ -39,9 +112,25 @@ def source_scope(index, chunk, start=None, end=None, neighbors=2):
             "context_end": max([end, *[s["document_end"] for s in nearby]])}
 
 
+def connection_failure(error):
+    """Smaller text cannot repair a TCP/TLS/pool/protocol connection failure."""
+    current, seen = error, set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if type(current).__name__ in {'ConnectTimeout', 'ConnectError', 'PoolTimeout',
+                                     'RemoteProtocolError', 'ReadError', 'WriteError'}:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def extract_source_scope(scope, *, index, ontology, llm_client, model, settings=None):
     settings = settings or {}
     template, prompt_hash = settings.get("_prompt") or prompt_template()
+    full_schema = boolean(settings.get('include_output_schema_in_prompt', False))
+    if not full_schema:
+        template += compact_contract()
+        prompt_hash = hashlib.sha256(template.encode('utf-8')).hexdigest()
     text = index["source_snapshot"]["canonical_text"]
     chunk = index["by_chunk_id"][scope["source_chunk_id"]]
     sub_schema = settings.get("sub_schema")
@@ -55,14 +144,49 @@ def extract_source_scope(scope, *, index, ontology, llm_client, model, settings=
               "domain": settings.get("domain") or ontology.get("domain") or "default",
               "ontology_release": {key: (settings.get("release_binding") or {}).get(key)
                                    for key in ("ontology_release_id", "ontology_version", "profile_hash")}, "subontology": sub_schema,
-              "filter_policy": settings.get("filter_policy") or {}, "output_schema": RESPONSE_SCHEMA}
+              "filter_policy": settings.get("filter_policy") or {}}
+    if full_schema:
+        source['output_schema'] = RESPONSE_SCHEMA
     user_prompt = json.dumps(source, ensure_ascii=False)
     checkpoint = settings.get("_checkpoint")
-    generation = {"temperature": 0.0, "max_tokens": int(settings.get("max_tokens", 4096))}
+    generation = {"temperature": 0.0, "max_tokens": int(settings.get("max_tokens", 8192))}
+    extra_body = settings.get('request_extra_body') or {}
+    if extra_body:
+        generation['extra_body'] = extra_body
     cache_key = fingerprint(["source_scope_v2", template, source, generation, model,
                              str(getattr(llm_client, "base_url", "")), index["index_content_hash"],
                              settings.get("checkpoint_namespace", "")])
     cached = checkpoint.get(cache_key) if checkpoint else None
+    if cached is None and checkpoint and boolean(settings.get('reuse_legacy_successes', False)):
+        # Explicit continuation consent: keep prior complete responses under their original hashes.
+        old_template, _ = settings.get('_prompt') or prompt_template()
+        legacy_key = fingerprint(['source_scope_v2', old_template, {**source, 'output_schema': RESPONSE_SCHEMA},
+            {k: generation[k] for k in ('temperature', 'max_tokens')}, model,
+            str(getattr(llm_client, 'base_url', '')), index['index_content_hash'],
+            settings.get('legacy_checkpoint_namespace', settings.get('checkpoint_namespace', ''))])
+        cached = checkpoint.get(legacy_key)
+        if cached is not None:
+            cached = {**cached, 'checkpoint_reuse_source': legacy_key, 'legacy_generation_reused': True}
+    if cached is not None:
+        if cached.get('coverage_status') != 'complete_for_supplied_scope':
+            cached = None
+        elif cached.get('triplets'):
+            # A prior complete envelope with entirely malformed items is not a success to replay.
+            usable = False
+            for raw in cached['triplets']:
+                try:
+                    from review_agent.schema_validation import schema_errors
+                    if schema_errors(raw, RESPONSE_SCHEMA['properties']['triplets']['items']):
+                        continue
+                    normalize_candidate(raw, index=index, scope=scope, ontology=ontology,
+                        release_binding=settings.get('release_binding') or {}, run_id='checkpoint_validation',
+                        ordinal=0, prompt_hash=cached['prompt_hash'], require_semantic_context=True)
+                    usable = True
+                    break
+                except (ValueError, TypeError, KeyError):
+                    continue
+            if not usable:
+                cached = None
     if cached is not None:
         return {**cached, "cached": True, "attempts": [
             {**record, "reused_from_checkpoint": True} for record in cached["attempts"]]}
@@ -76,24 +200,30 @@ def extract_source_scope(scope, *, index, ontology, llm_client, model, settings=
         started = time.monotonic()
         record = {"scope": scope, "attempt": attempt+1, "model_requested": model,
                   "prompt_hash": prompt_hash, "request_hash": json_hash([template, source]),
-                  "request_payload": source, "generation_settings": generation}
+                  "request_payload": source, "generation_settings": generation,
+                  'thinking_mode': settings.get('thinking_mode', 'provider_default')}
         record["status"] = "started"
         observer = settings.get("on_attempt")
         sent = False
         def dispatch(**kwargs):
             nonlocal sent
             sent = True
-            return llm_client.chat.completions.create(**kwargs)
+            return completion_response(llm_client, stream_responses=boolean(settings.get('stream_responses',
+                os.environ.get('EXTRACTION_STREAM_RESPONSES', 'true'))), **kwargs)
         try:
             if observer: observer("started", record)
             gate = settings.get("_request_gate")
             response = (gate.call if gate else lambda function, **kwargs: function(**kwargs))(dispatch,
                 model=model, messages=[{"role": "system", "content": template}, {"role": "user", "content": user_prompt}],
-                response_format={"type": "json_object"}, temperature=0.0, max_tokens=int(settings.get("max_tokens", 4096)))
+                response_format={"type": "json_object"}, **generation)
             choice = response.choices[0]
             content = choice.message.content
             record.update(raw_response=content, model_returned=getattr(response, "model", None),
                           response_id=getattr(response, "id", None), finish_reason=getattr(choice, "finish_reason", None))
+            # Some compatible Qwen servers put a closed reasoning prefix in content.
+            if isinstance(content, str) and '</think>' in content and not content.lstrip().startswith(('{', '[')):
+                content = content.split('</think>', 1)[1].strip()
+                record['reasoning_prefix_removed'] = True
             usage = getattr(response, "usage", None)
             record["usage"] = {name: getattr(usage, name, None) for name in ("prompt_tokens", "completion_tokens", "total_tokens")}
             try:
@@ -106,9 +236,12 @@ def extract_source_scope(scope, *, index, ontology, llm_client, model, settings=
                 raise
             if not isinstance(payload, dict) or not isinstance(payload.get("triplets"), list):
                 raise ValueError("invalid extraction response contract")
+            record['triplet_count'] = len(payload['triplets'])
             if record['finish_reason'] != 'length':
                 from review_agent.schema_validation import schema_errors
-                errors = schema_errors(payload, RESPONSE_SCHEMA)
+                envelope = deepcopy(RESPONSE_SCHEMA)
+                envelope['properties']['triplets'].pop('items', None)
+                errors = schema_errors(payload, envelope)
                 if errors:
                     raise ValueError('invalid extraction response contract: ' + '; '.join(map(str, errors[:6])))
             coverage = payload.get("coverage_status", "unknown")
@@ -122,6 +255,9 @@ def extract_source_scope(scope, *, index, ontology, llm_client, model, settings=
             if getattr(exc, 'abort_source_dispatch', False):
                 raise
             record.update(status="failed", error_type=type(exc).__name__, error=str(exc))
+            if connection_failure(exc):
+                can_split = False
+                record['failure_phase'] = 'transport_connection'
             attempts.append(record)
             # Contract failures get immediate repair; permanent HTTP errors stop.
             if not isinstance(exc, (ValueError, TypeError)) and not retryable_error(exc):
@@ -139,11 +275,25 @@ def extract_source_scope(scope, *, index, ontology, llm_client, model, settings=
         if outcome is not None:
             break
     if outcome is not None:
-        if checkpoint and outcome["coverage_status"] == "complete_for_supplied_scope":
+        from review_agent.schema_validation import schema_errors
+        cacheable_items = (not outcome['triplets'] or any(not schema_errors(raw,
+            RESPONSE_SCHEMA['properties']['triplets']['items']) for raw in outcome['triplets']))
+        if checkpoint and outcome["coverage_status"] == "complete_for_supplied_scope" and cacheable_items:
             checkpoint.put(cache_key, outcome)
         return outcome
     return {"triplets": [], "coverage_status": "failed" if attempts else "not_requested_budget",
             "attempts": attempts, "prompt_hash": prompt_hash, "can_split": can_split}
+
+
+def bisect_source_scope(index, scope):
+    midpoint = (scope['core_start'] + scope['core_end']) // 2
+    boundaries = [s['document_end'] for s in index['sentences']
+                  if scope['core_start'] < s['document_end'] < scope['core_end']]
+    if boundaries:
+        midpoint = min(boundaries, key=lambda value: abs(value-midpoint))
+    chunk = index['by_chunk_id'][scope['source_chunk_id']]
+    return (source_scope(index, chunk, scope['core_start'], midpoint),
+            source_scope(index, chunk, midpoint, scope['core_end']))
 
 
 def extract_candidates(index, ontology, release_binding, *, llm_client, model, run_id, settings=None):
@@ -159,8 +309,32 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
     text = index["source_snapshot"]["canonical_text"]
     ready, nodes = deque(), {}
     started = time.monotonic()
-    for ordinal, chunk in enumerate(index["chunks"]):
-        scope = source_scope(index, chunk)
+    retry_scopes = settings.get('retry_scopes')
+    if retry_scopes is None:
+        work = [(chunk, source_scope(index, chunk)) for chunk in index['chunks']]
+    else:
+        work, intervals = [], {}
+        for supplied in retry_scopes:
+            chunk = index['by_chunk_id'].get(supplied.get('source_chunk_id'))
+            if chunk is None:
+                raise ValueError('retry scope references an unknown source chunk')
+            start, end = supplied.get('core_start'), supplied.get('core_end')
+            if (type(start) is not int or type(end) is not int
+                    or not chunk['core_start'] <= start < end <= chunk['core_end']):
+                raise ValueError('retry scope exceeds its original source ownership')
+            expected = source_scope(index, chunk, start, end)
+            if supplied != expected:
+                raise ValueError('retry scope context differs from the frozen source index')
+            prior = intervals.setdefault(chunk['chunk_id'], [])
+            if any(start < b and a < end for a, b in prior):
+                raise ValueError('retry scopes overlap')
+            prior.append((start, end))
+            work.append((chunk, expected))
+    total_work = len(work)
+    pre_split = {json_hash(scope) for scope in settings.get('pre_split_scopes', [])}
+    if pre_split and (retry_scopes is None or not pre_split <= {json_hash(s) for _, s in work}):
+        raise ValueError('pre-split scopes must be explicitly requested recovery scopes')
+    for ordinal, (chunk, scope) in enumerate(work):
         title = chunk["breadcrumb_path"].split(" > ")[-1].strip()
         policy = settings.get("filter_policy") or {}
         reason = None
@@ -172,7 +346,14 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
             nodes[(ordinal,)] = {"scope": scope, "entry": {"scope": scope, "status": reason},
                                  "complete": reason in {"empty_scope", "table_of_contents", "exercise_policy_deferred"}}
             continue
-        ready.append(((ordinal,), scope))
+        if json_hash(scope) in pre_split and int(settings.get('max_split_depth', 2)) > 0:
+            children = ((ordinal, 0), (ordinal, 1))
+            nodes[(ordinal,)] = {'scope': scope, 'complete': False, 'children': children,
+                'entry': {'scope': scope, 'depth': 0, 'status': 'truncated', 'attempts': [],
+                          'reused_prior_truncation': True, 'source_run_id': settings.get('recovery_of_run_id')}}
+            ready.extend(zip(children, bisect_source_scope(index, scope)))
+        else:
+            ready.append(((ordinal,), scope))
 
     def request(scope):
         return extract_source_scope(scope, index=index, ontology=ontology, llm_client=llm_client, model=model, settings=settings)
@@ -188,34 +369,40 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
             for future in done:
                 path, scope = pending.pop(future)
                 response = future.result()
-                malformed = False
+                valid_count, malformed_count = 0, 0
                 for raw in response["triplets"]:
                     try:
+                        from review_agent.schema_validation import schema_errors
+                        errors = schema_errors(raw, RESPONSE_SCHEMA['properties']['triplets']['items'])
+                        if errors:
+                            raise ValueError('; '.join(map(str, errors[:6])))
                         normalize_candidate(raw, index=index, scope=scope, ontology=ontology, release_binding=release_binding,
                                             run_id=run_id, ordinal=0, prompt_hash=response["prompt_hash"], require_semantic_context=True)
+                        valid_count += 1
                     except (ValueError, TypeError, KeyError):
-                        malformed = True
+                        malformed_count += 1
+                malformed = valid_count == 0 and malformed_count > 0
                 entry = {"scope": scope, "depth": len(path)-1, "status": "malformed_candidates" if malformed else response["coverage_status"],
-                         "attempts": response["attempts"], "cached": response.get("cached", False)}
+                         "attempts": response["attempts"], "cached": response.get("cached", False),
+                         'valid_candidate_count': valid_count, 'malformed_candidate_count': malformed_count}
+                if response.get('legacy_generation_reused'):
+                    entry.update(legacy_generation_reused=True, checkpoint_reuse_source=response['checkpoint_reuse_source'])
                 node = nodes[path] = {"scope": scope, "response": response, "entry": entry,
                                      "complete": response["coverage_status"] == "complete_for_supplied_scope" and not malformed}
-                if (not node["complete"] and response.get("can_split", True) and response["coverage_status"] != "not_requested_budget"
-                        and len(path)-1 < int(settings.get("max_split_depth", 3))
+                if ((response['coverage_status'] in {'truncated', 'failed'} or malformed)
+                        and response.get("can_split", True)
+                        and len(path)-1 < int(settings.get("max_split_depth", 2))
                         and scope["core_end"]-scope["core_start"] > int(settings.get("min_scope_chars", 80))):
-                    midpoint = (scope["core_start"]+scope["core_end"])//2
-                    boundaries = [s["document_end"] for s in index["sentences"] if scope["core_start"] < s["document_end"] < scope["core_end"]]
-                    if boundaries:
-                        midpoint = min(boundaries, key=lambda value: abs(value-midpoint))
-                    chunk = index["by_chunk_id"][scope["source_chunk_id"]]
                     node["children"] = (path+(0,), path+(1,))
-                    ready.appendleft((path+(1,), source_scope(index, chunk, midpoint, scope["core_end"])))
-                    ready.appendleft((path+(0,), source_scope(index, chunk, scope["core_start"], midpoint)))
+                    left, right = bisect_source_scope(index, scope)
+                    ready.appendleft((path+(1,), right))
+                    ready.appendleft((path+(0,), left))
                 callback = settings.get("on_progress")
                 if callback:
                     active_chunks = {p[0] for p, _ in ready} | {p[0] for p, _ in pending.values()}
                     callback({"processed_scopes": len(nodes), "queued_scopes": len(ready)+len(pending),
-                              "completed_chunks": len(index["chunks"])-len(active_chunks),
-                              "total_chunks": len(index["chunks"]),
+                              "completed_chunks": total_work-len(active_chunks),
+                              "total_chunks": total_work,
                               "failed_scopes": sum(n["entry"]["status"] in {"failed", "malformed_candidates", "not_requested_budget"} for n in nodes.values()),
                               "model_calls": budget.used, "elapsed_seconds": time.monotonic()-started})
 
@@ -232,6 +419,10 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
         response = node.get("response")
         for raw in response["triplets"] if response else []:
             try:
+                from review_agent.schema_validation import schema_errors
+                errors = schema_errors(raw, RESPONSE_SCHEMA['properties']['triplets']['items'])
+                if errors:
+                    raise ValueError('; '.join(map(str, errors[:6])))
                 candidate = normalize_candidate(raw, index=index, scope=scope, ontology=ontology, release_binding=release_binding,
                     run_id=run_id, ordinal=len(candidates), prompt_hash=response["prompt_hash"], require_semantic_context=True)
             except (ValueError, TypeError, KeyError) as exc:
@@ -254,12 +445,16 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
     outcomes = [node["complete"] for path, node in nodes.items() if len(path) == 1]
     result = {"candidates": candidates, "requests": ledger, "malformed_or_context_outputs": rejected_outputs,
             "status": "completed_for_selected_policy" if all(outcomes) else "incomplete",
-            "source_scope_count": len(index["chunks"]), "model_calls": budget.used,
+            "source_scope_count": total_work, "model_calls": budget.used,
             "resumed_scopes": sum(entry.get("cached", False) for entry in ledger),
             "elapsed_seconds": time.monotonic()-started, "performance": options,
             "usage_tokens": settings["_request_gate"].usage_tokens,
             "checkpoint_dir": str(settings["_checkpoint"].directory) if settings.get("_checkpoint") else None,
             "model_coverage_is_not_proof": True}
+    if retry_scopes is not None:
+        result.update(recovery_of_run_id=settings.get('recovery_of_run_id'),
+                      requested_retry_scope_count=total_work,
+                      original_document_chunk_count=len(index['chunks']))
     from evaluation.candidate_intake import intake_summary
     result["intake_metrics"] = intake_summary(candidates, result)
     return result
@@ -297,17 +492,21 @@ def run_v4_extraction(args, bridge):
     state = {"run_id": run_id, "status": "running", "source_index_hash": index["index_content_hash"],
              "performance": options, **release.binding()}
     def save_state():
-        temporary = pending / "status.json.tmp"
-        temporary.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-        temporary.replace(pending / "status.json")
+        atomic_write_json(pending / "status.json", state)
     save_state()
     audit_lock = threading.Lock()
+    full_audit = boolean(settings.get('log_full_payload', os.environ.get('EXTRACTION_LOG_FULL_PAYLOAD', 'false')))
     def observe(event, record):
+        line = json.dumps(audit_record(event, record, full_payload=full_audit), ensure_ascii=False) + '\n'
         with audit_lock:
             with (pending / "requests.jsonl").open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps({"event": event, **record}, ensure_ascii=False) + "\n")
+                stream.write(line)
                 stream.flush()
-                os.fsync(stream.fileno())
+        if (boolean(settings.get('stop_on_access_error', False)) and event == 'finished'
+                and record.get('error_type') in {'AuthenticationError', 'PermissionDeniedError'}):
+            error = RuntimeError('model service rejected authentication or access; stopped further source dispatch')
+            error.abort_source_dispatch = True
+            raise error
     settings["on_attempt"] = observe
     def progress(detail):
         state["progress"] = detail

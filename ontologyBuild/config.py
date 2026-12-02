@@ -45,6 +45,7 @@ class OntologyPipelineConfig:
     max_output_tokens: int = 8192
     stream_responses: bool = True
     thinking_mode: str = 'disabled'
+    compact_output: bool = False
     adaptive_retry_chunk_size: int = 400
     adaptive_retry_chunk_overlap: int = 40
     base_policy: str = "strict"
@@ -106,6 +107,7 @@ class OntologyPipelineConfig:
             "max_output_tokens": int_env("ONTOLOGY_MAX_OUTPUT_TOKENS", 8192),
             "stream_responses": boolean(env.get('ONTOLOGY_STREAM_RESPONSES', 'true')),
             "thinking_mode": env.get('ONTOLOGY_THINKING_MODE', 'disabled').strip().lower(),
+            "compact_output": boolean(env.get('ONTOLOGY_COMPACT_OUTPUT', 'false')),
             "adaptive_retry_chunk_size": int_env("ONTOLOGY_ADAPTIVE_RETRY_CHUNK_SIZE", 400),
             "adaptive_retry_chunk_overlap": int_env("ONTOLOGY_ADAPTIVE_RETRY_CHUNK_OVERLAP", 40),
             "base_policy": env.get("ONTOLOGY_BASE_POLICY", "strict").strip().lower(),
@@ -137,7 +139,7 @@ class OntologyPipelineConfig:
     def validate(self) -> None:
         if self.thinking_mode not in {'enabled', 'disabled', 'unset'}:
             raise ValueError('ONTOLOGY_THINKING_MODE must be enabled, disabled or unset')
-        for name in ('skip_llm_ontology_review', 'skip_human_ontology_review', 'auto_publish_ontology', 'auto_accept_new', 'stream_responses'):
+        for name in ('skip_llm_ontology_review', 'skip_human_ontology_review', 'auto_publish_ontology', 'auto_accept_new', 'stream_responses', 'compact_output'):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(name + ' must be a boolean')
         if self.ontology_max_workers < 1 or self.rpm_limit < 0 or self.tpm_limit < 0:
@@ -261,6 +263,7 @@ def public_config(config: OntologyPipelineConfig) -> dict[str, Any]:
         "max_output_tokens": config.max_output_tokens,
         "stream_responses": config.stream_responses,
         "thinking_mode": config.thinking_mode,
+        "compact_output": config.compact_output,
         "adaptive_retry_chunk_size": config.adaptive_retry_chunk_size,
         "adaptive_retry_chunk_overlap": config.adaptive_retry_chunk_overlap,
         "base_policy": config.base_policy,

@@ -274,7 +274,7 @@ def extract_with_llm(
         context = context_builder.for_chunk(chunk)
         key = fingerprint(["ontology_chunk_v2", source_version, chunk, context, config.model,
                            config.openai_base_url or config.qwen_base_url, config.extraction_engine,
-                           config.max_output_tokens, config.stream_responses, config.thinking_mode, config.adaptive_retry_chunk_size, config.adaptive_retry_chunk_overlap])
+                           config.max_output_tokens, config.stream_responses, config.thinking_mode, config.compact_output, config.adaptive_retry_chunk_size, config.adaptive_retry_chunk_overlap])
         try:
             reused = (verified_successes or {}).get(chunk['chunk_id'])
             chunk_result = deepcopy(reused['payload']) if reused else checkpoint.get(key)
@@ -285,6 +285,7 @@ def extract_with_llm(
                     model=config.model or "mock-model", max_output_tokens=config.max_output_tokens,
                     stream_responses=config.stream_responses and config.extraction_engine != 'mock',
                     thinking_mode=config.thinking_mode,
+                    compact_output=config.compact_output,
                     adaptive_retry_chunk_size=config.adaptive_retry_chunk_size,
                     adaptive_retry_chunk_overlap=config.adaptive_retry_chunk_overlap,
                     request_gate=gate, split_pool=split_pool,
@@ -313,7 +314,10 @@ def extract_with_llm(
                       "failed_chunks": sum(item[1]["status"] == "failed" for item in ordered.values()),
                       "resumed_chunks": sum(item[1].get("resumed", False) for item in ordered.values()),
                       "elapsed_seconds": time.monotonic()-started}
-            detail["estimated_remaining_seconds"] = detail["elapsed_seconds"] / len(ordered) * (total_chunks-len(ordered))
+            fresh_completed = len(ordered) - detail['resumed_chunks']
+            detail["estimated_remaining_seconds"] = (
+                detail["elapsed_seconds"] / fresh_completed * (total_chunks-len(ordered))
+                if fresh_completed else None)
             print(f"[ontology] {len(ordered)}/{total_chunks} chunk={state['chunk_id']} status={state['status']} candidates={state.get('candidate_count', 0)}", flush=True)
             if progress_callback:
                 progress_callback(detail)
@@ -401,6 +405,7 @@ def run_ontology_pipeline(
     base_ontology_path=None,
     llm_ontology_reviewer=None,
     resume_successes_path=None,
+    retry_failed_run_path=None,
 ) -> dict[str, Any]:
     config = config or OntologyPipelineConfig.from_env()
     config.validate()
@@ -471,6 +476,35 @@ def run_ontology_pipeline(
         if not chunks:
             raise RuntimeError("文档过滤后没有可抽取正文片段")
 
+        extraction_chunks, inherited_rows, inherited_candidates = chunks, [], None
+        if retry_failed_run_path:
+            if resume_successes_path or config.max_chunks is not None:
+                raise ValueError('failed-only recovery cannot combine other scope limits or checkpoint receipts')
+            previous_dir = Path(retry_failed_run_path).resolve()
+            previous = json.loads((previous_dir / 'manifest.json').read_text(encoding='utf-8'))
+            previous_rows = json.loads((previous_dir / 'raw_responses/chunk_status.json').read_text(encoding='utf-8'))
+            if previous['input_snapshot']['markdown']['sha256'] != sha256_file(markdown_path):
+                raise ValueError('failed-only recovery source changed')
+            by_id = {row['chunk_id']: row for row in previous_rows}
+            if len(by_id) != len(previous_rows) or set(by_id) != {c['chunk_id'] for c in chunks}:
+                raise ValueError('failed-only recovery source scopes differ')
+            if any(row['status'] not in {'succeeded', 'succeeded_empty', 'failed'} for row in previous_rows):
+                raise ValueError('previous run contains unclassified scopes')
+            inherited_rows = [dict(row, resumed=True,
+                                   source_run_id=row.get('source_run_id') or previous['run_id'],
+                                   reuse_run_id=previous['run_id'],
+                                   extraction_model=row.get('extraction_model') or previous['config']['model'])
+                              for row in previous_rows if row['status'] in {'succeeded', 'succeeded_empty'}]
+            extraction_chunks = [c for c in chunks if by_id[c['chunk_id']]['status'] == 'failed']
+            inherited_candidates = json.loads((previous_dir / 'raw_candidates.json').read_text(encoding='utf-8'))
+            manifest['failed_only_recovery'] = {'previous_run_id': previous['run_id'],
+                'previous_model': previous['config']['model'], 'retry_model': config.model,
+                'reused_successful_chunks': len(inherited_rows), 'requested_retry_chunks': len(extraction_chunks),
+                'previous_raw_candidates_sha256': sha256_file(previous_dir / 'raw_candidates.json'),
+                'previous_chunk_status_sha256': sha256_file(previous_dir / 'raw_responses/chunk_status.json')}
+            write_json(run_dir / 'reused_chunk_status.json', inherited_rows)
+            write_json(run_dir / 'retry_chunk_ids.json', [c['chunk_id'] for c in extraction_chunks])
+
         ontology = load_ontology(base_path)
         verified_successes = {}
         if resume_successes_path:
@@ -508,12 +542,22 @@ def run_ontology_pipeline(
 
         client = extraction_client(config, llm_client=llm_client)
         def extraction_progress(detail):
+            if retry_failed_run_path:
+                detail = {**detail, 'retry_completed_chunks': detail['completed_chunks'],
+                    'retry_total_chunks': len(extraction_chunks),
+                    'completed_chunks': len(inherited_rows) + detail['completed_chunks'],
+                    'total_chunks': len(chunks),
+                    'resumed_chunks': len(inherited_rows) + detail.get('resumed_chunks', 0)}
             manifest["progress"] = detail
             write_json(run_dir / "manifest.json", manifest)
             if progress_callback:
                 progress_callback(manifest)
+        if retry_failed_run_path:
+            extraction_progress({'completed_chunks': 0, 'total_chunks': len(extraction_chunks),
+                'failed_chunks': 0, 'resumed_chunks': 0, 'elapsed_seconds': 0.0,
+                'model_calls': 0})
         raw_candidates, chunk_status, extraction_stats = extract_with_llm(
-            chunks,
+            extraction_chunks,
             config=config,
             client=client,
             context_builder=context_builder,
@@ -522,6 +566,18 @@ def run_ontology_pipeline(
             progress_callback=extraction_progress,
             verified_successes=verified_successes,
         )
+        if retry_failed_run_path:
+            write_json(run_dir / 'retry_raw_candidates.json', raw_candidates)
+            write_json(run_dir / 'retry_chunk_status.json', chunk_status)
+            raw_candidates = merge_candidate_batches([inherited_candidates, raw_candidates])
+            all_rows = {row['chunk_id']: row for row in [*inherited_rows, *chunk_status]}
+            chunk_status = [all_rows[c['chunk_id']] for c in chunks]
+            extraction_stats.update(total_chunks=len(chunks),
+                successful_chunks=sum(r['status'] in {'succeeded', 'succeeded_empty'} for r in chunk_status),
+                failed_chunks=sum(r['status'] == 'failed' for r in chunk_status),
+                legal_empty_chunks=sum(r['status'] == 'succeeded_empty' for r in chunk_status),
+                resumed_chunks=len(inherited_rows) + extraction_stats['resumed_chunks'],
+                retry_scope_count=len(extraction_chunks))
         candidate_count = sum(len(raw_candidates.get(field, [])) for field in RESULT_FIELDS)
         extraction_status = run_status_from_stats(extraction_stats, candidate_count)
         write_json(run_dir / "raw_candidates.json", raw_candidates)

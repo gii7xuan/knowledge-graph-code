@@ -13,6 +13,8 @@ propose_revision action matching output_schema, or finish_review when no faithfu
 Address the supplied repair targets only. Preserve all unrelated fields and restrictions.
 Each changed field needs field_evidence referencing verified evidence_id values AND field_notes
 explaining its interpretation. Provide paired qualifiers/qualifier_status when changing qualifiers.
+tail_kind must be entity, literal, event or proposition. Numeric values and quantities
+with units use literal with datatype/value/unit; never use value, quantity or number as tail_kind.
 For PROPOSITION_ENDPOINT_REQUIRES_REVISION, attempt a faithful atomic entity/concept
 expression and move only source-supported conditions and time scopes into qualifiers.
 Never relabel an irreducible event or proposition as an entity just to pass a signature;
@@ -22,13 +24,80 @@ Never invent entities, ontology IDs, conditions, time, polarity, modality or qua
 This is a draft, never an approval. Return exactly action, arguments, target_issue, rationale_summary.'''
 
 
+def draft_schema():
+    from .planner_contracts import response_schema, argument_schemas
+    tools = {k:v for k,v in argument_schemas(include_resolution=True).items()
+             if k in {'propose_revision', 'finish_review'}}
+    tools['propose_revision']['required'].extend(['field_evidence', 'field_notes'])
+    return response_schema(tools)
+
+
+def draft_format_errors(value, payload):
+    """Only structural defects are correctable; semantic approval stays downstream."""
+    from .schema_validation import schema_errors
+    schema = payload['output_schema']
+    errors = schema_errors(value, {k:v for k,v in schema.items() if k not in {'$defs','oneOf'}})
+    if errors:
+        return errors
+    errors = schema_errors(value['arguments'], schema['$defs'][value['action']], '$.arguments')
+    if errors or value['action'] != 'propose_revision':
+        return errors
+    from .revision_fields import preview
+    try:
+        fields = preview(payload['candidate'], value['arguments']['changes'])['field_review_checklist']
+    except ValueError:
+        return []  # Invalid/no semantic patch is not a format retry.
+    args = value['arguments']
+    for field in fields:
+        alias = field.split('.')[-1] if field.startswith(('qualifiers.', 'qualifier_status.')) else field
+        for key in ('field_evidence', 'field_notes'):
+            if not (args[key].get(field) or args[key].get(alias)):
+                errors.append('$.arguments.'+key+'.'+field+': required for changed field')
+    return errors
+
+
+def correctable_draft_response(result):
+    return (result.get('response_status') in {'invalid_json', 'invalid_contract'}
+            and not result.get('outcome_unknown') and not result.get('pause_job'))
+
+
+def draft_correction_errors(value, feedback, payload):
+    """A format correction cannot become a fresh semantic draft."""
+    from .validators import _parse_content
+    from copy import deepcopy
+    try:
+        original = _parse_content(feedback.get('original_response'))
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(original, dict) or original.get('action') != 'propose_revision':
+        return []
+    if value.get('action') == 'finish_review':
+        return []
+    before = original.get('arguments') or {}
+    after = value.get('arguments') or {}
+    changes = deepcopy(before.get('changes'))
+    if isinstance(changes, dict) and changes.get('tail_kind') in {'value', 'quantity', 'number'}:
+        merged = {**payload['candidate']['triple'], **changes}
+        if merged.get('datatype') and merged.get('value') is not None:
+            changes['tail_kind'] = 'literal'
+    return ([] if changes == after.get('changes') and before.get('evidence_ids') == after.get('evidence_ids')
+            else ['format correction changed substantive patch or source evidence'])
+
+
 def judge_auto_once(voter, proposal, feedback=None):
     from .validators import _parse_content
     from .llm_clients import response_metadata
     from .execution import api_error_fields
     base = proposal['binding']
+    response = None
     try:
-        response = voter['client'].complete_json(proposal['payload'], system_prompt=proposal['system_prompt'],
+        payload = proposal['payload']
+        if feedback:
+            payload = {**payload, 'format_correction': feedback,
+                'correction_instruction': 'Correct only the reported structural defects in the original draft. '
+                'Preserve its claims, changes, uncertainty and source evidence. Do not seek an approval outcome. '
+                'Do not invent evidence or reinterpret the fact; finish_review if a faithful correction is impossible.'}
+        response = voter['client'].complete_json(payload, system_prompt=proposal['system_prompt'],
             max_tokens=voter.get('max_output_tokens', 2048), timeout_seconds=voter.get('http_timeout_seconds', 45))
         if response.finish_reason in {'length','max_tokens','incomplete'}:
             return {**base,'response_status':'output_incomplete','error':'automatic task output was truncated',
@@ -36,18 +105,30 @@ def judge_auto_once(voter, proposal, feedback=None):
         value = _parse_content(response.content)
         if not isinstance(value, dict):
             raise ValueError('automatic model task requires a JSON object')
+        if proposal['kind'] == 'revision_draft':
+            errors = draft_format_errors(value, proposal['payload'])
+            if not errors and feedback:
+                errors = draft_correction_errors(value, feedback, proposal['payload'])
+            if errors:
+                return {**base, 'response_status':'invalid_contract', 'validation_errors':errors,
+                        'error':'; '.join(errors), 'value':value, 'raw_response':response.content,
+                        **response_metadata(response)}
         return {**base, 'response_status': 'ok', 'value': value, 'raw_response': response.content,
                 'input_tokens': response.input_tokens, 'output_tokens': response.output_tokens,
                 **response_metadata(response)}
     except Exception as exc:
         return {**base, 'response_status': 'invalid_contract' if isinstance(exc, ValueError) else 'api_error',
-                'error': str(exc), **({} if isinstance(exc, ValueError) else api_error_fields(exc))}
+                'error': str(exc), **({'raw_response':response.content, **response_metadata(response)} if response else {}),
+                **({} if isinstance(exc, ValueError) else api_error_fields(exc))}
 
 
 def model_task(repository, client, candidate, task_id, kind, payload, budget):
     from .request_execution import judge_typed
     if client is None or not budget.reserve_calls(1):
         return {'response_status': 'unavailable', 'error': 'model or task budget unavailable'}
+    reserved = 1
+    if kind == 'revision_draft' and budget.reserve_calls(1):
+        reserved = 2
     voter = {'id': 'auto_revision_planner', 'client': client,
              'model_id': getattr(client, 'model_id', 'planner'),
              'model_family': getattr(client, 'model_family', 'planner'),
@@ -59,12 +140,20 @@ def model_task(repository, client, candidate, task_id, kind, payload, budget):
                'model_family': voter['model_family']}
     prompt = VALUE_PROMPT if kind == 'knowledge_value' else DRAFT_PROMPT
     proposal = {'kind': kind, 'binding': binding, 'payload': payload, 'system_prompt': prompt}
+    def invoke(feedback):
+        if feedback and feedback.get('raw_response_ref'):
+            original = repository.request_attempt(feedback['raw_response_ref']).get('result') or {}
+            feedback = {**feedback, 'original_response': original.get('raw_response')}
+        return judge_auto_once(voter, proposal, feedback)
+    def cached_errors(result):
+        if result.get('response_status') != 'ok' or not isinstance(result.get('value'), dict):
+            return ['invalid automatic response']
+        return draft_format_errors(result['value'], payload) if kind == 'revision_draft' else []
     result = judge_typed(voter, proposal, repository, task_type='auto_review_model_task', binding=binding,
-        invoke=lambda feedback: judge_auto_once(voter, proposal, feedback),
-        validate_cached=lambda r: [] if r.get('response_status') == 'ok' and isinstance(r.get('value'), dict) else ['invalid automatic response'],
+        invoke=invoke, validate_cached=cached_errors, retries=reserved-1,
+        retry_filter=correctable_draft_response,
         prompt_hash=sha256_json(prompt), timeout=min(45, budget.remaining_seconds()), deadline_epoch=budget.deadline_epoch)
-    if result.get('actual_calls') == 0:
-        budget.refund_calls(1)
+    budget.refund_calls(max(0, reserved-result.get('actual_calls', 0)))
     for attempt in result.get('attempts') or [result]:
         budget.tokens(attempt)
     return result
@@ -119,13 +208,11 @@ def execute_auto_revision(service, payload):
         if not task['draft_id']:
             repository.update_auto_revision_task(task['task_id'], 'auto_revision_drafting')
             parent = task['payload']['result']
-            from .planner_contracts import response_schema, argument_schemas
             record = model_task(repository, orchestrator.planner_client, candidate, task['task_id'], 'revision_draft',
                 {'candidate': candidate, 'evidence_bundle': parent['evidence_bundle'],
                  'checked_source_scopes':checked_scopes,
                  'repair_targets': parent.get('repair_targets', []), 'issues': parent.get('issue_history', []),
-                 'output_schema': response_schema({k:v for k,v in argument_schemas().items()
-                     if k in {'propose_revision','finish_review'}})}, budget)
+                 'output_schema': draft_schema()}, budget)
             if record.get('response_status') != 'ok':
                 raise ValueError('automatic draft unavailable: ' + str(record.get('error', 'unknown response')))
             action = record['value']

@@ -28,6 +28,12 @@ ONTOLOGY = {"domain": "sensor_test", "classes": {"C": {"label": "device"}}, "obj
 
 def raw_candidate(head="A", tail="B", quote="A relates B."):
     return {"head": head, "surface_relation": "relates", "tail": tail, "evidence_quotes": [quote],
+            'head_type_candidate': None, 'tail_type_candidate': None, 'relation_id_candidate': None,
+            'tail_kind': 'entity', 'schema_hint': 'needs_full_schema_lookup',
+            'semantic_context': {'entity_mentions': {side: {'entity_surface': value,
+                'canonical_entity': value, 'referent_scope': 'general'} for side, value in [('head', head), ('tail', tail)]},
+                'relation_meaning': {'semantic_equivalence': 'unresolved', 'note': 'source fixture'},
+                'qualifier_attachments': [], 'knowledge_scope': 'general'},
             "qualifiers": {"polarity": "positive", "condition": None, "time_scope": None, "applicability": None,
                            "modality": "asserted", "quantifier": None},
             "qualifier_status": {"polarity": "extracted", "condition": "not_stated", "time_scope": "not_stated",

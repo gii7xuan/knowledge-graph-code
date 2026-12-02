@@ -19,7 +19,7 @@ def service_key(voter):
 
 
 def judge_typed(voter, proposal, repository, *, task_type, binding, invoke, validate_cached,
-                prompt_hash, retries=0, timeout=45, deadline_epoch=None):
+                prompt_hash, retries=0, timeout=45, deadline_epoch=None, retry_filter=None):
     """Shared single-flight execution; task contracts and frozen keys remain separate."""
     client=voter['client']
     semantic={k:v for k,v in proposal.items() if k not in {'audit_id','round_id','proposal_digest'}}
@@ -55,6 +55,8 @@ def judge_typed(voter, proposal, repository, *, task_type, binding, invoke, vali
         feedback={'error':failed.get('error'),'response_status':failed['response_status'],
             'raw_response_ref':prior['attempt_id'],'validation_errors':failed.get('validation_errors',[]),
             'instruction':'Correct the original contract/reference error for this exact frozen task. Preserve IDs, evidence, constraints and substantive uncertainty; do not seek an approval outcome.'}
+        if task_type == 'auto_review_model_task':
+            feedback['original_response'] = failed.get('raw_response')
         if task_type=='ontology_review':
             feedback['requested_context_contract']={'allowed':None,'if_needed_exact_keys':['query','scope','limit'],
                 'scope_values':['current_chunk','same_section','parent_section','other_section'],'limit_range':[1,6]}
@@ -126,6 +128,7 @@ def judge_typed(voter, proposal, repository, *, task_type, binding, invoke, vali
                               lambda:invoke(feedback),task_type=task_type)
         attempts.append({**result,'attempt_no':number+1})
         if result['response_status']=='ok' or result.get('retryable') is False or result.get('pause_job'): break
+        if retry_filter is not None and not retry_filter(result): break
         if result['response_status'] in repairable:
             feedback=correction_feedback(result,{'attempt_id':result.get('attempt_id')})
     result={**result,'attempts':attempts,'request_key':key,
