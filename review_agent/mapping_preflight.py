@@ -164,8 +164,29 @@ def model_view(report):
 
 
 def prepare(guard, candidate, bundle, context, context_policy, policy, lookup=None):
+    """V2 reserves space, then measures the actual combined model packet."""
+    from .ontology_context import COMPACT_VERSION,ContextBudgetError,select_context
+    if context_policy.get('version')!=COMPACT_VERSION:
+        return _prepare_once(guard,candidate,bundle,context,context_policy,policy,lookup)
+    for _ in range(3):
+        try:
+            return _prepare_once(guard,candidate,bundle,context,context_policy,policy,lookup)
+        except ContextBudgetError as error:
+            if error.budget_details.get('stage')!='mapping_preflight':raise
+            previous=context['retrieval']['optional_char_budget']
+            if previous==0:raise
+            available=context_policy['limits']['max_chars']-error.budget_details['preflight_chars']-256
+            reduced=max(0,min(previous-1,available))
+            # Last attempt sends the complete required closure with no extras.
+            if _==1:reduced=0
+            context=select_context(guard,candidate,bundle,context_policy,lookup,optional_char_budget=reduced)
+    raise AssertionError('bounded context packing did not return or fail')
+
+
+def _prepare_once(guard, candidate, bundle, context, context_policy, policy, lookup=None):
     """Subset first; missing metadata triggers full-release exact alias and lexical recall."""
-    from .ontology_context import select_context, _similarity
+    from .ontology_context import select_context, _similarity,COMPACT_VERSION
+    compact=context_policy.get('version')==COMPACT_VERSION
     if policy not in known_policies():
         raise ValueError('mapping preparation policy changed')
     original = deepcopy(context); context = deepcopy(context); lookup = deepcopy(lookup or {})
@@ -180,14 +201,25 @@ def prepare(guard, candidate, bundle, context, context_policy, policy, lookup=No
         # Exact IDs and every declared-alias competitor are mandatory; lexical suggestions remain unconfirmed.
         desired = required | set(lookup.get('retrieval_property_ids', []))
         room = max(0, context_policy['limits']['max_properties'] - len(desired))
-        desired |= {identity for _, identity in ranked[:min(room, context_policy['limits']['top_k_properties'])]}
+        if compact:
+            suggestions=[identity for _,identity in ranked if identity not in desired][:min(room,context_policy['limits']['top_k_properties'])]
+        else:
+            desired |= {identity for _,identity in ranked[:min(room,context_policy['limits']['top_k_properties'])]}
         class_ids = {identity for e in entities.values() for identity in e['type_candidate_ids']}
         class_ids.update(identity for entity in entities.values()
                          for identity in _class_matches(guard.classes, entity['assigned_type']))
         expanded = {**lookup, 'retrieval_property_ids': sorted(desired),
                     'retrieval_class_ids': sorted(set(lookup.get('retrieval_class_ids', [])) | class_ids)}
+        if compact:
+            exact_classes={identity for side,entity in entities.items()
+                           for value in (entity['assigned_type'],candidate['triple'].get(side))
+                           for identity in _class_matches(guard.classes,value)}
+            expanded['retrieval_class_ids']=sorted(set(lookup.get('retrieval_class_ids',[]))|exact_classes)
+            expanded['optional_class_ids']=sorted(class_ids-exact_classes)
+            expanded['optional_property_ids']=suggestions
         try:
-            context = select_context(guard, candidate, bundle, context_policy, expanded)
+            context = select_context(guard, candidate, bundle, context_policy, expanded,
+                **({'optional_char_budget':original['retrieval']['optional_char_budget']} if compact else {}))
         except ValueError as error:
             # Keep the source packet and disclose the incomplete retrieval, without trimming mandatory definitions.
             context = original
@@ -272,7 +304,12 @@ def prepare(guard, candidate, bundle, context, context_policy, policy, lookup=No
             'assigned_head_type': triple.get('head_type'), 'assigned_tail_type': triple.get('tail_type'),
             'candidate_relation_ids': [r['id'] for r in rows], 'semantic_approval': False}}
     if len(json.dumps(context, ensure_ascii=False)) + len(json.dumps(model_view(report), ensure_ascii=False)) > context_policy['limits']['max_chars']:
-        raise ValueError('mapping context and preflight exceed frozen context budget; no partial definitions sent')
+        from .ontology_context import ContextBudgetError
+        raise ContextBudgetError('mapping context and preflight exceed frozen context budget; no partial definitions sent',
+            {'stage':'mapping_preflight','context_chars':len(json.dumps(context,ensure_ascii=False)),
+             'preflight_chars':len(json.dumps(model_view(report),ensure_ascii=False)),
+             'properties':len(context['properties']),'classes':len(context['classes']),
+             'limits':dict(context_policy['limits'])})
     return context, report
 
 

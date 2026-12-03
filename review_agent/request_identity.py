@@ -11,6 +11,15 @@ def semantic_request_key(task_type,voter,proposal,prompt_hash=None):
         from .validators import validator_payload
         from .validator_contracts import contract_for, prompt_for
         contract=contract_for(proposal.get('response_contract_version'))
+        from .compact_review import PROMPT_VERSION as compact_version
+        if proposal.get('prompt_version') == compact_version:
+            # Wire-only compression must not authorize resending an older
+            # equivalent request whose provider outcome is still unknown.
+            prompt_for(proposal)
+            from .response_contract_v8 import PROMPT_VERSION, PROMPT_HASH
+            proposal={**proposal,'prompt_version':PROMPT_VERSION,'prompt_hash':PROMPT_HASH}
+            from .contracts import proposal_digest
+            proposal['proposal_digest']=proposal_digest(proposal)
         payload=validator_payload(proposal,voter)
         payload.pop('proposal_digest',None)
         if proposal.get('response_contract_version') in {'validator_response_v6_1','validator_response_v6_2','validator_response_v6_3','validator_response_v7','validator_response_v8'}:

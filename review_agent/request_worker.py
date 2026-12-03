@@ -2,22 +2,35 @@
 import json
 import sys
 import time
+import os
+from collections import OrderedDict
 from .repository import ReviewRepository
 from .llm_clients import OpenAICompatibleClient
 
 
-def main():
-    descriptor=json.loads(sys.stdin.buffer.read().decode('utf-8'))
+def execute(descriptor, clients=None):
     repository=ReviewRepository(descriptor['database'])
     attempt=repository.request_attempt(descriptor['attempt_id'])
-    voter={**descriptor['voter'],'client':OpenAICompatibleClient(**descriptor['client']),
+    client_key=json.dumps(descriptor['client'],sort_keys=True)
+    reused=clients is not None and client_key in clients
+    client=clients.pop(client_key) if reused else OpenAICompatibleClient(**descriptor['client'])
+    if clients is not None:
+        clients[client_key]=client
+        while len(clients)>16:
+            _,old=clients.popitem(last=False)
+            close=getattr(getattr(old,'_client',None),'close',None)
+            if close:close()
+    voter={**descriptor['voter'],'client':client,
            'max_output_tokens':descriptor['max_output_tokens']}
     voter['client'].client_request_id=descriptor['attempt_id']
     proposal,feedback=attempt['metadata']['proposal'],attempt['metadata'].get('feedback')
     if attempt['state'] not in {'running','unknown'}: return
     provider_started_at=time.time()
     try:
-        if repository.service_pause(attempt['metadata']['service_key']):
+        if provider_started_at>=attempt['deadline_at']:
+            vote={**attempt['metadata']['binding'],'response_status':'api_error','error_code':'REQUEST_NOT_SENT',
+                  'error':'deadline reached before provider dispatch','retryable':True,'not_sent':True,'actual_calls':0}
+        elif repository.service_pause(attempt['metadata']['service_key']):
             vote={**attempt['metadata']['binding'],'response_status':'api_error','error_code':'SERVICE_PAUSED',
                   'error':'model service paused before dispatch','pause_job':True,'retryable':False,
                   'not_sent':True,'actual_calls':0}
@@ -76,10 +89,31 @@ def main():
     vote.setdefault('transport_metrics',{})
     if vote['transport_metrics'] is None:vote['transport_metrics']={}
     vote['transport_metrics']['client_request_id']=descriptor['attempt_id']
+    if clients is not None:
+        vote['transport_metrics'].update(request_worker_pid=os.getpid(),http_client_reused=reused,
+                                         request_execution_mode='persistent_pool_v1')
     if vote.get('pause_job'):
         repository.pause_model_service(attempt['metadata']['service_key'],vote)
     repository.finish_request_attempt(descriptor['attempt_id'],descriptor['owner'],vote,
                                       late=time.time()>attempt['deadline_at'])
+
+
+def main():
+    if '--persistent' not in sys.argv:
+        execute(json.loads(sys.stdin.buffer.read().decode('utf-8')))
+        return
+    clients=OrderedDict()
+    try:
+        for line in sys.stdin.buffer:
+            descriptor=json.loads(line.decode('utf-8'))
+            execute(descriptor,clients)
+            # A worker is reusable only after settlement has returned. The
+            # supervisor discards this worker if it crashes or misses deadline.
+            print(json.dumps({'attempt_id':descriptor['attempt_id']}),flush=True)
+    finally:
+        for client in clients.values():
+            close=getattr(getattr(client,'_client',None),'close',None)
+            if close:close()
 
 
 if __name__=='__main__': main()

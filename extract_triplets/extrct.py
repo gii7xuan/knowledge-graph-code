@@ -1276,7 +1276,12 @@ def write_v3_run(candidates, document_index, ontology, *, run_id=None, extractio
         report_path = run_dir / "extraction_report.json"
         report_path.write_text(json.dumps({k: v for k, v in extraction_report.items() if k != "candidates"}, ensure_ascii=False, indent=2), encoding="utf-8")
         from extract_triplets.pipeline_v4 import prompt_template
-        prompt_text, prompt_hash = prompt_template()
+        prompt_text = extraction_report.get('frozen_prompt_text')
+        prompt_hash = extraction_report.get('frozen_prompt_hash')
+        if prompt_text is None:
+            prompt_text, prompt_hash = prompt_template()
+        elif hashlib.sha256(prompt_text.encode('utf-8')).hexdigest() != prompt_hash:
+            raise ValueError('frozen extraction prompt hash mismatch')
         (run_dir / "extraction_prompt.txt").write_bytes(prompt_text.encode("utf-8"))
         manifest.update(candidate_contract_version="extraction_candidate_v4", extraction_status=extraction_report["status"],
                         extraction_report_path=str(report_path), extraction_prompt_hash=prompt_hash,

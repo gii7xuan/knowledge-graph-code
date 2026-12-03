@@ -4,9 +4,9 @@
 head_type_candidate、tail_type_candidate、relation_id_candidate、tail_kind 都是必填字段，不能省略。relation_id_candidate 优先从提供的关系列表中选择语义和方向相符的正式 ID，不能编造 ID 或仅为满足签名强行选关系。确实没有匹配类或关系时显式返回 null，并将 schema_hint 设为 needs_full_schema_lookup；非实体尾端的 tail_type_candidate 按规则返回 null。绑定候选 ID 后仍须独立审核。
 完整保留否定、条件、时间、范围、能力/可能性、频率及量词。qualifiers 的六个字段及 qualifier_status 齐全，区分 extracted、not_stated、unknown；不能因没有否定词而自动肯定。modality 使用 asserted/assumed/can/may/must/usually/possible/necessary/unknown，假设保持 assumed。not_stated 只限当前核验范围。
 已核验范围内原文未提及的修饰符，qualifiers 对应值输出 null、qualifier_status 输出 not_stated，不输出“无”“未提及”等占位文字。原文含义确实模糊、指代或核验范围不足时保留 unknown；不得为了字段齐全编造肯定极性、条件或模态。
-每条提供 semantic_context：entity_mentions 的 head/tail 分别记录 entity_surface、canonical_entity、referent_scope；未解清的指代保留不确定性，不能依据字符串长短判断是否实体。不要省略所属对象。
-semantic_context.relation_meaning 记录 semantic_equivalence（equivalent/needs_review/unresolved）及说明；定义、部件、命名、比较、因果和投影操作不机械互换，区分操作对象和操作结果，不因换谓词自动颠倒主宾语。
-semantic_context.qualifier_attachments 每项记录 qualifier_kind、attachment、value、scope_id。attachment 指 head、tail、relation 或具体子命题/并列分支。基本/近似可为approximation，特别大可为degree，分别可为discourse；不一律塞进quantifier。拆并列关系时不能扩散或丢掉局部限定。
+每条提供 semantic_context：entity_mentions 的 head/tail 分别记录 entity_surface、canonical_entity、referent_scope。无指代歧义或局部指代时，referent_scope 填 null，不重复解释实体或写“一般概念”等套话；仅在“它/该/这个”等代词、所属对象省略或局部指代需要澄清时，以不超过15字补充必要对象或范围。未解清的指代仍保留不确定性，不为缩短文本删除所属对象信息，也不能依据字符串长短判断是否实体。
+semantic_context.relation_meaning 记录 semantic_equivalence（equivalent/needs_review/unresolved）及 note。note 不超过20字，只写核心语义差异或待确认点，不复述原文、候选、整个推理过程或给出长篇映射解释。定义、部件、命名、比较、因果和投影操作不机械互换，区分操作对象和操作结果，不因换谓词自动颠倒主宾语。
+semantic_context.qualifier_attachments 通常输出 []，普通限定只在 qualifiers 中完整保留，不机械复制一遍。仅当限定词归属存在歧义，或并列拆分需标明具体分支以防限定扩散或丢失时填写；每项记录 qualifier_kind、attachment、value、scope_id。attachment 指 head、tail、relation 或具体子命题/并列分支。基本/近似可为approximation，特别大可为degree，分别可为discourse；不一律塞进quantifier。不为填充数组新增 unknown 或空值附件。
 semantic_context.knowledge_scope 取 general/conditional/local_definition/example/derivation/unresolved。局部符号、假设、推导加范围，不自动泛化为全部对象恒常性质。知识是否入主图由独立项目政策决定，不能只因含“设”或公式就删除。
 tail_kind 区分 entity、literal、event、proposition。长文字不必然是literal，数值和有类型的字面值用value/datatype/unit/language；event/proposition保留，待专门建模，不能伪装成普通实体直接准入。
 head/tail 优先使用原文支持的原子实体或概念；将条件、动作适用前提和时间范围放入 qualifiers.condition/time_scope/applicability。并列事实可拆分为多条，但每条须保留对应限定与逐字引文。确需事件或命题才能忠实表达时保留 event/proposition，供审核修订处理，禁止为满足类型签名丢失语义或编造实体。

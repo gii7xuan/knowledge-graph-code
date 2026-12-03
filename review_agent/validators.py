@@ -95,6 +95,9 @@ def validator_payload(proposal: Mapping[str, Any], voter=None) -> Dict[str, Any]
     if proposal.get('prompt_version') in {'triple_validator_v8_citations_v3','triple_validator_v8_citations_v4','triple_validator_v8_citations_v5','triple_validator_v8_consistency_v6'}:
         from .validator_contracts import prompt_for
         payload['output_instruction']=prompt_for(proposal).split('\nFINAL_RESPONSE_INSTRUCTION\n',1)[1].strip()
+    from .compact_review import PROMPT_VERSION as compact_version, compact_schema
+    if proposal.get('prompt_version') == compact_version:
+        payload['output_contract'] = compact_schema(contract.RESPONSE_SCHEMA)
     return payload
 
 
@@ -166,6 +169,10 @@ def _judge_validator_once(voter: Mapping[str, Any], proposal: Mapping[str, Any],
             delivery['response_format']=response_format(payload['output_structure'],contract.RESPONSE_SCHEMA)
         system_prompt=prompt_for(proposal)
         if 'output_instruction' in payload:delivery['user_suffix']=payload['output_instruction']
+        from .compact_review import PROMPT_VERSION as compact_version
+        if proposal.get('prompt_version') == compact_version:
+            system_prompt, suffix = system_prompt.split('\nFINAL_RESPONSE_INSTRUCTION\n', 1)
+            delivery.update(user_suffix=suffix.strip(), compact_json=True)
         provider_called=True
         response = client.complete_json(payload, system_prompt=system_prompt,
             max_tokens=voter.get('max_output_tokens',4096),timeout_seconds=voter.get('http_timeout_seconds'),**delivery)

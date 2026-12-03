@@ -39,7 +39,7 @@ def compact_contract():
         'qualifiers': dict.fromkeys(fields), 'qualifier_status': dict.fromkeys(fields, 'not_stated'),
         'semantic_context': {'entity_mentions': {side: {'entity_surface': None,
             'canonical_entity': None, 'referent_scope': None} for side in ('head', 'tail')},
-            'relation_meaning': {'semantic_equivalence': 'unresolved', 'note': '说明映射依据或不确定性'},
+            'relation_meaning': {'semantic_equivalence': 'unresolved', 'note': '核心语义差异'},
             'qualifier_attachments': [], 'knowledge_scope': 'unresolved'},
         'evidence_quotes': ['逐字原文引文']}
     return '\n输出结构示例（填入实际事实，不要照抄占位值；tail 始终是字符串）：\n' + json.dumps(
@@ -49,6 +49,8 @@ def compact_contract():
         'qualifier_kind 只能取 polarity、condition、time、applicability、modality、quantity、'
         'approximation、degree、discourse、unresolved。时间用time，数量/量词用quantity；'
         '不得使用time_scope或quantifier作为qualifier_kind。'
+        '\n紧凑输出：relation_meaning.note不超过20字；无指代歧义时referent_scope填null，'
+        '必要的局部指代说明不超过15字；qualifier_attachments通常为[]，仅归属歧义或并列分支需要时填写。'
         '\n存在有证据的事实时应提取；类或关系ID不确定时填null，不能仅因缺映射返回空数组。')
 
 
@@ -301,7 +303,7 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
     settings = {**(settings or {}), "release_binding": release_binding}
     options = performance_options(settings)
     budget = CallBudget(settings.get("max_model_calls", 64))
-    settings.update(_call_budget=budget, _prompt=prompt_template(), _retriever=SubOntologyRetriever(ontology))
+    settings.update(_call_budget=budget, _prompt=settings.get('_prompt') or prompt_template(), _retriever=SubOntologyRetriever(ontology))
     settings.setdefault("_request_gate", RequestGate(options["max_workers"], options["rpm_limit"], options["tpm_limit"]))
     if settings.get("checkpoint_dir"):
         settings["_checkpoint"] = JsonCheckpoint(settings["checkpoint_dir"], options["resume_from_checkpoint"])
@@ -331,6 +333,28 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
             prior.append((start, end))
             work.append((chunk, expected))
     total_work = len(work)
+    retained = {}
+    if settings.get('retained_successes_path'):
+        receipt = json.loads(Path(settings['retained_successes_path']).read_text(encoding='utf-8'))
+        if (receipt['source_index_hash'] != index['index_content_hash'] or
+                any(receipt[key] != release_binding[key] for key in ('ontology_release_id', 'ontology_version', 'profile_hash'))):
+            raise ValueError('retained extraction results have a different source or ontology binding')
+        work_keys = {json_hash(scope) for _, scope in work}
+        for item in receipt['entries']:
+            path = Path(item['checkpoint_file'])
+            stored = json.loads(path.read_text(encoding='utf-8'))
+            payload = stored['payload']
+            key = json_hash(item['scope'])
+            if (key not in work_keys or key in retained or stored['key'] != path.stem
+                    or stored['payload_hash'] != fingerprint(payload)
+                    or stored['payload_hash'] != item['payload_hash']
+                    or payload.get('coverage_status') != 'complete_for_supplied_scope'
+                    or not payload.get('attempts')
+                    or payload['attempts'][-1].get('scope') != item['scope']
+                    or payload['attempts'][-1].get('finish_reason') != 'stop'):
+                raise ValueError('retained extraction checkpoint failed integrity checks')
+            retained[key] = {**payload, 'cached': True, 'retained_from_run_id': receipt['source_run_id'],
+                'attempts': [{**a, 'reused_from_checkpoint': True} for a in payload['attempts']]}
     pre_split = {json_hash(scope) for scope in settings.get('pre_split_scopes', [])}
     if pre_split and (retry_scopes is None or not pre_split <= {json_hash(s) for _, s in work}):
         raise ValueError('pre-split scopes must be explicitly requested recovery scopes')
@@ -346,6 +370,13 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
             nodes[(ordinal,)] = {"scope": scope, "entry": {"scope": scope, "status": reason},
                                  "complete": reason in {"empty_scope", "table_of_contents", "exercise_policy_deferred"}}
             continue
+        if json_hash(scope) in retained:
+            response = retained[json_hash(scope)]
+            nodes[(ordinal,)] = {'scope': scope, 'response': response, 'complete': True,
+                'entry': {'scope': scope, 'depth': 0, 'status': 'complete_for_supplied_scope',
+                    'attempts': response['attempts'], 'cached': True,
+                    'retained_from_run_id': response['retained_from_run_id']}}
+            continue
         if json_hash(scope) in pre_split and int(settings.get('max_split_depth', 2)) > 0:
             children = ((ordinal, 0), (ordinal, 1))
             nodes[(ordinal,)] = {'scope': scope, 'complete': False, 'children': children,
@@ -357,6 +388,11 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
 
     def request(scope):
         return extract_source_scope(scope, index=index, ontology=ontology, llm_client=llm_client, model=model, settings=settings)
+
+    if settings.get('on_progress'):
+        settings['on_progress']({'processed_scopes': len(nodes), 'queued_scopes': len(ready),
+            'completed_chunks': len(nodes), 'total_chunks': total_work, 'failed_scopes': 0,
+            'resumed_scopes': len(retained), 'model_calls': 0, 'elapsed_seconds': time.monotonic()-started})
 
     # Only the coordinator schedules children or mutates aggregate results.
     with ThreadPoolExecutor(max_workers=options["max_workers"], thread_name_prefix="kg-source") as pool:
@@ -465,10 +501,19 @@ def run_v4_extraction(args, bridge):
         raise ValueError("candidate v4 requires a published ontology release")
     snapshot = read_snapshot(bridge.MARKDOWN_FILE_PATH)
     extraction_config = dict(bridge.REVIEW_CONFIG.get("extraction") or {})
-    chunks = split_markdown_text(snapshot["canonical_text"], document_id=snapshot["document_id"],
-                                chunk_size=int(extraction_config.get("chunk_size", 600)),
-                                chunk_overlap=int(extraction_config.get("chunk_overlap", 80)), snapshot=snapshot)
-    index = build_document_index(chunks)
+    if extraction_config.get('source_index_path'):
+        from document.hierarchy_index import load_document_index
+        index = load_document_index(extraction_config['source_index_path'],
+            extraction_config.get('source_index_hash'), require_verified=True)
+        if (index['document_version'] != snapshot['document_version'] or
+                index['source_snapshot']['canonical_text'] != snapshot['canonical_text']):
+            raise ValueError('frozen extraction index does not match the current input document')
+        chunks = index['chunks']
+    else:
+        chunks = split_markdown_text(snapshot["canonical_text"], document_id=snapshot["document_id"],
+                                    chunk_size=int(extraction_config.get("chunk_size", 350)),
+                                    chunk_overlap=int(extraction_config.get("chunk_overlap", 80)), snapshot=snapshot)
+        index = build_document_index(chunks)
     release = bridge.ONTOLOGY_RELEASE
     run_id = "run_" + uuid4().hex
     import os
@@ -476,6 +521,7 @@ def run_v4_extraction(args, bridge):
     settings = {**extraction_config, "max_chunks": args.max_chunks}
     options = performance_options(settings)
     settings.update(options)
+    settings['_prompt'] = prompt_template()
     settings.setdefault("checkpoint_dir", str(Path(bridge.project_root) / "runs" / "checkpoints" / "source_extraction"))
     pending = Path(bridge.project_root) / "runs" / "v3" / (run_id + ".pending")
     if (pending.parent / run_id).exists():
@@ -494,10 +540,14 @@ def run_v4_extraction(args, bridge):
     def save_state():
         atomic_write_json(pending / "status.json", state)
     save_state()
+    (pending / 'frozen_extraction_prompt.txt').write_text(settings['_prompt'][0], encoding='utf-8')
     audit_lock = threading.Lock()
     full_audit = boolean(settings.get('log_full_payload', os.environ.get('EXTRACTION_LOG_FULL_PAYLOAD', 'false')))
     def observe(event, record):
-        line = json.dumps(audit_record(event, record, full_payload=full_audit), ensure_ascii=False) + '\n'
+        item = audit_record(event, record, full_payload=full_audit)
+        if boolean(settings.get('log_raw_responses', False)) and record.get('raw_response') is not None:
+            item['raw_response'] = record['raw_response']
+        line = json.dumps(item, ensure_ascii=False) + '\n'
         with audit_lock:
             with (pending / "requests.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(line)
@@ -520,6 +570,7 @@ def run_v4_extraction(args, bridge):
         save_state()
         raise
     result["checkpoint_path"] = str(pending)
+    result['frozen_prompt_text'], result['frozen_prompt_hash'] = settings['_prompt']
     try:
         manifest = bridge.write_v3_run(result["candidates"], index, release.ontology, run_id=run_id, extraction_report=result)
     except BaseException as exc:

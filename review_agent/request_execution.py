@@ -182,6 +182,7 @@ def durable_attempt(repository, key, owner, binding, voter, proposal, feedback, 
         return result
     client=voter['client']
     process = None
+    pool_endpoint = None
     if isinstance(client,OpenAICompatibleClient):
         # Independent OS process survives termination of the candidate process.
         # Credentials travel only through an anonymous pipe, not argv or the DB.
@@ -193,24 +194,37 @@ def durable_attempt(repository, key, owner, binding, voter, proposal, feedback, 
             'max_output_tokens':metadata['generation']['max_output_tokens']}
         descriptor['client']['thinking_mode']=getattr(client,'thinking_mode',None)
         descriptor['client']['stream_responses']=getattr(client,'stream_responses',False)
-        try:
-            process=subprocess.Popen([sys.executable,'-m','review_agent.request_worker'],stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,cwd=str(__import__('pathlib').Path(__file__).resolve().parents[1]),
-                creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),env=os.environ.copy())
-        except OSError as exc:
-            result={**binding,'response_status':'api_error','error_code':'REQUEST_NOT_SENT','not_sent':True,
-                    'actual_calls':0,'retryable':True,'error':str(exc)}
-            repository.finish_request_attempt(attempt_id,owner,result)
-            return result
-        try:
-            process.stdin.write(json.dumps(descriptor,ensure_ascii=False).encode('utf-8'))
-            process.stdin.close()
-        except (OSError,BrokenPipeError) as exc:
-            process.terminate()
-            result={**binding,'response_status':'api_error','error_code':'DISPATCH_OUTCOME_UNKNOWN',
-                'outcome_unknown':True,'retryable':False,'error':str(exc)}
-            repository.finish_request_attempt(attempt_id,owner,result)
-            return result
+        pool_endpoint=getattr(repository,'request_pool_endpoint',None) if task_type=='triple_review' else None
+        if pool_endpoint:
+            try:
+                from .request_pool import pool_call
+                pool_call(pool_endpoint,'submit',descriptor=descriptor)
+            except Exception:
+                # The pool may have accepted work before its receipt was lost.
+                # Never try the old Popen path as an automatic fallback.
+                result={**binding,'response_status':'api_error','error_code':'DISPATCH_OUTCOME_UNKNOWN',
+                    'outcome_unknown':True,'retryable':False,'error':'request pool dispatch acknowledgement unavailable'}
+                repository.finish_request_attempt(attempt_id,owner,result)
+                return result
+        else:
+            try:
+                process=subprocess.Popen([sys.executable,'-m','review_agent.request_worker'],stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,cwd=str(__import__('pathlib').Path(__file__).resolve().parents[1]),
+                    creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),env=os.environ.copy())
+            except OSError as exc:
+                result={**binding,'response_status':'api_error','error_code':'REQUEST_NOT_SENT','not_sent':True,
+                        'actual_calls':0,'retryable':True,'error':str(exc)}
+                repository.finish_request_attempt(attempt_id,owner,result)
+                return result
+            try:
+                process.stdin.write(json.dumps(descriptor,ensure_ascii=False).encode('utf-8'))
+                process.stdin.close()
+            except (OSError,BrokenPipeError) as exc:
+                process.terminate()
+                result={**binding,'response_status':'api_error','error_code':'DISPATCH_OUTCOME_UNKNOWN',
+                    'outcome_unknown':True,'retryable':False,'error':str(exc)}
+                repository.finish_request_attempt(attempt_id,owner,result)
+                return result
     else:
         def run():
             try:
@@ -224,6 +238,11 @@ def durable_attempt(repository, key, owner, binding, voter, proposal, feedback, 
         threading.Thread(target=run,daemon=True,name='durable-mock-request').start()
     def timeout_result():
         stopped = False
+        if pool_endpoint:
+            try:
+                from .request_pool import pool_call
+                stopped=pool_call(pool_endpoint,'stop',attempt_id=attempt_id).get('stopped',False)
+            except Exception:pass
         if process is not None and task_type == 'triple_review':
             try:
                 if process.poll() is None:
@@ -253,7 +272,7 @@ def durable_attempt(repository, key, owner, binding, voter, proposal, feedback, 
     while time.monotonic()-started < timeout:
         row=repository.request_attempt(attempt_id)
         if row['state'] in {'completed','failed','not_sent'} or row['state']=='unknown' and row.get('result'):
-            if (row['state'] == 'unknown' and process is not None and task_type == 'triple_review'
+            if (row['state'] == 'unknown' and (process is not None or pool_endpoint) and task_type == 'triple_review'
                     and (row['result'].get('response_status') == 'timeout' or row['result'].get('error_code') == 'GATEWAY_REQUEST_OUTCOME_UNKNOWN')):
                 return timeout_result()
             return row['result']

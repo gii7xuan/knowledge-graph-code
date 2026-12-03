@@ -290,7 +290,9 @@ class ReviewOrchestrator:
         from .validator_contracts import versions_for as validator_versions
         context.update(validator_versions(self.config))
         from .batch import versions_for
-        context['memory_policy_hash']=versions_for(self.config)['memory_policy_hash']
+        # Persist the same configuration identity used by batch checkpoint
+        # selection, including scope and configured (even disabled) planner keys.
+        context.update(versions_for(self.config))
         from .memory_scope import resolve_scope,scope_hash
         memory_scope=resolve_scope(self.config,context)
         context.update(memory_scope=memory_scope,memory_scope_hash=scope_hash(memory_scope))

@@ -30,7 +30,7 @@ def configured_members(config):
 def versions_for(config):
     from .memory_scope import resolve_scope,scope_hash
     from .vote_weighting import policy_from_config
-    versions = {"prompt_version": PROMPT_VERSION, "response_contract_version": CONTRACT_VERSION,
+    versions = {"mode":config.get('mode','shadow'),"prompt_version": PROMPT_VERSION, "response_contract_version": CONTRACT_VERSION,
             "prompt_hash": PROMPT_HASH,
             "response_contract_hash": sha256_json(RESPONSE_SCHEMA),
             "committee_policy_hash": sha256_json(policy_from_config(config)),
@@ -76,7 +76,13 @@ def _candidate_worker(sender, payload):
     """Everything able to block is owned by this disposable process."""
     repository = ReviewRepository(payload["database"])
     repository.job_lease_binding=payload.get('job_binding')
+    repository.request_pool_endpoint=payload.get('request_pool_endpoint')
     try:
+        from .run_control import drain_before_new_candidate
+        paused=drain_before_new_candidate(repository,payload)
+        if paused is not None:
+            sender.send(paused)
+            return
         from confidence.calibrator import TripleCalibrator, load_calibrator
         from confidence.risk_policy import RiskPolicy, load_policy
         from document.hierarchy_index import load_document_index
@@ -114,6 +120,7 @@ def _candidate_worker(sender, payload):
                      "execution_id": payload["execution_id"], "execution_version": "bounded_batch_v1",
                      "request_cache_namespace": payload.get("request_cache_namespace", "default"),
                      "job_id": payload.get("job_id"),
+                     **({'experiment_id':payload['experiment_id']} if payload.get('experiment_id') else {}),
                      "execution_deadline_epoch": payload["deadline_epoch"]})
         status = repository.get_audit(payload["candidate_id"], payload["audit_id"])["status"]
         sender.send({"status": "completed" if status == "completed" else status, "result": result})
@@ -263,8 +270,15 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
         elif status != "paused":
             state["failed"] += 1
 
+    request_pool = None
     publish()
     try:
+        pool_config=config.get('request_pool') or {}
+        if pending and _worker_target is None and pool_config.get('enabled',False):
+            from .request_pool import RequestPool
+            request_pool=RequestPool(
+                max_workers=int(pool_config.get('max_workers',parallel*max(1,len(members)))),
+                max_requests_per_worker=int(pool_config.get('max_requests_per_worker',128)))
         while index < len(pending) or active:
             if should_cancel and should_cancel():
                 state.update(status="cancelled", cancelled=True)
@@ -288,6 +302,10 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
                     "execution_id": execution_id, "memory_snapshot_id": memory,
                     "deadline_epoch": time.time() + timeout,'job_binding':job_binding}
                 payload["job_id"] = job_id
+                if config.get('experiment_id'):
+                    payload['experiment_id']=config['experiment_id']
+                if request_pool is not None:
+                    payload['request_pool_endpoint']=request_pool.endpoint
                 if (candidate.get('revision_source')=='auto_revise' and config.get('mode')=='active'
                         and 'auto_routing_enabled' in (config.get('routing') or {})):
                     from .repository import utc_now
@@ -351,8 +369,11 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
         state["status"] = "interrupted"
         raise
     finally:
-        for connection in list(active):
-            reap(connection, {"status": "interrupted", "reason_code": "BATCH_" + state["status"].upper()})
-        state["finished_at_epoch"] = time.time()
-        publish()
+        try:
+            for connection in list(active):
+                reap(connection, {"status": "interrupted", "reason_code": "BATCH_" + state["status"].upper()})
+            state["finished_at_epoch"] = time.time()
+            publish()
+        finally:
+            if request_pool is not None:request_pool.close()
     return state

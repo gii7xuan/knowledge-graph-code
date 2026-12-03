@@ -36,7 +36,8 @@ def policy(version=None):
 
 def frozen(proposal):
     prompt=proposal.get('prompt_version')
-    if prompt not in {LEGACY_PROMPT_VERSION,PROMPT_VERSION}:return None
+    from .compact_review import PROMPT_VERSION as compact_version
+    if prompt not in {LEGACY_PROMPT_VERSION,PROMPT_VERSION,compact_version}:return None
     expected=policy(LEGACY_VERSION if prompt==LEGACY_PROMPT_VERSION else VERSION)
     value=proposal.get('response_consistency_policy')
     if proposal.get('response_consistency_binding_version') not in {None,'response_consistency_digest_v1'}:
