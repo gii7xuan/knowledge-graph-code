@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import threading
 from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
@@ -15,7 +17,7 @@ from .llm_clients import OpenAICompatibleClient
 from .memory import ReviewMemory
 from .ontology_guard import OntologyGuard, load_snapshot
 from .orchestrator import ReviewOrchestrator
-from .repository import NotFoundError, ReviewRepository, ValidationError
+from .repository import ConflictError, NotFoundError, ReviewRepository, ValidationError
 from .model_settings import validator_settings, configured_planner, create_planner_client
 from .scope_policy import DEFAULT_POLICY, validate_policy
 from .semantic_clarification import pending as clarification_pending
@@ -47,6 +49,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class ServiceUnavailableError(RuntimeError):
     pass
+
+
+class AuditModelsPaused(ServiceUnavailableError):
+    def __init__(self, models):
+        self.models = models
+        names = '、'.join(model['model_id'] for model in models)
+        super().__init__(f'审核模型 {names} 已暂停。请处理服务商账户问题后，重新检查模型。')
 
 
 def load_config(path: Optional[Any] = None) -> Dict[str, Any]:
@@ -186,22 +195,71 @@ class ReviewService:
         items = self.repository.list_runs(limit=page_size, offset=(page - 1) * page_size)
         return {"items": items, "page": page, "page_size": page_size}
 
+    def queue_items(self, run_id, *, status=None, relation_id=None, page=1, page_size=20,
+                    workflow_state=None, decision_filter=None):
+        """Queue summaries never load proposal payloads, evidence or revision history."""
+        page, page_size = max(1, int(page)), min(100, max(1, int(page_size)))
+        self.repository.get_run(run_id)
+        total = self.repository.count_candidates(run_id, human_status=status, relation_id=relation_id,
+            workflow_state=workflow_state, decision_filter=decision_filter)
+        candidates = self.repository.list_candidates(run_id, human_status=status, relation_id=relation_id,
+            workflow_state=workflow_state, decision_filter=decision_filter, limit=page_size, offset=(page-1)*page_size)
+        if not candidates:
+            return {'items': [], 'total': total, 'page': page, 'page_size': page_size}
+        with self.repository.connect() as connection:
+            ids = [item['candidate_id'] for item in candidates]
+            decisions = {}
+            for row in connection.execute('SELECT candidate_id,decision_json FROM decisions WHERE active=1 AND candidate_id IN (' + ','.join('?' for _ in ids) + ') ORDER BY decision_version DESC', ids):
+                decisions.setdefault(row['candidate_id'], json.loads(row['decision_json']))
+            audits = connection.execute('SELECT audit_id,candidate_id,revision,status FROM audit_runs WHERE candidate_id IN (' + ','.join('?' for _ in ids) + ') ORDER BY created_at DESC,rowid DESC', ids).fetchall()
+            latest = {}
+            by_id = {}
+            for audit in audits:
+                latest.setdefault(audit['candidate_id'], audit)
+                by_id[audit['audit_id']] = audit
+            rows = []
+            for item in candidates:
+                decision = decisions.get(item['candidate_id'])
+                audit = by_id.get((decision or {}).get('audit_id')) if (decision or {}).get('audit_id') else latest.get(item['candidate_id'])
+                tally = {'accept': 0, 'total': 0}
+                if audit and audit['revision'] == item['revision']:
+                    if (decision or {}).get('selected_proposal_digest'):
+                        selected_round = decision.get('selected_round_id')
+                        digest = decision['selected_proposal_digest']
+                    else:
+                        proposal = connection.execute('SELECT round_id,proposal_digest FROM proposals WHERE audit_id=? ORDER BY round_id DESC LIMIT 1', (audit['audit_id'],)).fetchone()
+                        selected_round, digest = (proposal['round_id'], proposal['proposal_digest']) if proposal else (None, None)
+                    votes = connection.execute('SELECT verdict,response_status FROM validator_votes WHERE audit_id=? AND round_id=? AND proposal_digest=?', (audit['audit_id'], selected_round, digest)).fetchall()
+                    tally = {'accept': sum(v['verdict'] == 'valid' and v['response_status'] == 'ok' for v in votes), 'total': len(votes)}
+                triple = item.get('triple') or item
+                rows.append({**{key: item.get(key) for key in ('candidate_id', 'run_id', 'revision', 'row_version', 'workflow_state', 'human_status', 'import_status')},
+                    'triple': {key: triple.get(key) for key in ('head', 'relation', 'relation_id', 'relation_label', 'surface_relation', 'tail', 'value')},
+                    'latest_decision': {key: decision.get(key) for key in ('final_decision', 'decision', 'workflow_state')} if decision else None,
+                    'vote_tally': tally})
+        return {'items': rows, 'total': total, 'page': page, 'page_size': page_size}
+
     def items(
         self, run_id: str, *, status: Optional[str] = None, relation_id: Optional[str] = None,
         page: int = 1, page_size: int = 20, workflow_state: Optional[str] = None,
-        decision_filter: Optional[str] = None,
+        decision_filter: Optional[str] = None, candidate_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         page, page_size = max(1, int(page)), min(100, max(1, int(page_size)))
         self.repository.get_run(run_id)
-        total = self.repository.count_candidates(
-            run_id, human_status=status, relation_id=relation_id, workflow_state=workflow_state,
-            decision_filter=decision_filter,
-        )
-        items = self.repository.list_candidates(
-            run_id, human_status=status, relation_id=relation_id, workflow_state=workflow_state,
-            decision_filter=decision_filter,
-            limit=page_size, offset=(page - 1) * page_size,
-        )
+        if candidate_id:
+            item = self.repository.get_candidate(candidate_id)
+            if item['run_id'] != run_id:
+                raise ValidationError('candidate does not belong to the requested run')
+            items, total = [item], 1
+        else:
+            total = self.repository.count_candidates(
+                run_id, human_status=status, relation_id=relation_id, workflow_state=workflow_state,
+                decision_filter=decision_filter,
+            )
+            items = self.repository.list_candidates(
+                run_id, human_status=status, relation_id=relation_id, workflow_state=workflow_state,
+                decision_filter=decision_filter,
+                limit=page_size, offset=(page - 1) * page_size,
+            )
         summaries = []
         for item in items:
             decision = self.repository.latest_decision(item["candidate_id"])
@@ -390,12 +448,24 @@ class ReviewService:
         return {"evidence": selected, "context": context, "before": before, "after": after,
                 "status": status, "audit_id": proposal["audit_id"], "round_id": proposal["round_id"]}
 
-    def candidate(self, candidate_id: str, revision: Optional[int] = None) -> Dict[str, Any]:
+    def candidate(self, candidate_id: str, revision: Optional[int] = None, *, include_review=False) -> Dict[str, Any]:
         candidate = self.repository.get_candidate(candidate_id) if revision is None else self.repository.get_revision(candidate_id, revision)
+        if include_review and revision is None:
+            candidate = self.items(candidate['run_id'], candidate_id=candidate_id, page_size=1)['items'][0]
         return {"candidate": public_candidate(candidate), "latest_decision": self.repository.latest_decision(candidate_id)}
 
     def audit(self, candidate_id: str, audit_id: Optional[str] = None) -> Dict[str, Any]:
-        return self.repository.get_audit(candidate_id, audit_id)
+        audit = self.repository.get_audit(candidate_id, audit_id)
+        decision = self.repository.latest_decision(candidate_id) or {}
+        selected = next((r for r in audit.get('rounds', []) if r.get('proposal_digest') == decision.get('selected_proposal_digest') and r.get('round_id') == decision.get('selected_round_id')), None) if decision.get('audit_id') == audit.get('audit_id') and decision.get('revision') == audit.get('revision') else None
+        current = selected or next(iter(reversed(audit.get('rounds', []))), {})
+        votes = [v for v in audit.get('votes', []) if v.get('round_id') == current.get('round_id') and v.get('proposal_digest') == current.get('proposal_digest')]
+        normalized = []
+        for vote in votes:
+            reason = vote.get('concise_reason') or vote.get('rationale') or vote.get('explanation') or next((i.get('message') or i.get('note') for i in vote.get('issues', []) if isinstance(i, dict)), '')
+            normalized.append({**vote, 'display_name': vote.get('display_name') or vote.get('model_id') or vote.get('voter_id'), 'family': vote.get('family') or vote.get('model_family'), 'verdict': {'valid': 'accept', 'invalid': 'reject', 'uncertain': 'abstain'}.get(vote.get('admission_recommendation') or vote.get('verdict'), vote.get('admission_recommendation') or vote.get('verdict') or 'abstain'), 'summary_reason': re.sub(r'\s+', ' ', str(reason))[:90], 'tokens': vote.get('tokens') if vote.get('tokens') is not None else (vote.get('usage') or {}).get('total_tokens', (vote.get('input_tokens') or 0) + (vote.get('output_tokens') or 0)), 'axes': vote.get('axes') or vote.get('review_axes') or {}})
+        from .review_axes import display_axes
+        return {**audit, 'committee_votes': normalized, 'escalation_reasons': current.get('escalation_reasons') or decision.get('escalation_reasons') or audit.get('context', {}).get('unresolved_issues') or [], 'axes': display_axes(decision) if selected else current.get('review_axes', {}), 'evidence_bundle': current.get('evidence_bundle', {}), 'authoritative_selection': selected is not None}
 
     def decide(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
         request = {**dict(payload), "reviewer": self.config.get("local_operator", "local_operator")}
@@ -429,6 +499,53 @@ class ReviewService:
             return annotation
         except ValueError as exc: raise ValidationError(str(exc)) from exc
 
+    def paused_audit_models(self):
+        from .cli import _configured_validators
+        from .request_execution import service_key
+
+        paused = []
+        for voter in _configured_validators(self.config):
+            record = self.repository.service_pause(service_key(voter))
+            if record:
+                reason = json.loads(record['reason_json'])
+                paused.append((voter, {
+                    'model_id': voter['model_id'],
+                    'http_status': reason.get('http_status'),
+                    'reason_code': reason.get('error_code') or reason.get('reason_code'),
+                }))
+        return paused
+
+    def check_paused_audit_models(self):
+        from .recovery_service import probe_services
+
+        paused = self.paused_audit_models()
+        for voter, model in paused:
+            try:
+                probe_services(self.repository, [voter])
+            except Exception as exc:
+                status = getattr(exc, 'status_code', None)
+                if status == 402:
+                    raise AuditModelsPaused([{**model, 'http_status': 402, 'reason_code': 'INSUFFICIENT_BALANCE'}]) from exc
+                raise ServiceUnavailableError(
+                    f"审核模型 {model['model_id']} 未通过可用性检查，请检查服务配置后重试。"
+                ) from exc
+        return {'checked': [model['model_id'] for _, model in paused]}
+
+    def require_audit_models(self):
+        models = [model for _, model in self.paused_audit_models()]
+        if models:
+            raise AuditModelsPaused(models)
+
+    def resume_audit_job(self, job_id):
+        job = self.repository.get_job(job_id)
+        if job['job_type'] != 'audit' or job['status'] != 'paused':
+            raise ConflictError('该审核任务无法继续')
+        self.require_audit_models()
+        job = self.repository.resume_job(job_id, '用户从工作台继续批量审核')
+        if self.job_runner is not None:
+            self.job_runner.wake()
+        return job
+
     def create_audit_job(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
         run_id = str(payload.get("run_id") or "")
         if not run_id:
@@ -450,6 +567,7 @@ class ReviewService:
                 missing = [key for key in missing if key == 'committee_ready']
             if missing:
                 raise ServiceUnavailableError("active review is unavailable: " + ", ".join(missing))
+        self.require_audit_models()
         if self.job_runner is None:
             return self.repository.create_job("audit", payload)
         return self.job_runner.submit(dict(payload))
@@ -493,7 +611,28 @@ class ReviewService:
         return create_planner_client(self.config)
 
     def job(self, job_id: str) -> Dict[str, Any]:
-        return self.repository.get_job(job_id)
+        from workbench_catalog import elapsed
+        job = self.repository.get_job(job_id)
+        running = job['status'] in {'queued', 'running'}
+        seconds = elapsed(job['created_at'], None if running else job['updated_at'])
+        progress = job.get('progress') or {}
+        done = progress.get('completed', 0) + progress.get('skipped', 0) + progress.get('failed', 0)
+        total = progress.get('total', 0)
+        policy = self.config.get('consensus') or {}
+        run_id = job.get('payload', {}).get('run_id')
+        from workbench_catalog import BookCatalog
+        counts = BookCatalog(ROOT, ROOT / 'mdfiles', self).review_counts([run_id]) if run_id else {}
+        counts.pop('total', None)
+        counts = {**dict.fromkeys(('auto_accept', 'auto_revise', 'manual_review', 'rejected'), 0), **counts}
+        counts['rejected'] += counts.get('auto_reject', 0) + counts.get('human_reject', 0)
+        if job['job_type'] == 'audit' and job['status'] == 'paused':
+            job['paused_models'] = [model for _, model in self.paused_audit_models()]
+        return {**job, 'running': running, 'run_id': run_id, 'elapsed_sec': seconds, 'eta_sec': max(0, total - done) * seconds / done if done else None, 'progress': {**progress, 'completed': done}, 'committee_policy': {k: policy.get(k) for k in ('committee_size', 'required_votes', 'minimum_distinct_families')}, 'counts': counts}
+
+    def active_job(self, run_id=None):
+        with self.repository.connect() as connection:
+            row = connection.execute("SELECT job_id FROM jobs WHERE job_type='audit' AND (? IS NULL OR json_extract(payload_json,'$.run_id')=?) ORDER BY CASE WHEN status IN ('queued','running','paused') THEN 0 ELSE 1 END, created_at DESC, rowid DESC LIMIT 1", (run_id, run_id)).fetchone()
+        return self.job(row['job_id']) if row else {'job': None, 'running': False}
 
     def cancel_job(self, job_id: str) -> Dict[str, Any]:
         return self.repository.request_cancel(job_id)
@@ -525,27 +664,35 @@ class ReviewService:
 
 
 _default_service: Optional[ReviewService] = None
+_default_service_lock = threading.Lock()
 
 
 def get_default_service() -> ReviewService:
     global _default_service
-    if _default_service is None:
-        config = load_config()
-        database_path = Path(config.get("database_path", "runs/v3/review.sqlite3"))
-        if not database_path.is_absolute():
-            database_path = ROOT / database_path
-        repository = ReviewRepository(database_path)
-        repository.initialize()
-        from .recovery_service import seed_service_pauses
-        from .cli import _configured_validators
-        seed_service_pauses(repository,_configured_validators(config))
-        service = ReviewService(repository, config=config)
-        service.job_runner = JobRunner(
-            repository, service.execute_audit_job,
-            max_workers=int((config.get("budget") or {}).get("max_parallel_candidates", 2)),
-            lease_seconds=int((config.get("budget") or {}).get("total_timeout_seconds", 180)) + 30,
-        )
-        if (config.get('ontology_extension') or {}).get('enabled') or (config.get('routing') or {}).get('auto_routing_enabled'):
-            service.job_runner.start()
-        _default_service = service
+    if _default_service is not None:
+        return _default_service
+    with _default_service_lock:
+        if _default_service is None:
+            _default_service = _create_default_service()
     return _default_service
+
+
+def _create_default_service():
+    config = load_config()
+    database_path = Path(config.get("database_path", "runs/v3/review.sqlite3"))
+    if not database_path.is_absolute():
+        database_path = ROOT / database_path
+    repository = ReviewRepository(database_path)
+    repository.initialize()
+    from .recovery_service import seed_service_pauses
+    from .cli import _configured_validators
+    seed_service_pauses(repository, _configured_validators(config))
+    service = ReviewService(repository, config=config)
+    service.job_runner = JobRunner(
+        repository, service.execute_audit_job,
+        max_workers=int((config.get("budget") or {}).get("max_parallel_candidates", 2)),
+        lease_seconds=int((config.get("budget") or {}).get("total_timeout_seconds", 180)) + 30,
+    )
+    if (config.get('ontology_extension') or {}).get('enabled') or (config.get('routing') or {}).get('auto_routing_enabled'):
+        service.job_runner.start()
+    return service

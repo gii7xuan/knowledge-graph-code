@@ -12,6 +12,10 @@ from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
+from email.parser import BytesParser
+from email.policy import default as email_policy
+from workbench_catalog import BookCatalog, UploadTooLarge, UPLOAD_LIMIT, elapsed, text_metadata
+from workbench_import import ImportTooLarge
 
 import ontology_build_app as ontology
 import review_triplets_app as triplets
@@ -24,7 +28,7 @@ from review_agent.repository import (
     UnprocessableEntityError,
     ValidationError,
 )
-from review_agent.service import ServiceUnavailableError, get_default_service
+from review_agent.service import AuditModelsPaused, ServiceUnavailableError, get_default_service
 from review_agent.monitor import ReviewMonitor, MonitorUnavailable
 from scripts.freeze_ontology import freeze_ontology
 from ontologyBuild.release_catalog import ReleaseCatalog, ReleaseConflictError, select_release
@@ -70,7 +74,7 @@ def safe_markdown_path(value):
     if not value:
         raise ValueError("请选择 Markdown 文档")
     path = (ROOT / value).resolve()
-    if MDFILES_DIR.resolve() not in path.parents or not path.is_file() or path.suffix.lower() != ".md":
+    if MDFILES_DIR.resolve() not in path.parents or not path.is_file() or path.suffix.lower() not in {".md", ".markdown"}:
         raise ValueError("请选择 mdfiles 目录内存在的 Markdown 文档")
     ensure_model_source(path, ROOT)
     return path
@@ -79,10 +83,117 @@ def safe_markdown_path(value):
 def list_markdown_files():
     if not MDFILES_DIR.exists():
         return []
-    active = active_corpus_path(ROOT)
-    if active is not None:
-        return [rel_path(active)]
-    return sorted(rel_path(path) for path in MDFILES_DIR.rglob("*.md"))
+    return sorted(rel_path(path) for path in MDFILES_DIR.rglob('*') if path.is_file() and path.suffix.lower() in {'.md', '.markdown'} and MDFILES_DIR.resolve() in path.resolve().parents)
+
+
+def book_catalog():
+    return BookCatalog(ROOT, MDFILES_DIR, get_default_service(), ontology_build_status(), triplet_status())
+
+
+def health_status():
+    model = sanitize_model_record(default_model_record())
+    llm = {'status': 'ready' if model['ready'] else 'unconfigured', 'message': '默认模型配置完整' if model['ready'] else '请补齐默认模型、URL 和 Key'}
+    try:
+        with get_default_service().repository.connect() as connection:
+            connection.execute('SAVEPOINT workbench_health')
+            connection.execute('UPDATE runs SET mode=mode WHERE 0')
+            connection.execute('ROLLBACK TO workbench_health')
+            connection.execute('RELEASE workbench_health')
+        sqlite = {'status': 'ready', 'message': 'SQLite 可读写'}
+    except Exception:
+        sqlite = {'status': 'error', 'message': 'SQLite 读写检查失败'}
+    neo4j = {'status': 'unconfigured', 'message': 'Neo4j 未配置（图谱同步可稍后设置）'}
+    if all(os.environ.get(k) for k in ('NEO4J_URI', 'NEO4J_USER', 'NEO4J_PASSWORD')):
+        try:
+            from neo4j import GraphDatabase
+            with GraphDatabase.driver(os.environ['NEO4J_URI'], auth=(os.environ['NEO4J_USER'], os.environ['NEO4J_PASSWORD']), connection_timeout=2, connection_acquisition_timeout=2) as driver:
+                driver.verify_connectivity()
+            neo4j = {'status': 'ready', 'message': 'Neo4j 连接可用'}
+        except Exception:
+            neo4j = {'status': 'error', 'message': 'Neo4j 连接检查失败'}
+    return {'ready': model['ready'] and sqlite['status'] == 'ready', 'llm': llm, 'sqlite': sqlite, 'neo4j': neo4j}
+
+
+def bind_book_payload(payload):
+    payload = dict(payload)
+    if payload.get('book_id'):
+        catalog = book_catalog()
+        path = catalog.path_for(payload['book_id'])
+        if payload.get('markdown_path') and safe_markdown_path(payload['markdown_path']) != path.resolve():
+            raise ValueError('书籍与 Markdown 路径不一致')
+        payload['markdown_path'] = rel_path(path)
+        payload['book_id'] = catalog.book_id(path)
+    return payload
+
+
+def workbench_runs(query, records=None):
+    if records == []:
+        return []
+    catalog = book_catalog()
+    runs = catalog.runs() if records is None else records
+    books = [(p, catalog.metadata(p)) for p in catalog.paths()]
+    result = []
+    for run in runs:
+        match = next(((p, meta) for p, meta in books if catalog.matches(run, p, meta)), None)
+        if match:
+            path, meta = match
+            run = {**run, 'book_id': catalog.book_id(path), 'markdown_path': catalog.relative(path), 'book_title': meta['title']}
+        if query.get('book_id') and run.get('book_id') != query['book_id'][0]:
+            continue
+        if query.get('markdown_path') and run.get('markdown_path') != query['markdown_path'][0]:
+            continue
+        if query.get('run_id') and run['run_id'] != query['run_id'][0]:
+            continue
+        result.append(run)
+    return result
+
+
+def workbench_items(query):
+    service = get_default_service()
+    runs = workbench_runs(query)
+    if query.get('run_id') and not runs and not query.get('book_id') and not query.get('markdown_path'):
+        service.repository.get_run(query['run_id'][0])  # Preserve unknown-run errors.
+    page = max(1, int(query.get('page', ['1'])[0]))
+    size = min(100, max(1, int(query.get('page_size', ['20'])[0])))
+    filters = {key: query.get(key, [None])[0] for key in ('status', 'relation_id', 'workflow_state', 'decision_filter')}
+    loader = service.queue_items if query.get('compact', ['0'])[0] == '1' else service.items
+    counted = [(run, service.repository.count_candidates(run['run_id'], human_status=filters['status'], relation_id=filters['relation_id'], workflow_state=filters['workflow_state'], decision_filter=filters['decision_filter'])) for run in runs]
+    skip, items = (page - 1) * size, []
+    for run, count in counted:
+        if skip >= count:
+            skip -= count
+            continue
+        take = min(size - len(items), count - skip)
+        first = skip // size + 1
+        offset = skip % size
+        rows = loader(run['run_id'], page=first, page_size=size, **filters)['items']
+        if offset + take > len(rows):
+            rows += loader(run['run_id'], page=first + 1, page_size=size, **filters)['items']
+        for item in rows[offset:offset + take]:
+            votes = (item.get('audit_summary') or {}).get('votes', [])
+            items.append({**item, 'book_id': run.get('book_id'), 'book_title': run.get('book_title'), 'markdown_path': run.get('markdown_path'), 'vote_tally': item.get('vote_tally') or {'accept': sum(v.get('admission_recommendation') == 'accept' or v.get('verdict') == 'valid' for v in votes), 'total': len(votes)}})
+        skip = 0
+        if len(items) >= size:
+            break
+    return {'items': items, 'total': sum(count for _, count in counted), 'page': page, 'page_size': size}
+
+
+def workbench_summary(query):
+    counts = book_catalog().review_counts([run['run_id'] for run in workbench_runs(query)])
+    return {'total': counts['total'], 'routes': {key: value for key, value in counts.items() if key != 'total'}}
+
+
+def extraction_options(payload):
+    from llm_runtime import boolean
+    result = {}
+    for key, default, low, high in (('chunk_size', 600, 100, 50000), ('max_output_tokens', 4096, 256, 131072), ('split_depth', 2, 0, 2)):
+        value = int(payload.get(key, default))
+        if not low <= value <= high:
+            raise ValueError(f'{key} 必须在 {low} 至 {high} 之间')
+        result[key] = value
+    for key, default in (('stream', True), ('partial_keep', True), ('enable_thinking', False)):
+        result[key] = boolean(payload.get(key, default))
+    return result
 
 
 def sanitize_stem(value):
@@ -266,18 +377,47 @@ def triplet_status():
     with triplet_lock:
         job = triplet_job
     if job is None:
-        return {"exists": False, "running": False}
+        return {"exists": False, "running": False, "status": "idle", "progress": {}, "counts": {"accepted": 0, "rejected": 0}}
     returncode = job["process"].poll()
+    if returncode is not None and not job.get('finished_at'):
+        with triplet_lock:
+            job.setdefault('finished_at', now_iso())
     progress = {}
+    state = {}
     if job.get("run_id"):
         try:
             state = json.loads((ROOT / "runs" / "v3" / (job["run_id"] + ".pending") / "status.json").read_text(encoding="utf-8"))
             progress = state.get("progress", {})
         except (OSError, ValueError):
             pass
+    seconds = elapsed(job['started_at'], job.get('finished_at'))
+    failure = None
+    if job.get('stopped'):
+        status = 'stopped'
+    elif returncode is None:
+        status = 'running' if progress else 'starting'
+    elif returncode == 0:
+        status = 'completed'
+    elif state.get('status') == 'incomplete':
+        status = 'incomplete'
+    else:
+        status = 'failed'
+        failure = state.get('failure') or {
+            'reason_code': 'EXTRACTION_PROCESS_FAILED',
+            'message': '抽取进程已退出。请重试，或查看本次运行日志中的错误。',
+        }
+    done = progress.get('chunks_done', progress.get('completed_chunks', 0))
+    total = progress.get('chunks_total', progress.get('total_chunks', 0))
+    rate = done * 60 / seconds if seconds > 0 else 0
+    progress = {**progress, 'chunks_done': done, 'chunks_total': total, 'percent': min(100, done * 100 / total) if total else 0, 'chunks_per_min': rate, 'avg_triplets_per_chunk': progress.get('candidate_count', 0) / done if done else 0, 'truncated_count': progress.get('truncated_count', 0), 'failed_count': progress.get('failed_count', progress.get('failed_scopes', 0)), 'retried_count': progress.get('retried_count', 0)}
     return {
         "exists": True,
         "running": returncode is None,
+        "status": status,
+        "failure": failure,
+        "book_id": job.get('book_id'),
+        "elapsed_sec": seconds,
+        "eta_sec": max(0, total - done) * 60 / rate if rate else None,
         "pid": job["process"].pid,
         "returncode": returncode,
         "started_at": job["started_at"],
@@ -293,8 +433,8 @@ def triplet_status():
         "ontology_version": job.get("ontology_version"),
         "profile_hash": job.get("profile_hash"),
         "counts": {
-            "accepted": json_count(job["outputs"]["accepted"]),
-            "rejected": json_count(job["outputs"]["rejected"]),
+            "accepted": state.get('counts', {}).get('accepted', json_count(job["outputs"]["accepted"]) if returncode == 0 else 0),
+            "rejected": state.get('counts', {}).get('rejected', progress.get('malformed_count', 0)),
         },
         "log_tail": read_log_tail(job["outputs"]["log"]),
     }
@@ -302,13 +442,41 @@ def triplet_status():
 
 def start_triplet_extraction(payload):
     global triplet_job
+    from extract_triplets.tls import CERTIFICATE_FILE_ENV, pinned_tls_context, provisioned_certificate_path
+
+    payload = bind_book_payload(payload)
     markdown_path = safe_markdown_path(payload.get("markdown_path"))
     output_stem = sanitize_stem(payload.get("output_stem") or default_stem(markdown_path))
     model_config = resolve_model_config(payload.get("model_id"))
+    certificate_file = None
+    if model_config.get('id') == 'default':
+        certificate_file = os.environ.get(CERTIFICATE_FILE_ENV)
+        if not certificate_file:
+            provisioned = provisioned_certificate_path(model_config['base_url'], ROOT / 'config' / 'workbench_tls')
+            if provisioned and provisioned.is_file():
+                certificate_file = provisioned
+    if certificate_file:
+        pinned_tls_context(model_config['base_url'], certificate_file)
     from llm_runtime import performance_options
-    performance = performance_options(payload)
+    performance = performance_options({'max_workers': 4, **payload})
+    options = extraction_options(payload)
     release_value = payload.get("ontology_release") or "current"
-    release_path = (ontology.safe_root_path(release_value, ROOT) if release_value != "current" else "current")
+    book_release_path = None
+    from llm_runtime import boolean
+    if payload.get('book_id') and not boolean(payload.get('force_global_ontology', False)):
+        bound = book_catalog().ontology(payload['book_id'])
+        if not bound['current_release_id']:
+            raise ValueError('当前书籍尚未发布本体，请先构建并发布本体')
+        if release_value == 'current':
+            release_value = bound['current_release_id']
+        elif re.fullmatch(r'release_[a-f0-9]+', str(release_value)):
+            bound = book_catalog().ontology(payload['book_id'], release_value)
+        else:
+            raise ValueError('书籍抽取必须使用该书籍的发布版本 ID')
+        book_release_path = bound.get('release_path')
+    release_path = ((ROOT / 'runs' / 'ontology_releases' / release_value) if re.fullmatch(r'release_[a-f0-9]+', str(release_value)) else ontology.safe_root_path(release_value, ROOT)) if release_value != 'current' else 'current'
+    if book_release_path:
+        release_path = ontology.safe_root_path(book_release_path, ROOT)
     release = select_release(release_path, root=ROOT / "runs" / "ontology_releases")
     run_id = "run_" + now_stamp() + "_" + uuid4().hex[:8]
     outputs = {
@@ -323,7 +491,17 @@ def start_triplet_extraction(payload):
         for path in outputs.values():
             path.parent.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()
+        env.pop(CERTIFICATE_FILE_ENV, None)
+        if certificate_file:
+            env[CERTIFICATE_FILE_ENV] = str(Path(certificate_file).resolve())
         env.update({
+            'TRIPLET_CHUNK_SIZE': str(options['chunk_size']),
+            'EXTRACTION_MAX_OUTPUT_TOKENS': str(options['max_output_tokens']),
+            'EXTRACTION_SPLIT_DEPTH': str(options['split_depth']),
+            'EXTRACTION_STREAM': str(options['stream']).lower(),
+            'EXTRACTION_PARTIAL_KEEP': str(options['partial_keep']).lower(),
+            'KG_ENABLE_THINKING': str(options['enable_thinking']).lower(),
+            'KG_BOOK_ID': str(payload.get('book_id') or ''),
             "TRIPLET_MARKDOWN_FILE": str(markdown_path),
             "TRIPLET_OUTPUT_JSON": str(outputs["accepted"]),
             "TRIPLET_REJECTED_JSON": str(outputs["rejected"]),
@@ -336,6 +514,7 @@ def start_triplet_extraction(payload):
             "KG_LLM_RPM_LIMIT": str(performance["rpm_limit"]),
             "KG_LLM_TPM_LIMIT": str(performance["tpm_limit"]),
             "KG_RESUME_FROM_CHECKPOINT": str(performance["resume_from_checkpoint"]).lower(),
+            'KG_EXTRACTION_FAIL_FAST_MODEL_ERRORS': 'true',
         })
         apply_model_env(env, model_config)
         with outputs["log"].open("w", encoding="utf-8", errors="replace") as log_file:
@@ -349,6 +528,7 @@ def start_triplet_extraction(payload):
             )
         triplet_job = {
             "process": process,
+            "book_id": payload.get('book_id'),
             "started_at": now_iso(),
             "markdown_path": markdown_path,
             "output_stem": output_stem,
@@ -358,6 +538,20 @@ def start_triplet_extraction(payload):
             "outputs": outputs,
             **release.binding(),
         }
+    return triplet_status()
+
+
+def stop_triplet_extraction():
+    with triplet_lock:
+        job = triplet_job
+        if job and job['process'].poll() is None:
+            job['process'].terminate()
+            try:
+                job['process'].wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                job['process'].kill()
+                job['process'].wait(timeout=5)
+            job.update(stopped=True, finished_at=now_iso())
     return triplet_status()
 
 
@@ -400,7 +594,12 @@ def publish_ontology_import(payload):
 
 def ontology_build_status():
     with ontology_lock:
-        return ontology_job.copy()
+        result = ontology_job.copy()
+    progress = result.get('progress') or {}
+    seconds = elapsed(result.get('started_at'), result.get('finished_at'))
+    done, total = progress.get('completed_chunks', 0), progress.get('total_chunks', 0)
+    result.update(elapsed_sec=seconds, stage=progress.get('stage') or result.get('stage') or result.get('run_status') or 'preparing', progress={**progress, 'chunks_done': done, 'chunks_total': total, 'percent': done * 100 / total if total else 0, 'chunks_per_min': done * 60 / seconds if seconds else 0})
+    return result
 
 
 def run_ontology_build(markdown_path, review_mode, reviewer, base_policy, model_config, *, performance=None):
@@ -410,6 +609,7 @@ def run_ontology_build(markdown_path, review_mode, reviewer, base_policy, model_
             global ontology_job
             with ontology_lock:
                 ontology_job = {**ontology_job, "run_id": manifest.get("run_id"),
+                                "stage": 'failed' if manifest.get('status') == 'failed' else 'completed' if manifest.get('finished_at') else 'candidate_extraction',
                                 "progress": manifest.get("progress", {})}
         manifest = ontology.run_extraction(
             markdown_path,
@@ -450,6 +650,7 @@ def run_ontology_build(markdown_path, review_mode, reviewer, base_policy, model_
 
 def start_ontology_build(payload):
     global ontology_job
+    payload = bind_book_payload(payload)
     markdown_path = safe_markdown_path(payload.get("markdown_path"))
     review_mode = payload.get("review_mode", "manual")
     if review_mode not in {"manual", "hybrid", "auto"}:
@@ -458,7 +659,8 @@ def start_ontology_build(payload):
     reviewer = str(payload.get("reviewer") or "human")
     model_config = resolve_model_config(payload.get("model_id"))
     from llm_runtime import performance_options
-    performance = performance_options(payload, prefix="ONTOLOGY")
+    performance = performance_options(payload if 'max_workers' in payload or 'ontology_max_workers' in payload else {'max_workers': 4, **payload}, prefix="ONTOLOGY")
+    performance['max_output_tokens'] = extraction_options(payload)['max_output_tokens']
     for name in ('skip_llm_ontology_review', 'skip_human_ontology_review', 'auto_publish_ontology'):
         if name in payload:
             from llm_runtime import boolean
@@ -468,6 +670,7 @@ def start_ontology_build(payload):
             raise ValueError("本体抽取任务正在运行")
         ontology_job = {
             "exists": True,
+            "book_id": payload.get('book_id'),
             "running": True,
             "error": "",
             "started_at": now_iso(),
@@ -662,7 +865,7 @@ def decide_ontology(payload):
 
 
 def frontend_file_for(request_path):
-    if request_path in {"/", "/ontology", "/triplet-extract", "/triplet-review", "/review-monitor"}:
+    if request_path in {"/", "/books", "/extract", "/review", "/graph", "/ontology", "/triplet-extract", "/triplet-review", "/review-monitor"} or re.fullmatch(r"/books/[^/]+/ontology", request_path):
         path = FRONTEND_DIR / "index.html"
     elif request_path.startswith("/assets/"):
         path = FRONTEND_DIR / unquote(request_path).lstrip("/")
@@ -698,25 +901,30 @@ class WorkbenchHandler(triplets.ReviewHandler, ontology.OntologyBuildHandler):
         path = urlparse(self.path).path
         query = parse_qs(urlparse(self.path).query)
         try:
-            if path.startswith("/api/review-monitor/"):
+            if path == '/api/health':
+                self.send_json(health_status())
+            elif path == '/api/books':
+                self.send_json(book_catalog().list_books(active_corpus_path(ROOT)))
+            elif re.fullmatch(r'/api/books/[^/]+/ontology', path):
+                self.send_json(book_catalog().ontology(unquote(path.split('/')[-2]), query.get('release_id', [None])[0]))
+            elif path == '/api/triplets/audit-jobs/active':
+                self.send_json(get_default_service().active_job(query.get('run_id', [None])[0]))
+            elif path.startswith("/api/review-monitor/"):
                 self.send_json(ReviewMonitor().get(path, query))
             elif path == "/api/triplets/runs":
-                self.send_json(get_default_service().runs(
-                    int(query.get("page", ["1"])[0]), int(query.get("page_size", ["20"])[0])
-                ))
+                page, size = max(1, int(query.get('page', ['1'])[0])), min(100, max(1, int(query.get('page_size', ['20'])[0])))
+                if query.get('book_id') or query.get('markdown_path'):
+                    runs = workbench_runs(query)
+                    self.send_json({'items': runs[(page-1)*size:page*size], 'total': len(runs), 'page': page, 'page_size': size})
+                else:
+                    result = get_default_service().runs(page, size)
+                    self.send_json({**result, 'items': workbench_runs(query, result['items'])})
             elif path == "/api/triplets/config-status":
                 self.send_json(get_default_service().config_status())
-            elif path == "/api/triplets/items" and query.get("run_id", [""])[0]:
-                self.send_json(get_default_service().items(
-                    query["run_id"][0], status=query.get("status", [None])[0],
-                    relation_id=query.get("relation_id", [None])[0],
-                    workflow_state=query.get("workflow_state", [None])[0],
-                    decision_filter=query.get('decision_filter',[None])[0],
-                    page=int(query.get("page", ["1"])[0]),
-                    page_size=int(query.get("page_size", ["20"])[0]),
-                ))
-            elif path == "/api/triplets/summary" and query.get("run_id", [""])[0]:
-                self.send_json(get_default_service().summary(query["run_id"][0]))
+            elif path == '/api/triplets/items' and not query.get('file'):
+                self.send_json(workbench_items(query))
+            elif path == '/api/triplets/summary' and not query.get('file'):
+                self.send_json(workbench_summary(query))
             elif re.fullmatch(r"/api/triplets/audit-jobs/[^/]+", path):
                 self.send_json(get_default_service().job(path.rsplit("/", 1)[-1]))
             elif re.fullmatch(r"/api/triplets/candidates/[^/]+/audit", path):
@@ -732,7 +940,8 @@ class WorkbenchHandler(triplets.ReviewHandler, ontology.OntologyBuildHandler):
                 candidate_id = path.rsplit("/", 1)[-1]
                 revision = query.get("revision", [None])[0]
                 self.send_json(get_default_service().candidate(
-                    candidate_id, int(revision) if revision is not None else None
+                    candidate_id, int(revision) if revision is not None else None,
+                    **({'include_review': True} if query.get('include_review', ['0'])[0] == '1' else {})
                 ))
             elif re.fullmatch(r"/api/triplets/evidence/[^/]+/context", path):
                 evidence_id = path.split("/")[-2]
@@ -792,8 +1001,20 @@ class WorkbenchHandler(triplets.ReviewHandler, ontology.OntologyBuildHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         try:
-            if path == "/api/triplets/audit-jobs":
+            if path == '/api/books/upload':
+                self.send_json(self.upload_books(), 201)
+            elif path == '/api/books/import-preview':
+                self.send_json(self.upload_books(preview=True))
+            elif path == '/api/triplet/stop':
+                self.send_json(stop_triplet_extraction())
+            elif path == "/api/triplets/audit-jobs":
                 self.send_json(get_default_service().create_audit_job(self.read_payload()), 202)
+            elif path == '/api/triplets/audit-models/check':
+                self.read_payload()
+                self.send_json(get_default_service().check_paused_audit_models())
+            elif re.fullmatch(r'/api/triplets/audit-jobs/[^/]+/resume', path):
+                self.read_payload()
+                self.send_json(get_default_service().resume_audit_job(path.split('/')[-2]), 202)
             elif re.fullmatch(r"/api/triplets/audit-jobs/[^/]+/cancel", path):
                 self.send_json(get_default_service().cancel_job(path.split("/")[-2]))
             elif re.fullmatch(r"/api/triplets/candidates/[^/]+/split-proposals", path):
@@ -877,10 +1098,14 @@ class WorkbenchHandler(triplets.ReviewHandler, ontology.OntologyBuildHandler):
                 self.send_json(create_model_config(self.read_payload()), 201)
             else:
                 self.send_json({"error": "not found"}, 404)
+        except (UploadTooLarge, ImportTooLarge) as exc:
+            self.send_json({'error': str(exc)}, 413)
         except NotFoundError as exc:
             self.send_json({"error": str(exc)}, 404)
         except (ConflictError, ReleaseConflictError) as exc:
             self.send_json({"error": str(exc), "reason_codes": ["VERSION_CONFLICT"]}, 409)
+        except AuditModelsPaused as exc:
+            self.send_json({'error': str(exc), 'reason_codes': ['AUDIT_MODELS_PAUSED'], 'paused_models': exc.models}, 503)
         except ServiceUnavailableError as exc:
             self.send_json({"error": str(exc), "reason_codes": ["MODEL_MODE_UNAVAILABLE"]}, 503)
         except UnprocessableEntityError as exc:
@@ -889,6 +1114,46 @@ class WorkbenchHandler(triplets.ReviewHandler, ontology.OntologyBuildHandler):
             self.send_json({"error": str(exc)}, 400)
         except Exception as exc:
             self.send_json({"error": str(exc)}, 500)
+
+    def upload_books(self, preview=False):
+        length = int(self.headers.get('Content-Length', '0'))
+        # Multipart may contain several bounded files; bound the whole request as well.
+        if length <= 0:
+            raise ValueError('上传内容不能为空')
+        if length > UPLOAD_LIMIT * 5 + 65536:
+            raise UploadTooLarge('一次上传总大小不能超过 100 MB')
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise ValueError('上传内容不完整')
+        content_type = self.headers.get('Content-Type', '')
+        catalog = book_catalog()
+        if content_type.split(';')[0].strip().lower() == 'application/json':
+            if preview:
+                raise ValueError('请使用 multipart/form-data 上传分卷文件')
+            payload = json.loads(raw.decode('utf-8'))
+            if not isinstance(payload.get('content'), str):
+                raise ValueError('content 必须是 UTF-8 文本')
+            book = catalog.upload(payload.get('filename'), payload['content'])
+            return {'book': book, 'books': [book]}
+        if not content_type.lower().startswith('multipart/form-data'):
+            raise ValueError('上传需要 JSON 或 multipart/form-data')
+        message = BytesParser(policy=email_policy).parsebytes(b'Content-Type: ' + content_type.encode('ascii') + b'\r\nMIME-Version: 1.0\r\n\r\n' + raw)
+        if not message.is_multipart():
+            raise ValueError('无效的 multipart 上传')
+        files = [(part.get_filename(), part.get_payload(decode=True)) for part in message.iter_parts() if part.get_param('name', header='content-disposition') == 'file' and part.get_filename()]
+        if not files:
+            raise ValueError('请选择至少一个 Markdown 文件')
+        fields = {part.get_param('name', header='content-disposition'): part.get_payload(decode=True).decode('utf-8') for part in message.iter_parts() if not part.get_filename() and part.get_param('name', header='content-disposition') in {'merge', 'title', 'order', 'join_mode'}}
+        if preview or fields.get('merge') == '1':
+            from workbench_import import analyse_import
+            options = {'title': fields.get('title'), 'order': json.loads(fields['order']) if fields.get('order') else None, 'join_mode': fields.get('join_mode', 'auto')}
+            if preview:
+                plan, _ = analyse_import(files, **options)
+                return plan
+            book, plan = catalog.import_book(files, **options)
+            return {'book': book, 'books': [book], 'import': plan}
+        books = [catalog.upload(name, content) for name, content in files]
+        return {'book': books[0], 'books': books}
 
     def dispatch_legacy(self, handler, prefix):
         original_path = self.path

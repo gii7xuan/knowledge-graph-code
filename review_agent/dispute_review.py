@@ -152,8 +152,11 @@ def judge_once(voter,proposal,feedback=None):
             if profile['mode']=='json_schema':kwargs['response_format']['json_schema']['name']=delivery.VERSION
             payload=delivery.payload(proposal,template=profile['mode']!='json_schema');prompt=delivery.PROMPT
         else:payload={**proposal,'output_contract':schema_for(proposal)};prompt=prompt_for(proposal)
+        if feedback:
+            payload['correction_feedback']=deepcopy(feedback)
         response=voter['client'].complete_json(payload,system_prompt=prompt,
-            max_tokens=int(voter.get('max_output_tokens',2048)),**kwargs)
+            max_tokens=int((feedback or {}).get('max_output_tokens',voter.get('max_output_tokens',2048))),
+            timeout_seconds=voter.get('http_timeout_seconds'),**kwargs)
         from .llm_clients import response_metadata
         vote.update(response_metadata(response))
         if getattr(response,'finish_reason',None) in {'length','max_tokens','incomplete'}:
@@ -192,6 +195,22 @@ def focused_consensus(votes,proposal):
     policy=proposal['committee_policy']
     if proposal.get('version')==SCOPE_VERSION:
         from .scope_policy import classification_decision
+        if (policy.get('vote_weighting') or {}).get('disagreement_margin',{}).get('scope') is not None:
+            from .vote_weighting import focused_weighting
+            projected=[]
+            for vote in eligible:
+                decision=classification_decision(vote['knowledge_scope'],True,proposal['scope_policy'])['status']
+                projected.append({**vote,'answer':{'include':'supports','exclude':'opposes'}.get(decision,'insufficient')})
+            result=focused_weighting(projected,proposal)
+            winning={'resolved_supports':'supports','resolved_opposes':'opposes'}.get(result['status'])
+            scopes={v['knowledge_scope'] for v in projected if v['answer']==winning} if winning else set()
+            equivalent=bool(scopes) and scopes<={'general','conditional'}
+            resolved=bool(scopes) and (len(scopes)==1 or equivalent)
+            category=('conditional' if 'conditional' in scopes else sorted(scopes)[0]) if resolved else 'unresolved'
+            result.update(status='resolved_scope' if resolved else 'human_review' if len(eligible)==policy['committee_size'] else 'review_incomplete',
+                knowledge_scope=category,classification=classification_decision(category,resolved,proposal['scope_policy']),
+                policy_equivalent=equivalent,scope_input_votes_hash=sha256_json(eligible))
+            return result
         complete=len(eligible)==policy['committee_size'] and len(families)>=policy['minimum_distinct_families']
         scopes={v['knowledge_scope'] for v in eligible}
         decisions={classification_decision(s,True,proposal['scope_policy'])['status'] for s in scopes}
@@ -221,7 +240,7 @@ def review(repository,base,dispute,bundle,voters,committee,budget,ontology_conte
     now={e['evidence_id'] for e in bundle['items'] if e.get('anchor_valid')}
     if not old<=now:raise ValidationError('focused review must preserve the complete original packet')
     if dispute['check']=='mapping' and not mapping_ready:return {'status':'human_review','reason':'mapping information still incomplete','model_calls':0}
-    if dispute['check']!='mapping' and not now-old:return {'status':'human_review','reason':'no new relevant source context retrieved','model_calls':0}
+    if dispute['check'] not in {'mapping','knowledge_scope'} and not now-old:return {'status':'human_review','reason':'no new relevant source context retrieved','model_calls':0}
     proposal={'version':VERSION,'audit_id':base['audit_id'],'candidate_id':base['candidate']['candidate_id'],
         'candidate_revision':base['candidate']['revision'],'candidate_hash':sha256_json(base['candidate']),
         'source_proposal_digest':base['proposal_digest'],'dispute':{k:deepcopy(dispute[k]) for k in ('dispute_id','claim','check','issue_type','question','route')},
@@ -253,30 +272,41 @@ def review(repository,base,dispute,bundle,voters,committee,budget,ontology_conte
             'technical_incomplete':True,'required_human_action':'technical_recovery',
             'not_sent':True,'outcome_unknown':False,'model_calls':0}
     reserve=int(budget.config.get('reserve_revision_chain_calls',0))
-    if budget.remaining_calls()<len(voters)+reserve or not budget.reserve_calls(len(voters)):
+    retries=max(0,min(1,int(budget.config.get('focused_review_retries',1))))
+    # Short delivery already has a separately bound, budgeted repair receipt.
+    # Keep that single recovery path instead of stacking an inline retry on it.
+    if proposal.get('delivery_version') and int(budget.config.get('max_focused_repairs_per_seat',0)):
+        retries=0
+    # Reserve every possible durable attempt before parallel dispatch. A tight
+    # budget still permits the initial committee, without any inline retries.
+    if budget.remaining_calls()<len(voters)*(1+retries)+reserve:retries=0
+    reserved_calls=len(voters)*(1+retries)
+    if budget.remaining_calls()<reserved_calls+reserve or not budget.reserve_calls(reserved_calls):
         return {'status':'budget_exhausted','reason':'preserving reserved revision and final review calls','model_calls':0}
     with repository.transaction(immediate=True) as c:
         prior=c.execute('SELECT result_json FROM dispute_focus_reviews WHERE dispute_id=?',(did,)).fetchone()
         if not prior:c.execute('INSERT INTO dispute_focus_reviews(dispute_id,audit_id,status,proposal_json) VALUES(?,?,?,?)',(did,base['audit_id'],'started',canonical_json(proposal)))
     if prior:
-        budget.refund_calls(len(voters))
+        budget.refund_calls(reserved_calls)
         return json.loads(prior[0]) or {'status':'review_incomplete','model_calls':0}
     prepared=[{**v,'case_ids':list(getattr(budget,'case_ids',[])),
         'max_output_tokens':int(budget.config.get('focused_review_max_output_tokens',v.get('max_output_tokens',2048)))} for v in voters]
-    def run(voter,p=proposal):
+    def run(voter,p=proposal,attempt_retries=None):
         from . import focused_delivery as delivery
         short=delivery.enabled(p)
         if input_budget_status(p,budget.config)['exceeded']:
             return {**binding(voter,p),'response_status':'api_error','not_sent':True,'actual_calls':0,
                 'error_code':'FOCUSED_INPUT_BUDGET_EXCEEDED','error':'repair input exceeds frozen dispatch budget'}
         return judge_typed(voter,p,repository,task_type=binding(voter,p)['task_type'],binding=binding(voter,p),
-            invoke=lambda feedback:judge_once(voter,p),validate_cached=lambda v:response_errors({k:v[k] for k in schema_for(p)['properties'] if k in v},p),
-            prompt_hash=sha256_json([delivery.PROMPT,delivery.schema(p)]) if short else sha256_json([prompt_for(p),schema_for(p)]),retries=0,
+            invoke=lambda feedback:judge_once(voter,p,feedback=feedback),validate_cached=lambda v:response_errors({k:v[k] for k in schema_for(p)['properties'] if k in v},p),
+            prompt_hash=sha256_json([delivery.PROMPT,delivery.schema(p)]) if short else sha256_json([prompt_for(p),schema_for(p)]),retries=retries if attempt_retries is None else attempt_retries,
+            retry_filter=lambda v:v.get('response_status') in {'invalid_contract','invalid_json','invalid_reference','output_incomplete'} and not v.get('outcome_unknown'),
+            retry_output_token_cap=int(budget.config.get('focused_review_retry_max_output_tokens',8192)),
             timeout=min(float(budget.config.get('focused_review_timeout_seconds',90)),budget.remaining_seconds()),
             deadline_epoch=budget.deadline_epoch)
     with ThreadPoolExecutor(max_workers=max(1,len(prepared))) as pool:votes=list(pool.map(run,prepared))
     from .validators import model_request_count
-    calls=sum(model_request_count(v) for v in votes);budget.refund_calls(len(voters)-calls)
+    calls=sum(model_request_count(v) for v in votes);budget.refund_calls(reserved_calls-calls)
     for vote in votes:
         for attempt in vote.get('attempts') or [vote]:budget.tokens(attempt)
     if proposal.get('delivery_version') and int(budget.config.get('max_focused_repairs_per_seat',0)):
@@ -284,7 +314,7 @@ def review(repository,base,dispute,bundle,voters,committee,budget,ontology_conte
         for i,(voter,original) in enumerate(zip(prepared,votes)):
             repair=repair_proposal(proposal,original)
             if not repair or budget.remaining_calls()<1+reserve or not budget.reserve_calls(1):continue
-            repaired=run(voter,repair);used=model_request_count(repaired);calls+=used;budget.refund_calls(1-used)
+            repaired=run(voter,repair,attempt_retries=0);used=model_request_count(repaired);calls+=used;budget.refund_calls(1-used)
             for attempt in repaired.get('attempts') or [repaired]:budget.tokens(attempt)
             if repaired.get('response_status')=='ok':
                 votes[i]={**repaired,**binding(voter,proposal),'repair_receipt':deepcopy(repaired),

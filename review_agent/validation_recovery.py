@@ -11,6 +11,12 @@ def recovery_plan(state, repository, *, allow_permanent_failure=False):
     blocked=[]
     targeted=state.context.get('response_contract_version')in {'validator_response_v6_2','validator_response_v6_3','validator_response_v7','validator_response_v8'}
     policy=state.context.get('correction_policy') or {}
+    if targeted and not policy:
+        # Checkpoint context may omit a policy that is still frozen in the round.
+        # Never invent permissions for an already frozen review.
+        audit=repository.get_audit(state.candidate['candidate_id'],state.audit_id)
+        proposal=next((p for p in audit['rounds'] if p['round_id']==validation['round_id']),{})
+        policy=proposal.get('correction_policy') or {}
     for member in state.context.get('committee_members',[]):
         vote=votes.get(member['id'])
         if vote and vote.get('response_status')=='ok': continue
@@ -44,7 +50,19 @@ def recover_validation(runtime):
     validation=state.current_validation()
     proposal=next(p for p in runtime.repository.get_audit(state.candidate['candidate_id'],state.audit_id)['rounds']
                   if p['round_id']==validation['round_id'])
-    voters=[v for v in runtime.orchestrator.validators if v['id'] in plan['recoverable_voter_ids']]
+    previous={v['voter_id']:v for v in validation['votes']}
+    voters=[]
+    for voter in runtime.orchestrator.validators:
+        if voter['id'] not in plan['recoverable_voter_ids']:continue
+        current=dict(voter)  # Keep the live client; isolate generation changes.
+        if previous.get(voter['id'],{}).get('response_status')=='output_incomplete':
+            tokens=int(current.get('max_output_tokens',4096))
+            frozen=next((g.get('max_output_tokens') for g in proposal.get('validator_generation',[])
+                         if g.get('voter_id')==voter['id']),None)
+            if frozen is not None:tokens=max(tokens,int(frozen))
+            cap=int(budget.config.get('validation_recovery_max_output_tokens',16384))
+            current['max_output_tokens']=max(tokens,min(tokens*2,cap))
+        voters.append(current)
     if not budget.reserve_calls(len(voters)):
         return {'status':'budget_exhausted','error':'no remaining call budget for failed seats'}
     runtime.checkpoint('recovering_validation')

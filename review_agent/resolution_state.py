@@ -229,6 +229,16 @@ def resolve_review_state(base_proposal, original_votes, focused_results, issue_l
         scopes={r['dimensions']['knowledge_scope']['status'] for r in raw.values() if 'knowledge_scope' in r.get('dimensions',{})}
         equivalent=bool(scopes) and scopes<={'general','conditional'} and all(classification_decision(s,True,policy)['status']=='include' for s in scopes)
         confirmed=bool(eligible==set(committee.voter_ids) and scopes and 'unresolved' not in scopes and (len(scopes)==1 or equivalent))
+        if weighted_report and 'disagreement_margin' in weighted_report['weight_snapshot']['axes']['scope']:
+            axis=weighted_report['dimension_results']['scope']
+            seats=weighted_report['weight_snapshot']['axes']['scope']['seats']
+            scopes={r['dimensions']['knowledge_scope']['status'] for voter,r in raw.items()
+                    if seats.get(voter,{}).get('usable') and seats[voter]['opinion']==axis['status']}
+            equivalent=bool(scopes) and scopes<={'general','conditional'}
+            confirmed=bool(axis['judgment_complete'] and scopes and (len(scopes)==1 or equivalent))
+        if scope_resolution:
+            confirmed=True
+            equivalent=scope_resolution['policy_equivalent']
         category=scope_resolution['knowledge_scope'] if scope_resolution else ('conditional' if 'conditional' in scopes else next(iter(scopes))) if confirmed else 'unresolved'
         classification=classification_decision(category,confirmed,policy)
         dimensions['scope'].update(classification,status=classification['status'],judgment_complete=confirmed,
@@ -236,6 +246,8 @@ def resolve_review_state(base_proposal, original_votes, focused_results, issue_l
             resolution_ids=[a['resolution_id'] for a in accepted if a['check']=='knowledge_scope'])
         for dispute in disputes['disputes']:
             if dispute['check']=='knowledge_scope' and equivalent:dispute['status']='policy_equivalent'
+            elif dispute['check']=='knowledge_scope' and not confirmed and dispute.get('status')=='policy_weighted_resolved':
+                dispute['status']='open'
     excluded=scope_enabled and dimensions['scope']['status']=='exclude' and dimensions['scope'].get('judgment_complete')
     if excluded:
         # Formal main-graph mapping is irrelevant to a confirmed, source-grounded exclusion.
@@ -261,7 +273,7 @@ def resolve_review_state(base_proposal, original_votes, focused_results, issue_l
         'unresolved_issue_ids': [i['issue_id'] for i in unresolved if i.get('critical')],
         'unresolved_dispute_ids': [did for did in targets if not any(a['dispute_id'] == did for a in accepted)
             and not (excluded and targets[did]['check']=='mapping')
-            and (not (committee.weighting_policy or scope_enabled) or next((d.get('status') for d in disputes['disputes'] if d['dispute_id']==did),None) not in {'nonblocking_abstention','policy_equivalent'})],
+            and (not (committee.weighting_policy or scope_enabled) or next((d.get('status') for d in disputes['disputes'] if d['dispute_id']==did),None) not in {'nonblocking_abstention','policy_equivalent','policy_weighted_resolved'})],
         'retained_counter_evidence_ids': sorted({e for v in [*original_votes,*effective_votes] for e in v.get('counter_evidence_ids', [])}|
                                               {e for r in accepted for e in r['counter_evidence_ids']}),
         'original_votes_changed': False, 'whole_candidate_admitted': False}
@@ -349,7 +361,7 @@ def update_issue_ledger(state,base,original_votes,committee,snapshot):
         state.context['observed_resolution_response_ids']=sorted(seen|received)
     resolutions={r['dispute_id']:r for r in snapshot['accepted_resolutions']}
     for dispute in [*snapshot.get('current_disputes',[]),*snapshot.get('dependency_disputes',[])]:
-        if dispute.get('status') in {'nonblocking_abstention','policy_equivalent'}:continue
+        if dispute.get('status') in {'nonblocking_abstention','policy_equivalent','policy_weighted_resolved'}:continue
         state.context.setdefault('dispute_baseline',{'proposal_digest':base['proposal_digest'],'round_id':base['round_id']})
         report=state.context.setdefault('dispute_report',{'disputes':[]})
         if dispute['dispute_id'] not in {d['dispute_id'] for d in report['disputes']}:report['disputes'].append(deepcopy(dispute))

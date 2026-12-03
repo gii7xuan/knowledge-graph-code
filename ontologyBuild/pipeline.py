@@ -412,7 +412,7 @@ def run_ontology_pipeline(
     if not config.skip_llm_ontology_review and llm_ontology_reviewer is None:
         raise ValueError('LLM ontology review explicitly enabled but no reviewer configured')
     markdown_path = Path(markdown_path).resolve()
-    if not markdown_path.exists() or markdown_path.suffix.lower() != ".md":
+    if not markdown_path.exists() or markdown_path.suffix.lower() not in {".md", ".markdown"}:
         raise ValueError("请选择存在的 Markdown 文档")
     from document.corpus_registry import ensure_model_source
     ensure_model_source(markdown_path, PROJECT_ROOT)

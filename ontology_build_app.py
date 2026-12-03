@@ -239,6 +239,8 @@ def run_extraction(markdown_path, review_mode=None, base_policy=None, model_conf
         options = performance_options(performance, prefix="ONTOLOGY")
         overrides.update(ontology_max_workers=options["max_workers"], rpm_limit=options["rpm_limit"],
                          tpm_limit=options["tpm_limit"], resume_from_checkpoint=options["resume_from_checkpoint"])
+        if 'max_output_tokens' in performance:
+            overrides['max_output_tokens'] = int(performance['max_output_tokens'])
         for name in ('skip_llm_ontology_review', 'skip_human_ontology_review', 'auto_publish_ontology'):
             if name in performance:
                 from llm_runtime import boolean

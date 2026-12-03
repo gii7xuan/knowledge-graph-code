@@ -30,7 +30,7 @@ def normalize_policy(value, size=3):
         raise ValueError('vote_weighting must be an object')
     allowed = {'mode', 'version', 'feature_version', 'thresholds', 'min_available_mass',
                'min_opinions', 'min_families', 'max_seat_weight', 'adaptation_floor',
-               'prior', 'prior_strength', 'min_history_samples', 'reliability'}
+               'prior', 'prior_strength', 'min_history_samples', 'reliability', 'disagreement_margin'}
     if set(value) - allowed:
         raise ValueError('unknown vote_weighting fields: ' + ', '.join(sorted(set(value) - allowed)))
     mode = value.get('mode', 'legacy')
@@ -49,6 +49,12 @@ def normalize_policy(value, size=3):
          'min_history_samples': 8,
          'reliability': {'data_version': 'cold_start', 'partition': 'development', 'models': {}}}
     p.update(deepcopy(value))
+    # Opt in per frozen policy; historical policies retain strict disagreement.
+    if 'disagreement_margin' in p:
+        margins=p['disagreement_margin']
+        if not isinstance(margins,dict) or set(margins)-{'mapping','scope'}:
+            raise ValueError('disagreement margins only apply to mapping and scope')
+        p['disagreement_margin']={a:_number(v,a+' disagreement margin',.000001,1) for a,v in margins.items()}
     if p['version'] != VERSION or p['feature_version'] != FEATURE_VERSION:
         raise ValueError('unsupported weighting/feature version')
     for key in ('min_opinions', 'min_families', 'min_history_samples'):
@@ -250,8 +256,10 @@ def weight_report(report, votes, proposal, committee, *, raw_overrides=None, evi
                     and len(supporting) >= p['min_opinions'] and len(families) >= p['min_families']):
                 winners.append(label)
         status = winners[0] if len(winners) == 1 else 'unclear' if axis == 'scope' else 'unresolved'
-        # All usable opposing substantive judgments remain obligations, regardless of weight.
         conflict = len(labels) > 1 or (axis == 'source' and bool(counters) and status != 'contradicted')
+        margin=p.get('disagreement_margin',{}).get(axis)
+        if margin is not None and len(winners)==1 and len(labels)>1:
+            conflict=scores[winners[0]]-sum(s for label,s in scores.items() if label!=winners[0])+1e-12<margin
         if conflict:
             status = 'unclear' if axis == 'scope' else 'unresolved'
         if axis == 'mapping' and status != 'conflict' and (proposal.get('ontology_check', {}).get('status') != 'pass'
@@ -268,6 +276,7 @@ def weight_report(report, votes, proposal, committee, *, raw_overrides=None, evi
         snapshot['axes'][axis] = {'seats': seats, 'scores': scores, 'available_mass': mass,
                                   'valid_opinion_count': sum(s['usable'] for s in seats.values()),
                                   'threshold': p['thresholds'][axis], 'status': status, 'has_conflict': conflict}
+        if margin is not None:snapshot['axes'][axis]['disagreement_margin']=margin
     snapshot['snapshot_id'] = 'weights_' + sha256_json(snapshot)
     out['weight_snapshot'] = snapshot
     return out
@@ -287,6 +296,13 @@ def annotate_disputes(disputes, report):
     from .resolution_state import CHECK_AXES
     for dispute in disputes.get('disputes', []):
         axes = CHECK_AXES.get(dispute['check'], set())
+        if (axes and axes<={'mapping','scope'} and not dispute.get('positive_role_conflict')
+                and dispute.get('status') in {'open','human_review'}
+                and all(report['dimension_results'][a]['judgment_complete']
+                        and not report['dimension_results'][a]['has_conflict']
+                        and 'disagreement_margin' in report['weight_snapshot']['axes'][a] for a in axes)):
+            dispute.update(status='policy_weighted_resolved',weighting_basis=report['weight_snapshot']['snapshot_id'])
+            continue
         if (axes=={'scope'} and report['dimension_results']['scope']['judgment_complete']
                 and not report['dimension_results']['scope']['has_conflict']):
             dispute.update(status='policy_equivalent',weighting_basis=report['weight_snapshot']['snapshot_id'])
@@ -325,14 +341,20 @@ def focused_weighting(votes, proposal):
         mass = sum(s['effective_weight'] for s in seats.values())
         answers = {s['answer'] for s in seats.values() if s['usable']}
         winner = None
+        scores={answer:sum(s['effective_weight'] for s in seats.values() if s['usable'] and s['answer']==answer)
+                for answer in ('supports','opposes')}
         for answer in ('supports','opposes'):
             support = [s for s in seats.values() if s['usable'] and s['answer']==answer]
-            if (answers=={answer} and mass+1e-12>=p['min_available_mass']
+            margin=p.get('disagreement_margin',{}).get(axis)
+            agreement=answers=={answer} or (margin is not None and scores[answer]-scores['opposes' if answer=='supports' else 'supports']+1e-12>=margin)
+            if (agreement and mass+1e-12>=p['min_available_mass']
                     and sum(s['effective_weight'] for s in support)+1e-12>=p['thresholds'][axis]
                     and len(support)>=p['min_opinions']
                     and len({s['model_family'] for s in support}-{None,''})>=p['min_families']):
                 winner = answer
         axes[axis] = {'seats':seats,'available_mass':mass,'winner':winner,'threshold':p['thresholds'][axis]}
+        if axis in p.get('disagreement_margin',{}):
+            axes[axis].update(scores=scores,disagreement_margin=p['disagreement_margin'][axis])
         accepted.append(winner)
     winner = accepted[0] if accepted and accepted[0] and len(set(accepted))==1 else None
     snapshot = {'version':VERSION,'kind':'focused_review','mode':p['mode'],'policy_hash':sha256_json(p),

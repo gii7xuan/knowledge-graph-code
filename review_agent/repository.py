@@ -67,6 +67,13 @@ def _loads(value: Optional[str], default: Any = None) -> Any:
     return json.loads(value)
 
 
+def _candidate_payload(row):
+    payload = _loads(row['candidate_json'], {})
+    payload.update({'revision': row['current_revision'], 'row_version': row['row_version'],
+        **{key: row[key] for key in ('human_status', 'import_status', 'latest_decision_id', 'workflow_state', 'pending_extension_id')}})
+    return payload
+
+
 class _ClosingConnection(sqlite3.Connection):
     """sqlite3's default context manager commits but does not close on Windows."""
     def __exit__(self, exc_type, exc_value, traceback):
@@ -341,6 +348,7 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
                 CREATE INDEX IF NOT EXISTS idx_candidates_run_status
                     ON candidates(run_id, human_status, current_revision);
                 CREATE INDEX IF NOT EXISTS idx_events_candidate ON review_events(candidate_id, revision, active);
+                CREATE INDEX IF NOT EXISTS idx_audit_runs_candidate_revision ON audit_runs(candidate_id, revision, created_at);
                 CREATE INDEX IF NOT EXISTS idx_outbox_status ON import_outbox(status, created_at);
                 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, created_at);
                 """
@@ -569,14 +577,7 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
             ).fetchone()
         if row is None:
             raise NotFoundError(f"candidate not found: {candidate_id}")
-        payload = _loads(row["candidate_json"], {})
-        payload.update({
-            "revision": row["current_revision"], "row_version": row["row_version"],
-            "human_status": row["human_status"], "import_status": row["import_status"],
-            "latest_decision_id": row["latest_decision_id"],
-            "workflow_state": row["workflow_state"], "pending_extension_id": row["pending_extension_id"],
-        })
-        return payload
+        return _candidate_payload(row)
 
     def get_revision(self, candidate_id: str, revision: Optional[int] = None) -> Dict[str, Any]:
         with self.connect() as connection:
@@ -612,12 +613,11 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
             clauses.append("COALESCE(json_extract(r.candidate_json, '$.triple.relation_id'), json_extract(r.candidate_json, '$.relation_id'))=?")
             values.append(relation_id)
         values.extend([limit, offset])
-        query = f"""SELECT c.candidate_id FROM candidates c
+        query = f"""SELECT c.*, r.candidate_json FROM candidates c
                     JOIN candidate_revisions r ON r.candidate_id=c.candidate_id AND r.revision=c.current_revision
                     WHERE {' AND '.join(clauses)} ORDER BY c.created_at, c.candidate_id LIMIT ? OFFSET ?"""
         with self.connect() as connection:
-            ids = [row[0] for row in connection.execute(query, values).fetchall()]
-        return [self.get_candidate(value) for value in ids]
+            return [_candidate_payload(row) for row in connection.execute(query, values).fetchall()]
 
     def count_candidates(
         self, run_id: str, *, human_status: Optional[str] = None,
@@ -1226,11 +1226,11 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
             ).fetchone()
         return None if row is None else _loads(row["decision_json"], {})
 
-    def has_healthy_audit(self, candidate_id, revision, versions, members) -> bool:
+    def has_healthy_audit(self, candidate_id, revision, versions, members, *, connection=None) -> bool:
         """Skip completed semantic reviews; retry unfinished or infrastructure-broken ones."""
         if not members:
             return False
-        with self.connect() as connection:
+        with (nullcontext(connection) if connection is not None else self.connect()) as connection:
             audit = connection.execute("""SELECT audit_id,context_json FROM audit_runs
                 WHERE candidate_id=? AND revision=? AND status='completed'
                 ORDER BY created_at DESC,rowid DESC LIMIT 1""", (candidate_id, revision)).fetchone()
@@ -1322,6 +1322,19 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
             row = connection.execute("SELECT audit_id FROM audit_runs WHERE candidate_id=? AND revision<=? AND audit_id<>? AND status IN ('completed','paused','interrupted','superseded','timeout','failed') ORDER BY revision DESC,created_at DESC,rowid DESC LIMIT 1",
                                      (candidate_id, revision, exclude_audit_id)).fetchone()
         return self.get_audit(candidate_id, row[0]) if row else None
+
+    def batch_audit_state(self, connection, candidate_id, revision):
+        row = connection.execute(
+            """SELECT a.audit_id, a.context_json,
+                      EXISTS(SELECT 1 FROM proposals p WHERE p.audit_id=a.audit_id) AS has_rounds
+                FROM audit_runs a WHERE a.candidate_id=? AND a.revision=?
+                AND a.status IN ('completed','paused','interrupted','superseded','timeout','failed')
+                ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1""",
+            (candidate_id, revision),
+        ).fetchone()
+        if row:
+            return row['audit_id'], _loads(row['context_json'], {}), bool(row['has_rounds'])
+        return None, {}, False
 
     def get_audit(self, candidate_id: str, audit_id: Optional[str] = None) -> Dict[str, Any]:
         with self.connect() as connection:

@@ -7,6 +7,7 @@ import json
 import time
 import threading
 import os
+import ssl
 from copy import deepcopy
 from types import SimpleNamespace
 from collections import deque
@@ -93,7 +94,8 @@ def audit_record(event, record, *, full_payload=False):
         return {'event': event, **record}
     fields = {'scope', 'attempt', 'model_requested', 'model_returned', 'prompt_hash', 'request_hash',
         'status', 'coverage_status', 'finish_reason', 'usage', 'latency_ms', 'error_type', 'error',
-        'response_id', 'reused_from_checkpoint', 'not_sent', 'generation_settings', 'thinking_mode', 'failure_phase'}
+        'response_id', 'reused_from_checkpoint', 'not_sent', 'generation_settings', 'thinking_mode', 'failure_phase',
+        'http_status', 'reason_code'}
     fields.add('triplet_count')
     result = {'event': event, **{k: v for k, v in record.items() if k in fields}}
     if record.get('raw_response') is not None:
@@ -114,16 +116,41 @@ def source_scope(index, chunk, start=None, end=None, neighbors=2):
             "context_end": max([end, *[s["document_end"] for s in nearby]])}
 
 
-def connection_failure(error):
-    """Smaller text cannot repair a TCP/TLS/pool/protocol connection failure."""
+def error_chain(error):
     current, seen = error, set()
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        if type(current).__name__ in {'ConnectTimeout', 'ConnectError', 'PoolTimeout',
-                                     'RemoteProtocolError', 'ReadError', 'WriteError'}:
-            return True
+        yield current
         current = current.__cause__ or current.__context__
-    return False
+
+
+def connection_failure(error):
+    """Smaller text cannot repair a TCP/TLS/pool/protocol connection failure."""
+    return any(type(cause).__name__ in {'APIConnectionError', 'ConnectTimeout', 'ConnectError',
+        'PoolTimeout', 'RemoteProtocolError', 'ReadError', 'WriteError'} for cause in error_chain(error))
+
+
+class ExtractionModelError(RuntimeError):
+    abort_source_dispatch = True
+
+    def __init__(self, reason_code, message, http_status=None):
+        super().__init__(message)
+        self.failure = {'reason_code': reason_code, 'message': message, 'http_status': http_status}
+
+
+def model_service_error(error):
+    if any(isinstance(cause, ssl.SSLCertVerificationError) for cause in error_chain(error)):
+        return ExtractionModelError('MODEL_TLS_CERTIFICATE', '抽取模型的 TLS 证书校验失败。请在模型设置中选择证书有效的服务地址。')
+    status = getattr(error, 'status_code', None)
+    failures = {
+        401: ('MODEL_AUTHENTICATION', '抽取模型鉴权失败。请检查所选模型的 API Key。'),
+        402: ('MODEL_INSUFFICIENT_BALANCE', '抽取模型余额不足。请处理账户余额或选择其他模型。'),
+        403: ('MODEL_ACCESS_DENIED', '所选账户没有调用该抽取模型的权限。请检查权限或选择其他模型。'),
+    }
+    if status in failures:
+        reason, message = failures[status]
+        return ExtractionModelError(reason, message, status)
+    return None
 
 
 def extract_source_scope(scope, *, index, ontology, llm_client, model, settings=None):
@@ -195,7 +222,8 @@ def extract_source_scope(scope, *, index, ontology, llm_client, model, settings=
     attempts = []
     outcome = None
     can_split = True
-    for attempt in range(max(1, int(settings.get("request_attempts", 2)))):
+    max_attempts = max(1, int(settings.get("request_attempts", 2)))
+    for attempt in range(max_attempts):
         budget = settings.get("_call_budget")
         if budget is not None and not budget.reserve():
             break
@@ -251,7 +279,7 @@ def extract_source_scope(scope, *, index, ontology, llm_client, model, settings=
                 coverage = "unknown"
             if record["finish_reason"] == "length": coverage = "truncated"
             record.update(status="completed" if coverage == "complete_for_supplied_scope" else "partial", coverage_status=coverage)
-            outcome = {"triplets": payload["triplets"], "coverage_status": coverage,
+            outcome = {"triplets": payload["triplets"] if coverage != 'truncated' or boolean(settings.get('partial_keep', True)) else [], "coverage_status": coverage,
                        "attempts": [*attempts, record], "prompt_hash": prompt_hash}
         except Exception as exc:
             if getattr(exc, 'abort_source_dispatch', False):
@@ -260,6 +288,14 @@ def extract_source_scope(scope, *, index, ontology, llm_client, model, settings=
             if connection_failure(exc):
                 can_split = False
                 record['failure_phase'] = 'transport_connection'
+            failure = model_service_error(exc)
+            if failure:
+                record.update(reason_code=failure.failure['reason_code'], http_status=failure.failure['http_status'])
+                if settings.get('fail_fast_model_errors'):
+                    raise failure from None
+            if settings.get('fail_fast_model_errors') and not can_split and attempt + 1 == max_attempts:
+                raise ExtractionModelError('MODEL_CONNECTION_FAILED',
+                    '抽取模型连接重试失败。请检查模型服务地址和网络后重试。') from None
             attempts.append(record)
             # Contract failures get immediate repair; permanent HTTP errors stop.
             if not isinstance(exc, (ValueError, TypeError)) and not retryable_error(exc):
@@ -437,6 +473,11 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
                 if callback:
                     active_chunks = {p[0] for p, _ in ready} | {p[0] for p, _ in pending.values()}
                     callback({"processed_scopes": len(nodes), "queued_scopes": len(ready)+len(pending),
+                              'truncated_count': sum(n['entry']['status'] == 'truncated' or any(a.get('finish_reason') == 'length' for a in n['entry'].get('attempts', [])) for n in nodes.values()),
+                              'failed_count': sum(n['entry']['status'] in {'failed', 'malformed_candidates', 'not_requested_budget'} for n in nodes.values()),
+                              'retried_count': sum(max(0, len(n['entry'].get('attempts', [])) - 1) for n in nodes.values() if not n['entry'].get('cached')),
+                              'candidate_count': sum(n['entry'].get('valid_candidate_count', 0) for n in nodes.values()),
+                              'malformed_count': sum(n['entry'].get('malformed_candidate_count', 0) for n in nodes.values()),
                               "completed_chunks": total_work-len(active_chunks),
                               "total_chunks": total_work,
                               "failed_scopes": sum(n["entry"]["status"] in {"failed", "malformed_candidates", "not_requested_budget"} for n in nodes.values()),
@@ -501,6 +542,16 @@ def run_v4_extraction(args, bridge):
         raise ValueError("candidate v4 requires a published ontology release")
     snapshot = read_snapshot(bridge.MARKDOWN_FILE_PATH)
     extraction_config = dict(bridge.REVIEW_CONFIG.get("extraction") or {})
+    for variable, key in (('TRIPLET_CHUNK_SIZE', 'chunk_size'), ('EXTRACTION_MAX_OUTPUT_TOKENS', 'max_tokens'), ('EXTRACTION_SPLIT_DEPTH', 'max_split_depth')):
+        if variable in os.environ:
+            extraction_config[key] = int(os.environ[variable])
+    for variable, key in (('EXTRACTION_STREAM', 'stream_responses'), ('EXTRACTION_PARTIAL_KEEP', 'partial_keep')):
+        if variable in os.environ:
+            extraction_config[key] = boolean(os.environ[variable])
+    if 'KG_ENABLE_THINKING' in os.environ:
+        extraction_config['request_extra_body'] = {**extraction_config.get('request_extra_body', {}), 'enable_thinking': boolean(os.environ['KG_ENABLE_THINKING'])}
+    if 'KG_EXTRACTION_FAIL_FAST_MODEL_ERRORS' in os.environ:
+        extraction_config['fail_fast_model_errors'] = boolean(os.environ['KG_EXTRACTION_FAIL_FAST_MODEL_ERRORS'])
     if extraction_config.get('source_index_path'):
         from document.hierarchy_index import load_document_index
         index = load_document_index(extraction_config['source_index_path'],
@@ -516,7 +567,6 @@ def run_v4_extraction(args, bridge):
         index = build_document_index(chunks)
     release = bridge.ONTOLOGY_RELEASE
     run_id = "run_" + uuid4().hex
-    import os
     run_id = os.environ.get("KG_RUN_ID") or run_id
     settings = {**extraction_config, "max_chunks": args.max_chunks}
     options = performance_options(settings)
@@ -536,6 +586,7 @@ def run_v4_extraction(args, bridge):
     persist_document_index(index, pending / "source_index.json")
     (pending / "scope_manifest.json").write_text(json.dumps([source_scope(index, chunk) for chunk in chunks], ensure_ascii=False, indent=2), encoding="utf-8")
     state = {"run_id": run_id, "status": "running", "source_index_hash": index["index_content_hash"],
+             'book_id': os.environ.get('KG_BOOK_ID') or None, 'markdown_path': str(bridge.MARKDOWN_FILE_PATH),
              "performance": options, **release.binding()}
     def save_state():
         atomic_write_json(pending / "status.json", state)
@@ -567,6 +618,8 @@ def run_v4_extraction(args, bridge):
                                     model=bridge.MODEL, run_id=run_id, settings=settings)
     except BaseException as exc:
         state.update(status="interrupted_or_failed", error_type=type(exc).__name__, error=str(exc))
+        if isinstance(exc, ExtractionModelError):
+            state['failure'] = exc.failure
         save_state()
         raise
     result["checkpoint_path"] = str(pending)
@@ -577,7 +630,7 @@ def run_v4_extraction(args, bridge):
         state.update(status="persistence_failed", error_type=type(exc).__name__, error=str(exc))
         save_state()
         raise
-    state.update(status=result["status"], final_run_path=str(pending.parent / run_id))
+    state.update(status=result["status"], final_run_path=str(pending.parent / run_id), counts={'accepted': len(result['candidates']), 'rejected': len(result.get('malformed_or_context_outputs', []))})
     save_state()
     for target, payload in ((bridge.OUTPUT_JSON_PATH, []), (bridge.DISCARDED_TRIPLETS_PATH, [])):
         path = Path(target)

@@ -60,8 +60,11 @@ class JobRunner:
 
     def submit(self, payload: Dict[str, Any], *, job_type="audit") -> Dict[str, Any]:
         job = self.repository.create_job(job_type, payload)
-        self.pool.submit(self.run_available_once,chain=True)
+        self.wake()
         return job
+
+    def wake(self):
+        self.pool.submit(self.run_available_once, chain=True)
 
     def run_available_once(self, *, chain=False) -> Optional[Dict[str, Any]]:
         with self._lock:

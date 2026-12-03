@@ -1,6 +1,7 @@
 """Streaming, isolated malformed candidates, compact audit, and explicit legacy reuse."""
 import json
 import shutil
+import ssl
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,7 +9,7 @@ from uuid import uuid4
 
 from document.hierarchy_index import split_markdown_text, build_document_index
 from extract_triplets.pipeline_v4 import (completion_response, extract_candidates, extract_source_scope,
-    source_scope, audit_record, compact_contract)
+    source_scope, audit_record, compact_contract, ExtractionModelError)
 from extract_triplets.candidate_contract import RESPONSE_SCHEMA
 from review_agent.schema_validation import schema_errors
 from llm_runtime import JsonCheckpoint
@@ -73,6 +74,24 @@ class SpeedupTests(unittest.TestCase):
         response = completion_response(client, stream_responses=False, messages=[{}, {'content': '{}'}])
         self.assertNotIn('stream', client.calls[0])
         self.assertEqual(response.choices[0].finish_reason, 'stop')
+
+    def test_workbench_certificate_failure_stops_before_retrying_other_scopes(self):
+        def fail(_):
+            try:
+                raise ssl.SSLCertVerificationError('fixture certificate error')
+            except ssl.SSLCertVerificationError as exc:
+                raise ConnectionError('fixture connection failure') from exc
+
+        client = Client(fail)
+        events = []
+        index = self.index('A relates B. ' * 280)
+        with self.assertRaises(ExtractionModelError) as raised:
+            extract_candidates(index, ONTOLOGY, {}, llm_client=client, model='fixture', run_id='fixture',
+                settings={'max_workers': 1, 'fail_fast_model_errors': True,
+                          'on_attempt': lambda name, record: events.append(audit_record(name, record))})
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(raised.exception.failure['reason_code'], 'MODEL_TLS_CERTIFICATE')
+        self.assertEqual(events[-1]['reason_code'], 'MODEL_TLS_CERTIFICATE')
 
     def test_stream_without_terminal_completion_is_closed_and_rejected(self):
         class Stream:

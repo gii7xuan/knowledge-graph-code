@@ -9,7 +9,7 @@
   "ontology_context_version": "review_ontology_context_v2",
   "ontology_context": {"top_k_properties":3,"max_properties":10,"max_classes":24,"max_chars":20000},
   "mapping_preflight": {"enabled":true},
-  "dispute_review": {"enabled":true},
+  "dispute_review": {"enabled":true,"scope_review":true},
   "semantic_clarification": {"enabled":true},
   "output_structure": {"capabilities_path":"config/review_output_capabilities.json"},
   "scope_policy": {

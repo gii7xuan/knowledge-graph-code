@@ -170,24 +170,43 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
         raise ValueError("candidate does not belong to the audit run")
     versions = versions_for(config)
     pending, skipped, upgrade_deferred = [], 0, []
-    for candidate in candidates:
-        if candidate.get("workflow_state") in {"awaiting_ontology_review", "awaiting_ontology_release"}:
-            skipped += 1
-        elif not force and repository.has_healthy_audit(candidate["candidate_id"], candidate["revision"], versions, members):
-            skipped += 1
-        else:
-            prior=repository.previous_revision_audit(candidate['candidate_id'],candidate['revision'],'') if not force else None
-            old_version=(prior or {}).get('context',{}).get('response_contract_version')
-            if prior and prior['revision']==candidate['revision'] and old_version and old_version!=versions['response_contract_version']:
-                skipped+=1
-                upgrade_deferred.append({'candidate_id':candidate['candidate_id'],'audit_id':prior['audit_id'],
-                    'reason':'frozen_contract_recovery_or_reviewed_revision_required','preserved_contract':old_version})
+    started_at = time.time()
+
+    def preparing(scanned, status="preparing"):
+        return {"status": status, "phase": "preparing", "total": len(candidates),
+                "scanned": scanned, "selected": len(pending), "skipped": skipped,
+                "completed": 0, "failed": 0, "active": [], "started_at_epoch": started_at}
+
+    if on_progress:
+        on_progress(preparing(0))
+    last_report = time.monotonic()
+    with repository.connect() as connection:
+        for index, candidate in enumerate(candidates):
+            if index % 32 == 0 and should_cancel and should_cancel():
+                return {**preparing(index, "cancelled"), "cancelled": True}
+            if on_progress and time.monotonic() - last_report >= 1:
+                on_progress(preparing(index))
+                last_report = time.monotonic()
+            if candidate.get("workflow_state") in {"awaiting_ontology_review", "awaiting_ontology_release"}:
+                skipped += 1
                 continue
-            if prior and prior['revision']==candidate['revision'] and prior.get('rounds') and not prior['context'].get('independent_review_completed'):
-                skipped+=1
-                upgrade_deferred.append({'candidate_id':candidate['candidate_id'],'audit_id':prior['audit_id'],
-                    'reason':'recover_original_failed_or_unknown_slots','preserved_contract':old_version})
-                continue
+            if not force:
+                candidate_id, revision = candidate["candidate_id"], candidate["revision"]
+                if repository.has_healthy_audit(candidate_id, revision, versions, members, connection=connection):
+                    skipped += 1
+                    continue
+                audit_id, context, has_rounds = repository.batch_audit_state(connection, candidate_id, revision)
+                old_version = context.get("response_contract_version")
+                reason = None
+                if old_version and old_version != versions["response_contract_version"]:
+                    reason = "frozen_contract_recovery_or_reviewed_revision_required"
+                elif has_rounds and not context.get("independent_review_completed"):
+                    reason = "recover_original_failed_or_unknown_slots"
+                if reason:
+                    skipped += 1
+                    upgrade_deferred.append({"candidate_id": candidate_id, "audit_id": audit_id,
+                        "reason": reason, "preserved_contract": old_version})
+                    continue
             pending.append(candidate)
     if limit is not None:
         if int(limit) < 1:
@@ -202,7 +221,7 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
     memory = ReviewMemory(repository).current_version()
     execution_id = "batch_" + uuid4().hex
     state = {"execution_id": execution_id, "run_id": run_id, "status": "running",
-             "started_at_epoch": time.time(), "total": len(candidates), "selected": len(pending),
+             "started_at_epoch": started_at, "total": len(candidates), "selected": len(pending),
              "skipped": skipped, "completed": 0, "failed": 0, "interrupted": 0,
              'revised':0,
              "independent_review_completed":0,"review_incomplete":0,

@@ -110,6 +110,7 @@ class BatchExecutionTests(unittest.TestCase):
     def test_two_candidates_actually_overlap_and_leave_no_children(self):
         states = []
         result = self.run_batch(on_progress=lambda state: states.append(state))
+        self.assertEqual((states[0]['phase'], states[0]['total'], states[0]['scanned']), ('preparing', 4, 0))
         self.assertEqual(result["completed"], 4)
         self.assertEqual(result["failed"], 0)
         first = result["results"][:2]

@@ -245,9 +245,13 @@ REVIEW_CONFIG = {}
 
 def create_llm_http_client():
     """Build the model HTTP client with TLS verification secure by default."""
+    from extract_triplets.tls import CERTIFICATE_FILE_ENV, pinned_tls_context
+
     verify_ssl = os.environ.get("KG_LLM_VERIFY_SSL", "true").strip().lower() not in {
         "0", "false", "no", "off",
     }
+    if certificate_file := os.environ.get(CERTIFICATE_FILE_ENV):
+        verify_ssl = pinned_tls_context(BASE_URL, certificate_file)
     workers = performance_options()["max_workers"]
     return httpx.Client(trust_env=False, verify=verify_ssl,
                         limits=httpx.Limits(max_connections=max(16, workers*2), max_keepalive_connections=max(8, workers)))
@@ -1253,6 +1257,8 @@ def write_v3_run(candidates, document_index, ontology, *, run_id=None, extractio
     repository.initialize()
     manifest = {
         "run_id": run_id, "schema_version": "triple_review_v3", "mode": REVIEW_MODE,
+        "book_id": os.environ.get('KG_BOOK_ID') or None,
+        "markdown_path": str(MARKDOWN_FILE_PATH),
         "source_hash": document_version, "ontology_hash": ontology_version,
         "document_id": document_id, "document_path": str(document_path),
         "ontology_path": str(ontology_path), "feature_schema_version": "review_features_v3",

@@ -1,0 +1,71 @@
+<script setup>
+import { computed } from 'vue';
+import { buckets, duration, percent } from '../workbench';
+
+const props = defineProps({
+  job: Object, counts: Object, busy: Boolean, runId: String, elapsed: Number,
+  actionError: String, pausedModels: { type: Array, default: () => [] },
+});
+defineEmits(['start', 'cancel', 'resume', 'check', 'filter']);
+
+const progress = computed(() => props.job?.progress || {});
+const done = computed(() => progress.value.completed ?? progress.value.done ?? 0);
+const total = computed(() => progress.value.total ?? 0);
+const policy = computed(() => props.job?.committee_policy || {});
+const running = computed(() => ['running', 'queued', 'pending'].includes(props.job?.status));
+const paused = computed(() => props.job?.status === 'paused');
+const preparing = computed(() => running.value && progress.value.phase === 'preparing');
+const statusLabels = {
+  queued: '排队中', pending: '排队中', running: '审核中',
+  paused: '已暂停', completed: '已完成', failed: '任务失败', cancelled: '已取消',
+};
+const status = computed(() => preparing.value ? '正在筛选待审核候选' : statusLabels[props.job?.status] || '空闲');
+const blockedModels = computed(() => props.pausedModels.length ? props.pausedModels : props.job?.paused_models ?? []);
+const modelNames = computed(() => blockedModels.value.map(model => {
+  const billing = model.http_status === 402 || ['INSUFFICIENT_BALANCE', 'HISTORICAL_INSUFFICIENT_BALANCE'].includes(model.reason_code);
+  return billing ? `${model.model_id}（余额不足，HTTP 402）` : model.model_id;
+}).join('、'));
+const pauseReason = computed(() => {
+  const reason = progress.value.pause_reason;
+  return paused.value && reason?.reason_code !== 'INSUFFICIENT_BALANCE' && (reason?.reason_code || reason?.error);
+});
+const deferredCount = computed(() => progress.value.contract_upgrade_deferred?.length || 0);
+</script>
+
+<template>
+  <section class="panel review-progress section-pad" aria-label="批次审核进度">
+    <div class="section-toolbar">
+      <div>
+        <h2><i :class="['status-dot', { good: running }]" />{{ job?.name || '批次审核进度' }}</h2>
+        <small>{{ job?.run_id || runId || '请选择抽取批次' }} · {{ status }}</small>
+      </div>
+      <div v-if="paused" class="row-actions">
+        <button class="primary" :disabled="busy || !!blockedModels.length" @click="$emit('resume')">继续审核</button>
+        <button :disabled="busy" @click="$emit('cancel')">取消批次</button>
+      </div>
+      <button v-else-if="running" :disabled="busy" @click="$emit('cancel')">取消批次</button>
+      <button v-else class="primary" :disabled="busy || !runId || !!pausedModels.length" @click="$emit('start')">启动批量审核</button>
+    </div>
+    <div v-if="actionError || modelNames || pauseReason || progress.error" class="alert warning" role="alert">
+      <p v-if="actionError">{{ actionError }}</p>
+      <p v-if="modelNames">{{ modelNames }}</p>
+      <p v-if="!actionError && modelNames">模型服务暂停，请检查服务后继续审核。</p>
+      <p v-if="!modelNames && pauseReason">暂停原因 {{ pauseReason }}</p>
+      <p v-if="progress.error">{{ progress.error }}</p>
+      <button v-if="modelNames" :disabled="busy" @click="$emit('check')">重新检查模型</button>
+    </div>
+    <span class="badge">委员会 C={{ policy.committee_size ?? '—' }} · R={{ policy.required_votes ?? '—' }} · F={{ policy.minimum_distinct_families ?? '—' }}</span>
+    <progress :value="percent(preparing ? progress.scanned : done, total)" max="100" />
+    <div class="progress-caption">
+      <span v-if="preparing">已筛选 {{ progress.scanned || 0 }} / {{ total }} 条</span>
+      <span v-else>已完成 {{ done }} / {{ total }} 条（{{ percent(done, total).toFixed(0) }}%）</span>
+      <span>已跑 {{ duration(elapsed ?? job?.elapsed_sec) }} · ETA {{ duration(job?.eta_sec) }}</span>
+    </div>
+    <p v-if="job?.status === 'completed' && progress.selected === 0" class="muted">本次没有可提交的新候选。<template v-if="deferredCount"> {{ deferredCount }} 条需恢复原审核或修订后再审。</template></p>
+    <div class="bucket-counts">
+      <button v-for="(label, key) in buckets" :key="key" @click="$emit('filter', key)">
+        <i :class="['bucket-dot', key]" /><span>{{ label }}</span><strong>{{ counts?.[key] ?? '—' }}</strong>
+      </button>
+    </div>
+  </section>
+</template>

@@ -178,6 +178,9 @@ def command_audit(args: Any) -> Dict[str, Any]:
 
     def progress(state):
         nonlocal previous
+        if state.get("phase") == "preparing" and state["status"] == "preparing":
+            print(f'[review] preparing scanned={state["scanned"]}/{state["total"]}', flush=True)
+            return
         key = (state["status"], state["completed"], state["failed"], state["skipped"])
         if key != previous:
             print(f'[review] status={state["status"]} completed={state["completed"]}/{state["selected"]} '

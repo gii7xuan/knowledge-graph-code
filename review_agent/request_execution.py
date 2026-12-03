@@ -19,7 +19,8 @@ def service_key(voter):
 
 
 def judge_typed(voter, proposal, repository, *, task_type, binding, invoke, validate_cached,
-                prompt_hash, retries=0, timeout=45, deadline_epoch=None, retry_filter=None):
+                prompt_hash, retries=0, timeout=45, deadline_epoch=None, retry_filter=None,
+                retry_output_token_cap=None):
     """Shared single-flight execution; task contracts and frozen keys remain separate."""
     client=voter['client']
     semantic={k:v for k,v in proposal.items() if k not in {'audit_id','round_id','proposal_digest'}}
@@ -131,6 +132,14 @@ def judge_typed(voter, proposal, repository, *, task_type, binding, invoke, vali
         if retry_filter is not None and not retry_filter(result): break
         if result['response_status'] in repairable:
             feedback=correction_feedback(result,{'attempt_id':result.get('attempt_id')})
+        elif result['response_status']=='output_incomplete' and retry_output_token_cap is not None:
+            current=int(voter.get('max_output_tokens',2048))
+            expanded=min(current*2,int(retry_output_token_cap))
+            if expanded<=current:break
+            voter={**voter,'max_output_tokens':expanded}
+            feedback={**(feedback or {}),'response_status':'output_incomplete',
+                'max_output_tokens':expanded,
+                'instruction':'Return the complete frozen response contract; preserve substantive uncertainty.'}
     result={**result,'attempts':attempts,'request_key':key,
             'actual_calls':sum(0 if a.get('actual_calls')==0 else 1 for a in attempts)}
     repository.finish_validation_request(key,owner,result)
