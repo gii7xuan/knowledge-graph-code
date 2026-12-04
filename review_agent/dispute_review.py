@@ -59,10 +59,18 @@ def prompt_for(proposal):
 
 def input_budget_status(proposal, config):
     """A local dispatch budget, independent of evidence selection and timeouts."""
+    from .input_delivery import LEAN_POLICY
+    if proposal.get('review_input_policy')==LEAN_POLICY:
+        size=sum(len(e['quote']) for e in proposal['evidence_bundle']['items'])
+        if size>3000 or config.get('max_focused_input_bytes') is None:
+            return {'policy':'evidence_quote_chars_v2','quote_chars':size,'limit_chars':3000,'exceeded':size>3000}
     limit=config.get('max_focused_input_bytes')
     if limit is not None:
         from . import focused_delivery as delivery
         payload=delivery.payload(proposal) if delivery.enabled(proposal) else {**proposal,'output_contract':schema_for(proposal)}
+        if proposal.get('review_input_policy')==LEAN_POLICY:
+            from .input_delivery import project
+            payload=project(payload,LEAN_POLICY)
         prompt=delivery.PROMPT if delivery.enabled(proposal) else prompt_for(proposal)
         size=len(json.dumps(payload,ensure_ascii=False).encode('utf-8'))+len(prompt.encode('utf-8'))
         return {'policy':'focused_input_bytes_v1','serialized_input_bytes':size,'limit_bytes':int(limit),
@@ -154,6 +162,9 @@ def judge_once(voter,proposal,feedback=None):
         else:payload={**proposal,'output_contract':schema_for(proposal)};prompt=prompt_for(proposal)
         if feedback:
             payload['correction_feedback']=deepcopy(feedback)
+        from .input_delivery import LEAN_POLICY,project as project_input
+        if proposal.get('review_input_policy')==LEAN_POLICY:
+            payload=project_input(payload,LEAN_POLICY)
         response=voter['client'].complete_json(payload,system_prompt=prompt,
             max_tokens=int((feedback or {}).get('max_output_tokens',voter.get('max_output_tokens',2048))),
             timeout_seconds=voter.get('http_timeout_seconds'),**kwargs)
@@ -247,6 +258,10 @@ def review(repository,base,dispute,bundle,voters,committee,budget,ontology_conte
         'evidence_bundle':deepcopy(bundle),'protected_evidence_ids':sorted(old),'ontology_context':deepcopy(ontology_context),
         'committee_members':[{k:v[k] for k in ('id','model_id','model_family')}|{'model_identity':str(v.get('model_identity') or v['model_id']).casefold()} for v in voters],
         'committee_policy':committee_policy(committee)}
+    if base.get('review_input_policy'):
+        from .input_delivery import enabled
+        enabled(base)
+        proposal.update({k:deepcopy(base[k]) for k in ('review_input_policy','review_input_policy_hash')})
     if resolution_policy:proposal['resolution_policy']=resolution_policy
     experience=(base.get('review_memory') or {}).get('annotated_experience')
     if experience:proposal['review_experience']=deepcopy(experience)

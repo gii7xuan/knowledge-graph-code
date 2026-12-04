@@ -25,6 +25,8 @@ def validation_request_key(voter, proposal, *, legacy_generation=False):
         frozen['validator_generation']=proposal['validator_generation']
     if 'review_input_policy' in proposal:
         frozen.update({k:proposal[k] for k in ('review_input_policy','review_input_policy_hash')})
+    if 'evidence_selection_policy' in proposal:
+        frozen.update({k:proposal[k] for k in ('evidence_selection_policy','evidence_selection_policy_hash')})
     if 'response_projection_policy' in proposal:
         frozen.update({k:proposal[k] for k in ('response_projection_policy','response_projection_policy_hash','response_projection_policy_version')})
     if proposal.get('response_contract_version') in {'validator_response_v6','validator_response_v6_1','validator_response_v6_2','validator_response_v6_3','validator_response_v7','validator_response_v8'}:

@@ -235,19 +235,38 @@ class AgentRuntime:
             from copy import deepcopy
             from evidence.verification import verify_evidence_bundle
             checked=verify_evidence_bundle(frozen_initial,self.document,candidate)
-            if checked['evidence_hash']!=frozen_initial.get('evidence_hash'):
+            from .evidence_selection import policy_for as evidence_policy_for,select as select_evidence
+            bounded=evidence_policy_for(self.orchestrator.config)
+            selected_receipt=bounded and frozen_initial.get('selection_report')
+            if selected_receipt:
+                if (sha256_json({k:v for k,v in frozen_initial.items() if k!='evidence_hash'})!=frozen_initial.get('evidence_hash')
+                        or checked['items']!=frozen_initial['items']):
+                    raise ValueError('frozen bounded evidence handoff changed during verification')
+            elif checked['evidence_hash']!=frozen_initial.get('evidence_hash'):
                 raise ValueError('frozen initial evidence bundle changed during verification')
+            original_items=deepcopy(checked['items'])
+            if bounded:checked=select_evidence(candidate,self.document,checked,
+                protected_ids={e['evidence_id'] for e in checked['items']},initial=False)
             self.initial_ids={x['evidence_id'] for x in checked['items']}
-            self.state.archive=deepcopy(checked['items']);self.state.bundle=deepcopy(checked)
+            self.state.archive=original_items;self.state.bundle=deepcopy(checked)
+            if checked.get('selection_error'):
+                self.state.stop_reason='required_evidence_exceeds_bound'
+                ctx['evidence_selection_error']=checked['selection_error']
             self.state.searched_scopes=list(checked.get('searched_levels',[]))
             ctx.pop('initial_evidence_bundle',None)
             ctx.update(initial_evidence_ids=sorted(self.initial_ids),frozen_initial_evidence_hash=checked['evidence_hash'])
             self.repository.update_audit_context(audit_id,ctx);self.checkpoint()
             return None
         initial = retrieve_initial(candidate, self.document, max_items=6)
+        from .evidence_selection import policy_for as evidence_policy_for,initial as select_initial
+        if evidence_policy_for(self.orchestrator.config):initial=select_initial(candidate,self.document)
         self.initial_ids = {i["evidence_id"] for i in initial["items"] if i.get("retrieval_level") == "local_sentence" or i.get("source_anchor_kind") == "document_span"}
         ctx["initial_evidence_ids"] = sorted(self.initial_ids)
-        self.tools.merge_evidence(initial)
+        if initial.get('selection_error'):
+            self.state.bundle=initial
+            self.state.stop_reason='required_evidence_exceeds_bound'
+            ctx['evidence_selection_error']=initial['selection_error']
+        else:self.tools.merge_evidence(initial)
         self.repository.update_audit_context(audit_id, ctx)
         self.checkpoint()
 

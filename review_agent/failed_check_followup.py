@@ -15,7 +15,7 @@ class FollowupBudget:
     def refund_calls(self,n):return self.budget.refund_llm(n)
     def tokens(self,attempt):return self.budget.shared.tokens(attempt)
 
-def run(owner,lifecycle,proposal,votes,bundle,budget,config):
+def run(owner,lifecycle,proposal,votes,bundle,budget,config,*,only_checks=None):
     from .disputes import build_report
     from .dispute_review import review
     from .resolution_state import VERSION,resolve_review_state,update_issue_ledger
@@ -28,6 +28,7 @@ def run(owner,lifecycle,proposal,votes,bundle,budget,config):
         'max_focused_repairs_per_seat':1,'focused_review_max_output_tokens':2048})
     results=[]
     for dispute in report['disputes']:
+        if only_checks is not None and dispute['check'] not in only_checks:continue
         if dispute['status'] not in {'open','human_review'}:continue
         if adapted.remaining_calls()<len(owner.validators) or adapted.remaining_seconds()<=0:break
         result=review(owner.repository,proposal,dispute,bundle,owner.validators,owner.committee,adapted,

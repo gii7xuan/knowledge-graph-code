@@ -85,7 +85,9 @@ def _entity(candidate, side, context, bundle, classes):
     # These are hypotheses with source packets, never types inferred from a property's signature.
     recalled=sorted((-_similarity(surface+' '+source,item),identity) for identity,item in classes.items()
                     if _similarity(surface+' '+source,item)>0)
-    possible=sorted(set(possible)|{identity for _,identity in recalled[:8]})
+    from .ontology_context import LEAN_VERSION
+    limit=(0 if len(exact_types)==1 else 2) if context.get('version')==LEAN_VERSION else 8
+    possible=sorted(set(possible)|{identity for _,identity in recalled[:limit]})
     retrieved={c['id'] for c in context.get('classes',[])}
     type_material=[{'class_id':identity,'definition_available':bool(definitions(classes[identity])),
         'source_evidence_ids':refs[:4],'retrieved':identity in retrieved,
@@ -160,13 +162,19 @@ def _inspect(guard, candidate, bundle, context):
 def model_view(report):
     keys=('version', 'judgment_ready', 'proposal_ready', 'proposal_relation_ids', 'proposal_blocking_information', 'blocking_information', 'soft_warnings', 'repairable_reason_codes',
             'relation_candidates', 'entities', 'confusable_relations', 'search_trace', 'global_gap_confirmed', 'model_rule')
-    return {key:deepcopy(report[key]) for key in keys if key in report}
+    result={key:deepcopy(report[key]) for key in keys if key in report}
+    if report.get('model_projection_version')=='mapping_preflight_lean_v1':
+        result.pop('search_trace',None)
+        for entity in result.get('entities',{}).values():
+            for key in ('candidate_id','document_id','document_version','scope_id'):
+                entity.pop(key,None)
+    return result
 
 
 def prepare(guard, candidate, bundle, context, context_policy, policy, lookup=None):
     """V2 reserves space, then measures the actual combined model packet."""
-    from .ontology_context import COMPACT_VERSION,ContextBudgetError,select_context
-    if context_policy.get('version')!=COMPACT_VERSION:
+    from .ontology_context import COMPACT_VERSION,LEAN_VERSION,ContextBudgetError,select_context
+    if context_policy.get('version') not in {COMPACT_VERSION,LEAN_VERSION}:
         return _prepare_once(guard,candidate,bundle,context,context_policy,policy,lookup)
     for _ in range(3):
         try:
@@ -185,8 +193,8 @@ def prepare(guard, candidate, bundle, context, context_policy, policy, lookup=No
 
 def _prepare_once(guard, candidate, bundle, context, context_policy, policy, lookup=None):
     """Subset first; missing metadata triggers full-release exact alias and lexical recall."""
-    from .ontology_context import select_context, _similarity,COMPACT_VERSION
-    compact=context_policy.get('version')==COMPACT_VERSION
+    from .ontology_context import select_context, _similarity,COMPACT_VERSION,LEAN_VERSION
+    compact=context_policy.get('version') in {COMPACT_VERSION,LEAN_VERSION}
     if policy not in known_policies():
         raise ValueError('mapping preparation policy changed')
     original = deepcopy(context); context = deepcopy(context); lookup = deepcopy(lookup or {})
@@ -303,11 +311,18 @@ def _prepare_once(guard, candidate, bundle, context, context_policy, policy, loo
         'formal_mapping': {'assigned_relation_id': triple.get('relation_id'),
             'assigned_head_type': triple.get('head_type'), 'assigned_tail_type': triple.get('tail_type'),
             'candidate_relation_ids': [r['id'] for r in rows], 'semantic_approval': False}}
-    if len(json.dumps(context, ensure_ascii=False)) + len(json.dumps(model_view(report), ensure_ascii=False)) > context_policy['limits']['max_chars']:
+    if context_policy['version']==LEAN_VERSION:report['model_projection_version']='mapping_preflight_lean_v1'
+    used=len(json.dumps(context, ensure_ascii=False))+len(json.dumps(model_view(report),ensure_ascii=False))
+    if context_policy['version']==LEAN_VERSION:
+        from .input_delivery import project,LEAN_POLICY
+        wire=project({'ontology_context':context,'mapping_preflight':model_view(report),'evidence':[]},LEAN_POLICY)
+        used=len(json.dumps(wire,ensure_ascii=False,separators=(',',':')))
+    if used > context_policy['limits']['max_chars']:
         from .ontology_context import ContextBudgetError
         raise ContextBudgetError('mapping context and preflight exceed frozen context budget; no partial definitions sent',
             {'stage':'mapping_preflight','context_chars':len(json.dumps(context,ensure_ascii=False)),
              'preflight_chars':len(json.dumps(model_view(report),ensure_ascii=False)),
+             **({'projected_combined_chars':used} if context_policy['version']==LEAN_VERSION else {}),
              'properties':len(context['properties']),'classes':len(context['classes']),
              'limits':dict(context_policy['limits'])})
     return context, report

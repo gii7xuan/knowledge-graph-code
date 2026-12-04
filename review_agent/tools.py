@@ -48,6 +48,10 @@ class AgentTools:
         next_bundle = bounded_evidence_bundle(verify_evidence_bundle(selected, runtime.document, state.candidate),
             max_items=int(runtime.budget.config.get("max_evidence_items", 12)),
             max_chars=int(runtime.budget.config.get("max_evidence_chars", 12000)))
+        from .evidence_selection import policy_for as evidence_policy_for,select as select_evidence
+        if evidence_policy_for(runtime.orchestrator.config):
+            next_bundle=select_evidence(state.candidate,runtime.document,selected,
+                protected_ids=set(state.protected_ids)|set(initial_ids),initial=not state.bundle.get('items'))
         # Searching an empty scope, retrieval metadata or a different ordering
         # must not manufacture a new proposal and allow favourable re-voting.
         content = lambda bundle: sorted((x["evidence_id"], x["quote"], x.get("anchor_valid")) for x in bundle.get("items", []))
@@ -122,8 +126,12 @@ class AgentTools:
 
     def search_evidence(self, scope, query, purpose, limit):
         state = self.state
+        from .evidence_selection import policy_for as evidence_policy_for
+        selection_policy=evidence_policy_for(self.runtime.orchestrator.config)
+        if selection_policy:limit=min(limit,selection_policy['retrieval_items'])
         found = retrieve_more(state.candidate, self.runtime.document,
-            {"scope": scope, "query": query, "limit": limit}, [i["evidence_id"] for i in state.archive])
+            {"scope": scope, "query": query, "limit": limit}, [i["evidence_id"] for i in state.archive],
+            **({'max_chars':selection_policy['retrieval_quote_chars']} if selection_policy else {}))
         import re
         for item in found["items"]:
             item["query_purpose"] = purpose

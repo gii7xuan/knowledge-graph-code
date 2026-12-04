@@ -258,7 +258,7 @@ def repair_payload(original,plan,proposal):
     if plan['policy'].get('version') == 'targeted_review_repairs_v2':
         from .correction_context import compact_ontology
         compact_ontology(payload)
-    from .input_delivery import enabled as input_enabled, pack, evidence_view
+    from .input_delivery import enabled as input_enabled, project
     if input_enabled(proposal):
         # The server retains the full immutable original; the model sees only
         # failed dimensions plus citation-role constraints needed to repair them.
@@ -270,6 +270,5 @@ def repair_payload(original,plan,proposal):
         payload['original_response']=selected
         payload['locked_check_statuses']={k:v.get('status') for k,v in (original.get('dimensions') or {}).items() if isinstance(v,dict)}
         payload['repair_context_scope']='Only listed failed paths may be returned; all omitted original fields stay locked on the server.'
-        payload['evidence']=[evidence_view(e) for e in payload['evidence']]
-        return pack(payload)
+        return project(payload,proposal['review_input_policy'])
     return payload

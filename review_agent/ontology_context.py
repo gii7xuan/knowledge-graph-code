@@ -9,7 +9,9 @@ from .contracts import sha256_json
 
 VERSION = 'review_ontology_context_v1'
 COMPACT_VERSION = 'review_ontology_context_v2'
+LEAN_VERSION = 'review_ontology_context_v3'
 DEFAULT_LIMITS = {'top_k_properties': 8, 'max_properties': 24, 'max_classes': 64, 'max_chars': 32000}
+LEAN_LIMITS = {'top_k_properties': 2, 'max_properties': 6, 'max_classes': 16, 'max_chars': 8000}
 
 
 class ContextBudgetError(ValueError):
@@ -21,9 +23,9 @@ class ContextBudgetError(ValueError):
 
 def policy_for(config):
     version=config.get('ontology_context_version',VERSION)
-    if version not in {VERSION,COMPACT_VERSION}:
+    if version not in {VERSION,COMPACT_VERSION,LEAN_VERSION}:
         raise ValueError('unsupported ontology context policy')
-    limits = dict(DEFAULT_LIMITS)
+    limits = dict(LEAN_LIMITS if version==LEAN_VERSION else DEFAULT_LIMITS)
     incoming = config.get('ontology_context') or {}
     if set(incoming) - set(limits):
         raise ValueError('unknown ontology context setting')
@@ -33,21 +35,29 @@ def policy_for(config):
         limits[key] = value
     policy={'version': version, 'limits': limits, 'selection': 'exact_alias_then_lexical_and_types',
             'required_matches': 'complete_or_stop', 'absence_from_subset': 'not_proof_of_gap'}
-    if version==COMPACT_VERSION:
+    if version in {COMPACT_VERSION,LEAN_VERSION}:
         policy.update(record_projection='review_ontology_records_v1',optional_context_fraction=0.55,
                       top_k_semantics='additional_optional_properties',
                       preflight_budget='measure_combined_packet_and_reduce_optional_recall')
+    if version==LEAN_VERSION:
+        policy.update(record_projection='review_ontology_records_v2',
+            required_matches='complete_assigned_types_constraint_witnesses_and_exact_properties',
+            hierarchy='server_checked_selected_endpoint_constraints_v1',
+            union_class_recall='one_verified_witness_or_two_unconfirmed_alternatives',
+            preflight_budget='measure_projected_combined_packet_v2',
+            standalone_class_limit='zero_with_exact_property_else_two')
     return policy
 
 
-def review_record(item, *, parents=None):
+def review_record(item, *, parents=None, lean=False):
     """Remove known construction metadata, retaining all semantic/unknown fields.
 
     A short whitelist would also drop domain/range expressions, multilingual
     definitions, datatype lists and future constraints. Keep those in full.
     """
-    result={key:deepcopy(value) for key,value in item.items()
-            if key not in {'support_count','definition_source'}}
+    dropped={'support_count','definition_source'}
+    if lean:dropped.update({'source_chunks','provenance','statistics','created_at','updated_at'})
+    result={key:deepcopy(value) for key,value in item.items() if key not in dropped}
     if parents is not None:
         result['parents']=sorted(parents)
         if (not item.get('parents') or item.get('parent') in item['parents']
@@ -91,11 +101,14 @@ def select_context(guard, candidate, bundle, policy, lookup=None, *, optional_ch
     domain/range classes and all their ancestors are mandatory. Optional recall is
     packed under one shared budget. No definition/constraint is text-truncated.
     """
-    if policy.get('version') not in {VERSION,COMPACT_VERSION}:
+    if policy.get('version') not in {VERSION,COMPACT_VERSION,LEAN_VERSION}:
         raise ValueError('unsupported ontology context policy')
     if policy != policy_for({'ontology_context':policy.get('limits'),'ontology_context_version':policy['version']}):
         raise ValueError('ontology context policy differs from implemented selector')
-    compact=policy['version']==COMPACT_VERSION
+    lean=policy['version']==LEAN_VERSION
+    compact=policy['version'] in {COMPACT_VERSION,LEAN_VERSION}
+    if lean and candidate.get('ontology_version')!=guard.snapshot.ontology_version:
+        raise ValueError('hierarchy proofs require the exact candidate-bound ontology snapshot')
     if not compact and optional_char_budget is not None:
         raise ValueError('optional budget requires ontology context v2')
     registry = RelationRegistry(guard.ontology)
@@ -141,11 +154,26 @@ def select_context(guard, candidate, bundle, policy, lookup=None, *, optional_ch
         for identity in ids:
             for key in ('domain', 'range'):
                 refs = properties[identity].get(key) or []
+                resolved=[]
                 for ref in ([refs] if isinstance(refs, str) else refs):
                     found = guard.class_index.get(normalize_name(ref))
-                    if found:
-                        wanted.add(found)
+                    if found:resolved.append(found)
+                if lean:
+                    side='head' if key=='domain' else 'tail'
+                    actual=triple.get(side+'_type')
+                    semantics=properties[identity].get(key+'_semantics',
+                        'all' if guard.snapshot.constraint_semantics=='required_all' else 'any')
+                    if semantics=='all':wanted.update(resolved)
+                    else:
+                        positive=[x for x in resolved if guard.is_subclass_or_same(actual,x) is True]
+                        if positive:
+                            wanted.add(min(positive,key=lambda x:(len(guard.hierarchy_path(actual,x)),x)))
+                        else:
+                            query=str(triple.get(side) or '')+' '+str(actual or '')
+                            wanted.update(sorted(resolved,key=lambda x:(-_similarity(query,classes[x]),x))[:2])
+                else:wanted.update(resolved)
         stack = list(wanted)
+        if lean:return wanted
         while stack:
             for parent in sorted(guard.parents.get(stack.pop(), ())):
                 if parent in classes and parent not in wanted:
@@ -186,6 +214,39 @@ def select_context(guard, candidate, bundle, policy, lookup=None, *, optional_ch
         ranked=[(0,identity) for identity in dict.fromkeys(preferred)]+[(score,identity) for score,identity in ranked if identity not in seen]
     selected = set(required)
     selected_classes = closure(selected)
+    hierarchy_hash=sha256_json({k:sorted(v) for k,v in guard.parents.items()}) if lean else None
+    proof_cache={}
+
+    def hierarchy_proofs(ids):
+        key=tuple(sorted(ids))
+        if key not in proof_cache:
+            proofs=[]
+            for identity in key:
+                prop=properties[identity]
+                for side,field in (('head','domain'),('tail','range')):
+                    if side=='tail' and prop.get('property_kind')=='data':continue
+                    actual=triple.get(side+'_type')
+                    refs=prop.get(field) or []
+                    refs=[refs] if isinstance(refs,str) else refs
+                    semantics=prop.get(field+'_semantics','all' if guard.snapshot.constraint_semantics=='required_all' else 'any')
+                    positive=[r for r in refs if guard.is_subclass_or_same(actual,r) is True]
+                    chosen=refs
+                    if semantics!='all':
+                        chosen=[min(positive,key=lambda r:(len(guard.hierarchy_path(actual,r)),str(r)))] if positive else []
+                        if not chosen:
+                            checks=[guard.is_subclass_or_same(actual,r) for r in refs]
+                            proofs.append({'property_id':identity,'endpoint':side,'actual_type':actual,
+                                'allowed_type':None,'checked_allowed_count':len(refs),
+                                'status':'not_subclass' if checks and all(s is False for s in checks) else 'unknown','path':[]})
+                    for allowed in chosen:
+                        status=guard.is_subclass_or_same(actual,allowed)
+                        path=guard.hierarchy_path(actual,allowed) if status is True else []
+                        proofs.append({'property_id':identity,'endpoint':side,'actual_type':actual,
+                            'allowed_type':allowed,'constraint_semantics':semantics,'checked_allowed_count':len(refs),
+                            'status':'subclass' if status is True else
+                                'not_subclass' if status is False else 'unknown','path':path})
+            proof_cache[key]=proofs
+        return proof_cache[key]
 
     def materialize(ids, class_ids):
         return {'version': policy['version'], 'scope': 'retrieved_subset', 'policy_hash': sha256_json(policy),
@@ -193,14 +254,16 @@ def select_context(guard, candidate, bundle, policy, lookup=None, *, optional_ch
                 'ontology_version': candidate.get('ontology_version'),
                 'ontology_release_id': candidate.get('ontology_release_id'), 'profile_hash': candidate.get('profile_hash'),
                 'source_counts': {'properties': len(properties), 'classes': len(classes)},
-                'properties': [review_record(properties[x]) if compact else deepcopy(properties[x]) for x in sorted(ids)],
-                'classes': [(review_record(classes[x],parents=guard.parents.get(x,())) if compact
+                'properties': [review_record(properties[x],lean=lean) if compact else deepcopy(properties[x]) for x in sorted(ids)],
+                'classes': [(review_record(classes[x],parents=guard.parents.get(x,()),lean=lean) if compact
                              else {**deepcopy(classes[x]), 'parents': sorted(guard.parents.get(x, ())) })
                             for x in sorted(class_ids)],
                 'retrieval': {'queries': queries, 'exact_searches': exact_searches,
                               'endpoint_queries': endpoint_queries, 'required_property_ids': sorted(required),
                               'searched_full_frozen_schema': True, 'recall_is_mapping_confirmation': False,
                               **({'optional_char_budget':optional_char_budget,'record_projection':policy['record_projection']} if compact else {})},
+                **({'hierarchy_checks':hierarchy_proofs(ids),'hierarchy_source_hash':hierarchy_hash,
+                    'hierarchy_rule':'Checks use the complete frozen class graph. Paths prove structural inheritance only; they do not confirm entity typing or relation meaning. Intermediate ancestor definitions are not included.'} if lean else {}),
                 'full_catalog_included': ids == set(properties) and class_ids == set(classes),
                 'absence_confirmed': False,
                 'coverage_rule': 'A missing subset item is not an ontology gap; request further lookup or keep mapping unresolved.'}
@@ -232,8 +295,9 @@ def select_context(guard, candidate, bundle, policy, lookup=None, *, optional_ch
         seen=set(preferred)
         class_ranking=[(-1,identity) for identity in dict.fromkeys(preferred)]+[(score,identity) for score,identity in class_ranking if identity not in seen]
     added = 0
+    standalone_limit=(0 if required else 2) if lean else 4
     for score, identity in class_ranking:
-        if score >= 0 or added >= 4:
+        if score >= 0 or added >= standalone_limit:
             break
         needed = closure(selected, selected_classes | {identity})
         if fits(selected, needed,optional_limit):
@@ -251,13 +315,13 @@ def frozen_context(proposal):
     from .contracts import proposal_digest
     if proposal_digest(proposal) != proposal.get('proposal_digest'):
         raise ValueError('frozen ontology proposal digest mismatch')
-    if (policy.get('version') not in {VERSION,COMPACT_VERSION} or sha256_json(policy) != proposal.get('ontology_context_policy_hash')
+    if (policy.get('version') not in {VERSION,COMPACT_VERSION,LEAN_VERSION} or sha256_json(policy) != proposal.get('ontology_context_policy_hash')
             or context.get('policy_hash') != sha256_json(policy)
             or sha256_json(context) != proposal.get('ontology_context_hash')
             or context.get('source_catalog_hash') != proposal.get('ontology_catalog_hash')):
         raise ValueError('frozen ontology context hash/policy mismatch')
-    if policy['version']==COMPACT_VERSION and (context.get('version')!=COMPACT_VERSION or
-            policy!=policy_for({'ontology_context_version':COMPACT_VERSION,'ontology_context':policy.get('limits')})):
+    if policy['version'] in {COMPACT_VERSION,LEAN_VERSION} and (context.get('version')!=policy['version'] or
+            policy!=policy_for({'ontology_context_version':policy['version'],'ontology_context':policy.get('limits')})):
         raise ValueError('frozen compact ontology policy mismatch')
     for key in ('ontology_version', 'ontology_release_id', 'profile_hash'):
         if context.get(key) != proposal.get('candidate', {}).get(key):

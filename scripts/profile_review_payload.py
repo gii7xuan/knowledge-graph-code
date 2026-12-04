@@ -17,13 +17,18 @@ def wire_size(proposal,voter):
     from review_agent.validator_contracts import prompt_for
     from review_agent.validators import validator_payload
     payload=validator_payload(proposal,voter)
+    from review_agent.input_delivery import enabled as input_enabled,project
+    if input_enabled(proposal):payload=project(payload,proposal['review_input_policy'])
     system=prompt_for(proposal)
     suffix=payload.get('output_instruction','')
     compact=proposal['prompt_version']==PROMPT_VERSION
     if compact:system,suffix=system.split('\nFINAL_RESPONSE_INSTRUCTION\n',1)
     encoded=json.dumps(payload,ensure_ascii=False,**({'separators':(',',':')} if compact else {}))
     content=system+encoded+suffix.strip()
+    from review_agent.input_delivery import unpack
+    expanded=unpack(payload)
     return {'system_chars':len(system),'payload_chars':len(encoded),'suffix_chars':len(suffix.strip()),
+            'expanded_field_chars':{k:len(json.dumps(v,ensure_ascii=False,separators=(',',':'))) for k,v in expanded.items()},
             'total_message_chars':len(content),'total_message_utf8_bytes':len(content.encode())}
 
 
@@ -62,6 +67,8 @@ def profile(config,candidate_ids):
         expanded=enrich_bundle(bundle,document,candidate)
         expanded['items'].sort(key=lambda item:item.get('substantive') is False)
         bundle=bounded_evidence_bundle(expanded,max_items=max_items,max_chars=max_chars)
+        from review_agent.evidence_selection import policy_for as evidence_policy_for,initial as select_initial
+        if evidence_policy_for(config):bundle=select_initial(candidate,document)
         try:
             current=owner._proposal('offline_size_profile',candidate,guard.check(candidate),bundle,1,{})
             old=deepcopy(current)
@@ -77,6 +84,8 @@ def profile(config,candidate_ids):
                     'preflight_chars':len(json.dumps(model_view(current['mapping_preflight']),ensure_ascii=False))
                         if 'mapping_preflight' in current else 0,
                     'optional_char_budget':current['ontology_context']['retrieval'].get('optional_char_budget')},
+                'selection_error':bundle.get('selection_error'),
+                'evidence_quote_chars':sum(len(e['quote']) for e in bundle['items']),
                 'message_char_reduction_percent':round(100*(1-after['total_message_chars']/before['total_message_chars']),2)})
         except ValueError as exc:
             rows.append({'candidate_id':candidate_id,'profile_error':str(exc),

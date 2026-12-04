@@ -301,4 +301,6 @@ def proposal_digest(payload: Mapping[str, Any]) -> str:
         fields.update({k:payload.get(k) for k in ('review_input_policy','review_input_policy_hash')})
     if 'constraint_repair_policy' in payload:
         fields.update({k:payload.get(k) for k in ('constraint_repair_policy','constraint_repair_policy_hash')})
+    if 'evidence_selection_policy' in payload:
+        fields.update({k:payload.get(k) for k in ('evidence_selection_policy','evidence_selection_policy_hash')})
     return sha256_json(fields)

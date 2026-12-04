@@ -325,6 +325,8 @@ class ReviewOrchestrator:
             self.repository, [case_id], task_type="triple_review", task_id=audit_id))
         max_evidence_items = max(0, int(budget_config.get("max_evidence_items", 12)))
         max_evidence_chars = max(0, int(budget_config.get("max_evidence_chars", 12_000)))
+        from .evidence_selection import policy_for as evidence_policy_for
+        evidence_policy=evidence_policy_for(self.config)
         bundle = bounded_evidence_bundle(
             verify_evidence_bundle(retrieve_initial(
                 dict(candidate), dict(document_snapshot),
@@ -333,7 +335,10 @@ class ReviewOrchestrator:
             max_items=max_evidence_items, max_chars=max_evidence_chars,
         )
         last_votes: List[Dict[str, Any]] = []
-        if self.config.get('validator_contract_version')in {'validator_response_v5','validator_response_v5_1','validator_response_v5_2','validator_response_v6','validator_response_v6_1','validator_response_v6_2','validator_response_v6_3','validator_response_v7','validator_response_v8'}:
+        if evidence_policy:
+            from .evidence_selection import initial as select_initial
+            bundle=select_initial(candidate,document_snapshot)
+        if not evidence_policy and self.config.get('validator_contract_version')in {'validator_response_v5','validator_response_v5_1','validator_response_v5_2','validator_response_v6','validator_response_v6_1','validator_response_v6_2','validator_response_v6_3','validator_response_v7','validator_response_v8'}:
             from evidence.units import enrich_bundle
             expanded=enrich_bundle(bundle,document_snapshot,candidate)
             expanded['items'].sort(key=lambda x:x.get('substantive') is False)
@@ -351,6 +356,10 @@ class ReviewOrchestrator:
             bundle = bounded_evidence_bundle(verify_evidence_bundle(make_evidence_bundle(
                 [*lifecycle.archive, *bundle["items"]], bundle.get("searched_levels", [])), document_snapshot, candidate),
                 max_items=max_evidence_items, max_chars=max_evidence_chars)
+        if evidence_policy and lifecycle.archive:
+            from .evidence_selection import select as select_evidence
+            bundle=select_evidence(candidate,document_snapshot,bundle,
+                protected_ids={e['evidence_id'] for e in bundle['items']},initial=False)
         final_round = 0
         for round_id in range(1, budget.max_rounds + 1):
             final_round = round_id
@@ -430,7 +439,21 @@ class ReviewOrchestrator:
             }
             if self.committee.weighting_policy and consensus.get('result')=='accept_consensus' and not material_counter and not material_support:
                 gaps['need_more_evidence']=False
+            if evidence_policy:
+                from .evidence_selection import needs_more_source
+                gaps['need_more_evidence']=needs_more_source(last_votes)
+                if bundle.get('selection_error'):
+                    gaps.update(protected_evidence_omitted=True,critical_issues_unresolved=True)
             self.repository.append_round(audit_id, proposal, last_votes, consensus, gaps)
+            if evidence_policy and not gaps['need_more_evidence'] and last_votes:
+                from .failed_check_followup import run as followup
+                lifecycle.context=context
+                results=followup(self,lifecycle,proposal,last_votes,bundle,budget,budget_config,
+                    only_checks={'mapping','knowledge_scope'})
+                context=lifecycle.context
+                gaps['stop_reason']='minimal_source_packet_no_extra_retrieval'
+                self.repository.update_round_gaps(audit_id,round_id,gaps)
+                break
             if call_budget_exhausted or not gaps["need_more_evidence"] or round_id >= budget.max_rounds:
                 gaps["stop_reason"] = ("call_budget_exhausted" if call_budget_exhausted else
                     "round_limit" if gaps["need_more_evidence"] else
@@ -439,6 +462,7 @@ class ReviewOrchestrator:
                 break
             request = next((vote.get("requested_context") for vote in last_votes if vote.get("requested_context")), None)
             request = dict(request or {"scope": "current_chunk", "query": "补充限定条件与反证", "limit": 4})
+            if evidence_policy:request['limit']=min(evidence_policy['retrieval_items'],int(request.get('limit') or 3))
             trace, extra_items = [], []
             scopes = list(CONTEXT_SCOPES)
             first = scopes.index(request["scope"])
@@ -453,7 +477,7 @@ class ReviewOrchestrator:
                 extra = verify_evidence_bundle(retrieve_more(
                     retrieval_candidate, dict(document_snapshot), actual_request,
                     [item["evidence_id"] for item in bundle.get("items", [])],
-                    max_chars=max_evidence_chars,
+                    max_chars=evidence_policy['retrieval_quote_chars'] if evidence_policy else max_evidence_chars,
                 ), document_snapshot, candidate)
                 trace.append({"request": actual_request, "returned": len(extra["items"]),
                               "rejected_items": extra.get("rejected_items", [])})
@@ -472,6 +496,10 @@ class ReviewOrchestrator:
                 ), "rejected_items": bundle.get("rejected_items", [])}, document_snapshot, candidate),
                 max_items=max_evidence_items, max_chars=max_evidence_chars,
             )
+            if evidence_policy:
+                from .evidence_selection import select as select_evidence
+                next_bundle=select_evidence(candidate,document_snapshot,next_bundle,
+                    protected_ids={e['evidence_id'] for e in bundle['items']},initial=False)
             if {i["evidence_id"] for i in next_bundle["items"]} == {i["evidence_id"] for i in bundle["items"]}:
                 gaps["stop_reason"] = "evidence_budget_no_change"
                 self.repository.update_round_gaps(audit_id, round_id, gaps)
@@ -677,6 +705,9 @@ class ReviewOrchestrator:
             **({'scope_policy_decision':scope_decision} if scope_decision else {}),
         }
         admission = None
+        if bundle.get('selection_error'):
+            result['evidence_selection_error']=bundle['selection_error']
+            result['reason_codes']=sorted(set(result['reason_codes'])|{'EVIDENCE_SELECTION_BUDGET_EXCEEDED'})
         if constraint_repair:
             result['constraint_repair']={k:v for k,v in constraint_repair.items() if k!='lookup'}
         if tiered:

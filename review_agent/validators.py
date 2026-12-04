@@ -174,7 +174,7 @@ def _judge_validator_once(voter: Mapping[str, Any], proposal: Mapping[str, Any],
             system_prompt, suffix = system_prompt.split('\nFINAL_RESPONSE_INSTRUCTION\n', 1)
             delivery.update(user_suffix=suffix.strip(), compact_json=True)
         from .input_delivery import enabled as input_enabled,project
-        if input_enabled(proposal):payload=project(payload)
+        if input_enabled(proposal):payload=project(payload,proposal['review_input_policy'])
         provider_called=True
         response = client.complete_json(payload, system_prompt=system_prompt,
             max_tokens=voter.get('max_output_tokens',4096),timeout_seconds=voter.get('http_timeout_seconds'),**delivery)

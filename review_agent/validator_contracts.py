@@ -30,6 +30,10 @@ def contract_for(version=None):
 
 def versions_for(config):
     contract=contract_for(config.get('validator_contract_version'))
+    from .ontology_context import LEAN_VERSION as lean_ontology
+    from .input_delivery import LEAN_VERSION as lean_input
+    if config.get('ontology_context_version')==lean_ontology and config.get('review_input_delivery')!=lean_input:
+        raise ValueError('ontology context V3 requires its frozen V2 model projection')
     correction={}
     if getattr(contract,'TARGETED_REPAIRS',False):
         from .response_corrections import policy_for
@@ -74,6 +78,8 @@ def versions_for(config):
     input_policy=input_policy_for(config)
     from .constraint_repair import policy_for as repair_policy_for
     repair_policy=repair_policy_for(config)
+    from .evidence_selection import policy_for as evidence_policy_for
+    evidence_policy=evidence_policy_for(config)
     return {'response_contract_version':contract.CONTRACT_VERSION,'response_contract_hash':sha256_json(contract.RESPONSE_SCHEMA),
             'prompt_version':prompt_version,'prompt_hash':prompt_hash,
             **({'evidence_bundle_version':'evidence_bundle_v3'} if contract.CONTRACT_VERSION in {'validator_response_v5','validator_response_v5_1','validator_response_v5_2','validator_response_v6','validator_response_v6_1','validator_response_v6_2','validator_response_v6_3','validator_response_v7','validator_response_v8'} else {}),
@@ -82,7 +88,8 @@ def versions_for(config):
             **({'output_delivery_version':contract.OUTPUT_DELIVERY_VERSION,'output_delivery_hash':sha256_json(contract.OUTPUT_DELIVERY_POLICY)}
                if hasattr(contract,'OUTPUT_DELIVERY_POLICY') else {}),**correction,**ontology,**mapping,**fields,
             **({'review_input_policy':input_policy,'review_input_policy_hash':sha256_json(input_policy)} if input_policy else {}),
-            **({'constraint_repair_policy':repair_policy,'constraint_repair_policy_hash':sha256_json(repair_policy)} if repair_policy else {})}
+            **({'constraint_repair_policy':repair_policy,'constraint_repair_policy_hash':sha256_json(repair_policy)} if repair_policy else {}),
+            **({'evidence_selection_policy':evidence_policy,'evidence_selection_policy_hash':sha256_json(evidence_policy)} if evidence_policy else {})}
 
 
 def prompt_for(proposal):
@@ -92,6 +99,8 @@ def prompt_for(proposal):
     contract = contract_for(proposal.get('response_contract_version'))
     from .input_delivery import enabled as input_enabled
     input_enabled(proposal)
+    from .evidence_selection import enabled as evidence_enabled
+    evidence_enabled(proposal)
     if 'review_scope_policy' in proposal:
         from .scope_policy import validate_policy
         validate_policy(proposal['review_scope_policy'])
