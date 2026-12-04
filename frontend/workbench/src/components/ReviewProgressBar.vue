@@ -6,7 +6,7 @@ const props = defineProps({
   job: Object, counts: Object, busy: Boolean, runId: String, elapsed: Number,
   actionError: String, pausedModels: { type: Array, default: () => [] },
 });
-defineEmits(['start', 'cancel', 'resume', 'check', 'filter']);
+defineEmits(['start', 'rerun', 'cancel', 'resume', 'check', 'filter']);
 
 const progress = computed(() => props.job?.progress || {});
 const done = computed(() => progress.value.completed ?? progress.value.done ?? 0);
@@ -46,6 +46,8 @@ const deferredCount = computed(() => progress.value.contract_upgrade_deferred?.l
       <button v-else-if="running" :disabled="busy" @click="$emit('cancel')">取消批次</button>
       <button v-else class="primary" :disabled="busy || !runId || !!pausedModels.length" @click="$emit('start')">启动批量审核</button>
     </div>
+    <p v-if="!runId" class="muted">先在左侧选择抽取批次，再启动审核。</p>
+    <p v-if="job?.status === 'queued'" class="muted" role="status">任务已创建，正在等待工作进程领取。任务编号：{{ job.job_id }}</p>
     <div v-if="actionError || modelNames || pauseReason || progress.error" class="alert warning" role="alert">
       <p v-if="actionError">{{ actionError }}</p>
       <p v-if="modelNames">{{ modelNames }}</p>
@@ -62,6 +64,8 @@ const deferredCount = computed(() => progress.value.contract_upgrade_deferred?.l
       <span>已跑 {{ duration(elapsed ?? job?.elapsed_sec) }} · ETA {{ duration(job?.eta_sec) }}</span>
     </div>
     <p v-if="job?.status === 'completed' && progress.selected === 0" class="muted">本次没有可提交的新候选。<template v-if="deferredCount"> {{ deferredCount }} 条需恢复原审核或修订后再审。</template></p>
+    <div v-if="job && !running && !paused && runId" class="row-actions"><button :disabled="busy" @click="$emit('rerun')">重新审核本批次</button><small>重新调用模型审核待处理候选，已完成人工裁决的候选保持原结果。</small></div>
+    <p v-if="progress.failed" class="error-text">本批次 {{ progress.failed }} 条执行失败。{{ progress.results?.find(item => item.error)?.error || '请查看任务或候选审核详情。' }}</p>
     <div class="bucket-counts">
       <button v-for="(label, key) in buckets" :key="key" @click="$emit('filter', key)">
         <i :class="['bucket-dot', key]" /><span>{{ label }}</span><strong>{{ counts?.[key] ?? '—' }}</strong>

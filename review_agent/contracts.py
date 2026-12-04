@@ -297,4 +297,8 @@ def proposal_digest(payload: Mapping[str, Any]) -> str:
             fields.update({k:payload.get(k) for k in ('response_projection_policy',
                 'response_projection_policy_hash','response_projection_policy_version')})
         if 'dispute_policy' in payload:fields.update({k:payload.get(k) for k in ('dispute_policy_hash','dispute_context_hash')})
+    if 'review_input_policy' in payload:
+        fields.update({k:payload.get(k) for k in ('review_input_policy','review_input_policy_hash')})
+    if 'constraint_repair_policy' in payload:
+        fields.update({k:payload.get(k) for k in ('constraint_repair_policy','constraint_repair_policy_hash')})
     return sha256_json(fields)

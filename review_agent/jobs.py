@@ -60,20 +60,20 @@ class JobRunner:
 
     def submit(self, payload: Dict[str, Any], *, job_type="audit") -> Dict[str, Any]:
         job = self.repository.create_job(job_type, payload)
-        self.wake()
+        self.wake(job_id=job['job_id'])
         return job
 
-    def wake(self):
-        self.pool.submit(self.run_available_once, chain=True)
+    def wake(self, *, job_id=None):
+        self.pool.submit(self.run_available_once, chain=True, job_id=job_id)
 
-    def run_available_once(self, *, chain=False) -> Optional[Dict[str, Any]]:
+    def run_available_once(self, *, chain=False, job_id=None) -> Optional[Dict[str, Any]]:
         with self._lock:
             recover_now=time.monotonic()-self._last_auto_recovery>=30
             if recover_now:self._last_auto_recovery=time.monotonic()
         if recover_now:
             from .recovery_service import recover_automatic_reviews
             recover_automatic_reviews(self.repository)
-        job = self.repository.claim_job(self.owner, lease_seconds=self.lease_seconds,job_types=self.job_types)
+        job = self.repository.claim_job(self.owner, lease_seconds=self.lease_seconds,job_types=self.job_types,job_id=job_id)
         if job is None:
             return None
         fence={'owner':self.owner,'lease_token':job['lease_token']}

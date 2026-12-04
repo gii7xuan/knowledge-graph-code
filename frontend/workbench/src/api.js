@@ -24,7 +24,17 @@ async function request(path, options = {}) {
       ...options.headers
     }
   });
-  const data = await response.json().catch(() => ({}));
+  let data;
+  try { data = await response.json(); }
+  catch {
+    if (response.ok && response.status !== 204) {
+      const error = new Error(`接口未返回有效 JSON，请检查后端服务或代理配置：${path.split('?')[0]}`);
+      error.status = response.status;
+      throw error;
+    }
+    data = {};
+  }
+  data ??= {};
   if (!response.ok) {
     const error = new Error(data.error || data.message || `请求失败 (${response.status})：${path.split('?')[0]}`);
     error.status = response.status;

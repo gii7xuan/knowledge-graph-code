@@ -20,7 +20,7 @@ from .response_contract import (CONTRACT_VERSION, RESPONSE_SCHEMA, SYSTEM_PROMPT
                                 validate_response)
 
 
-def validator_payload(proposal: Mapping[str, Any], voter=None) -> Dict[str, Any]:
+def validator_payload(proposal: Mapping[str, Any], voter=None, *, semantic_identity=False) -> Dict[str, Any]:
     """Expose only the frozen candidate, checks, and selectable evidence ids."""
     candidate = proposal["candidate"]
     triple = candidate.get("triple") or candidate
@@ -173,6 +173,8 @@ def _judge_validator_once(voter: Mapping[str, Any], proposal: Mapping[str, Any],
         if proposal.get('prompt_version') == compact_version:
             system_prompt, suffix = system_prompt.split('\nFINAL_RESPONSE_INSTRUCTION\n', 1)
             delivery.update(user_suffix=suffix.strip(), compact_json=True)
+        from .input_delivery import enabled as input_enabled,project
+        if input_enabled(proposal):payload=project(payload)
         provider_called=True
         response = client.complete_json(payload, system_prompt=system_prompt,
             max_tokens=voter.get('max_output_tokens',4096),timeout_seconds=voter.get('http_timeout_seconds'),**delivery)

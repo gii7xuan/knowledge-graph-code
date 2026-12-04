@@ -258,4 +258,18 @@ def repair_payload(original,plan,proposal):
     if plan['policy'].get('version') == 'targeted_review_repairs_v2':
         from .correction_context import compact_ontology
         compact_ontology(payload)
+    from .input_delivery import enabled as input_enabled, pack, evidence_view
+    if input_enabled(proposal):
+        # The server retains the full immutable original; the model sees only
+        # failed dimensions plus citation-role constraints needed to repair them.
+        checks={t['parts'][1] for t in plan['targets'] if len(t['parts'])>1 and t['parts'][0]=='dimensions'}
+        keys={t['parts'][0] for t in plan['targets'] if t['parts'] and t['parts'][0]!='dimensions'}
+        keys.update({'evidence_assessments','primary_evidence_ids','counterevidence_reviewed_ids'})
+        selected={k:deepcopy(original[k]) for k in keys if k in original}
+        if checks:selected['dimensions']={k:deepcopy(v) for k,v in (original.get('dimensions') or {}).items() if k in checks}
+        payload['original_response']=selected
+        payload['locked_check_statuses']={k:v.get('status') for k,v in (original.get('dimensions') or {}).items() if isinstance(v,dict)}
+        payload['repair_context_scope']='Only listed failed paths may be returned; all omitted original fields stay locked on the server.'
+        payload['evidence']=[evidence_view(e) for e in payload['evidence']]
+        return pack(payload)
     return payload

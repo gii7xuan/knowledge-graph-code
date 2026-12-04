@@ -21,9 +21,17 @@ class ScopedJobRepository(ReviewRepository):
                 "AND c.run_id IN ("+marks+"))) OR "
                 "(j.job_type='audit' AND json_extract(j.payload_json,'$.run_id') IN ("+marks+") "
                 "AND NOT EXISTS (SELECT 1 FROM json_each(j.payload_json,'$.candidate_ids') i LEFT JOIN candidates c "
-                "ON c.candidate_id=i.value WHERE c.candidate_id IS NULL OR c.run_id NOT IN ("+marks+"))))"+
+                "ON c.candidate_id=i.value WHERE c.candidate_id IS NULL OR c.run_id NOT IN ("+marks+"))) OR "
+                "(j.job_type='ontology_extension' AND EXISTS (SELECT 1 FROM ontology_extension_subscriptions s "
+                "JOIN candidates c ON c.candidate_id=s.candidate_id WHERE "
+                "s.extension_id=json_extract(j.payload_json,'$.extension_id') AND s.status='active' "
+                "AND c.current_revision=s.revision AND c.pending_extension_id=s.extension_id AND c.run_id IN ("+marks+")) "
+                "AND NOT EXISTS (SELECT 1 FROM ontology_extension_subscriptions s LEFT JOIN candidates c "
+                "ON c.candidate_id=s.candidate_id WHERE s.extension_id=json_extract(j.payload_json,'$.extension_id') "
+                "AND s.status='active' AND (c.candidate_id IS NULL OR c.run_id NOT IN ("+marks+")))))"+
                 (' AND j.job_id=?' if job_id else '')+" ORDER BY j.created_at LIMIT 10",
-                (utc_now(),*kinds,*self.allowed_run_ids,*self.allowed_run_ids,*self.allowed_run_ids,*([job_id] if job_id else [])))]
+                (utc_now(),*kinds,*self.allowed_run_ids,*self.allowed_run_ids,*self.allowed_run_ids,
+                 *self.allowed_run_ids,*self.allowed_run_ids,*([job_id] if job_id else [])))]
         for identity in ids:
             claimed=super().claim_job(owner,lease_seconds=lease_seconds,job_types=kinds,job_id=identity)
             if claimed:return claimed

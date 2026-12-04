@@ -70,13 +70,19 @@ def versions_for(config):
             raise ValueError('unsupported validator prompt override')
         import hashlib
         prompt_version, prompt_hash = PROMPT_VERSION, hashlib.sha256(prompt().encode()).hexdigest()
+    from .input_delivery import policy_for as input_policy_for
+    input_policy=input_policy_for(config)
+    from .constraint_repair import policy_for as repair_policy_for
+    repair_policy=repair_policy_for(config)
     return {'response_contract_version':contract.CONTRACT_VERSION,'response_contract_hash':sha256_json(contract.RESPONSE_SCHEMA),
             'prompt_version':prompt_version,'prompt_hash':prompt_hash,
             **({'evidence_bundle_version':'evidence_bundle_v3'} if contract.CONTRACT_VERSION in {'validator_response_v5','validator_response_v5_1','validator_response_v5_2','validator_response_v6','validator_response_v6_1','validator_response_v6_2','validator_response_v6_3','validator_response_v7','validator_response_v8'} else {}),
             **({'summary_policy_version':contract.SUMMARY_POLICY_VERSION,'summary_policy_hash':sha256_json(contract.SUMMARY_POLICY)}
                if hasattr(contract,'SUMMARY_POLICY') else {}),
             **({'output_delivery_version':contract.OUTPUT_DELIVERY_VERSION,'output_delivery_hash':sha256_json(contract.OUTPUT_DELIVERY_POLICY)}
-               if hasattr(contract,'OUTPUT_DELIVERY_POLICY') else {}),**correction,**ontology,**mapping,**fields}
+               if hasattr(contract,'OUTPUT_DELIVERY_POLICY') else {}),**correction,**ontology,**mapping,**fields,
+            **({'review_input_policy':input_policy,'review_input_policy_hash':sha256_json(input_policy)} if input_policy else {}),
+            **({'constraint_repair_policy':repair_policy,'constraint_repair_policy_hash':sha256_json(repair_policy)} if repair_policy else {})}
 
 
 def prompt_for(proposal):
@@ -84,6 +90,8 @@ def prompt_for(proposal):
     from pathlib import Path
     import hashlib
     contract = contract_for(proposal.get('response_contract_version'))
+    from .input_delivery import enabled as input_enabled
+    input_enabled(proposal)
     if 'review_scope_policy' in proposal:
         from .scope_policy import validate_policy
         validate_policy(proposal['review_scope_policy'])

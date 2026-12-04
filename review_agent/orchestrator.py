@@ -342,6 +342,8 @@ class ReviewOrchestrator:
         gaps: Dict[str, Any] = {"need_more_evidence": False}
         from .agent_state import AgentState
         from .issue_ledger import IssueLedger
+        if context.get('review_input_policy'):
+            context['resolution_snapshots_enabled']=True
         lifecycle = AgentState(candidate=dict(candidate), context=context, audit_id=audit_id)
         ledger = IssueLedger(lifecycle)
         ledger.inherit(self.repository)
@@ -474,6 +476,17 @@ class ReviewOrchestrator:
                 gaps["stop_reason"] = "evidence_budget_no_change"
                 self.repository.update_round_gaps(audit_id, round_id, gaps)
                 break
+            from .input_delivery import enabled as input_enabled
+            if input_enabled(proposal):
+                from .failed_check_followup import run as followup
+                lifecycle.context=context
+                results=followup(self,lifecycle,proposal,last_votes,next_bundle,budget,budget_config)
+                context=lifecycle.context
+                if results:
+                    bundle=next_bundle
+                gaps['stop_reason']='focused_failed_checks_only'
+                self.repository.update_round_gaps(audit_id,round_id,gaps)
+                break
             bundle = next_bundle
             self.repository.update_round_gaps(audit_id, round_id, gaps)
 
@@ -489,7 +502,8 @@ class ReviewOrchestrator:
         gaps = dict(gaps)
         if candidate.get("contract_version") == "extraction_candidate_v4" and candidate.get("fact_key_state") != "canonical":
             gaps["identity_unresolved"] = True
-        rounds = self.repository.get_audit(candidate_id, audit_id)["rounds"]
+        audit_record = self.repository.get_audit(candidate_id, audit_id)
+        rounds = audit_record["rounds"]
         selected = next((p for p in rounds if p["round_id"] == final_round), None)
         from .resolution_state import from_context,apply_consensus
         snapshot=from_context(selected,last_votes,self.committee,context) if selected else None
@@ -519,6 +533,27 @@ class ReviewOrchestrator:
             'not_independently_reviewed')
         context.update(review_completion_status=completion,independent_review_completed=independently_reviewed)
         self.repository.update_audit_context(audit_id,{'review_completion_status':completion,'independent_review_completed':independently_reviewed})
+        constraint_repair = None
+        if selected and selected.get('constraint_repair_policy') and not context.get('pending_extension_id'):
+            from .constraint_repair import plan, submit
+            constraint_repair = plan(self.ontology_guard,candidate,selected,last_votes,consensus,gaps,
+                context.get('issue_history',[]))
+            if constraint_repair['status']=='proposed' and context.get('mode')=='active':
+                from .agent_state import AgentStopped
+                from .repository import ConflictError
+                context.setdefault('execution_row_version',audit_record['context']['started_row_version'])
+                try:
+                    extension=submit(self.repository,candidate,selected,constraint_repair,
+                        context['execution_row_version'])
+                except AgentStopped:
+                    constraint_repair.update(status='blocked',reason='extension_case_budget_exhausted')
+                except ConflictError:
+                    constraint_repair.update(status='superseded',reason='candidate_changed_before_subscription')
+                else:
+                    context.update(pending_extension_id=extension['task']['extension_id'],
+                        workflow_state=extension['workflow_state'],execution_row_version=extension['row_version'])
+                    constraint_repair.update(status='submitted',extension_id=extension['task']['extension_id'])
+                self.repository.update_audit_context(audit_id,context)
         features = TripleFeatureExtractor().extract_v3(
             candidate, guard, bundle, last_votes, consensus,
             round_count=final_round,
@@ -559,6 +594,11 @@ class ReviewOrchestrator:
                 'calibrator_artifact_sha256':getattr(self.calibrator,'artifact_sha256',None),
                 'parent_audit_id':candidate.get('parent_audit_id'),'parent_revision':candidate.get('parent_revision'),
                 'auto_revised':candidate.get('revision_source')=='auto_revise',**route}
+        if constraint_repair and constraint_repair['status']=='submitted':
+            route={'decision':'manual_review','reason_codes':sorted(set(route.get('reason_codes',[])) |
+                {'CONSTRAINT_REPAIR_REVIEW_REQUIRED'})}
+            if tiered_signals is not None:
+                tiered_signals.update(route)
         routing = dict(self.config.get("routing") or {})
         route_disabled = (
             route["decision"] == "auto_accept" and not routing.get("auto_accept_enabled", False)
@@ -637,6 +677,8 @@ class ReviewOrchestrator:
             **({'scope_policy_decision':scope_decision} if scope_decision else {}),
         }
         admission = None
+        if constraint_repair:
+            result['constraint_repair']={k:v for k,v in constraint_repair.items() if k!='lookup'}
         if tiered:
             result.update(tiered_signals)
             result['review_axes'] = consensus.get('review_axes') or {}

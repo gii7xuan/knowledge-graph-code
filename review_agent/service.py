@@ -465,7 +465,10 @@ class ReviewService:
             reason = vote.get('concise_reason') or vote.get('rationale') or vote.get('explanation') or next((i.get('message') or i.get('note') for i in vote.get('issues', []) if isinstance(i, dict)), '')
             normalized.append({**vote, 'display_name': vote.get('display_name') or vote.get('model_id') or vote.get('voter_id'), 'family': vote.get('family') or vote.get('model_family'), 'verdict': {'valid': 'accept', 'invalid': 'reject', 'uncertain': 'abstain'}.get(vote.get('admission_recommendation') or vote.get('verdict'), vote.get('admission_recommendation') or vote.get('verdict') or 'abstain'), 'summary_reason': re.sub(r'\s+', ' ', str(reason))[:90], 'tokens': vote.get('tokens') if vote.get('tokens') is not None else (vote.get('usage') or {}).get('total_tokens', (vote.get('input_tokens') or 0) + (vote.get('output_tokens') or 0)), 'axes': vote.get('axes') or vote.get('review_axes') or {}})
         from .review_axes import display_axes
-        return {**audit, 'committee_votes': normalized, 'escalation_reasons': current.get('escalation_reasons') or decision.get('escalation_reasons') or audit.get('context', {}).get('unresolved_issues') or [], 'axes': display_axes(decision) if selected else current.get('review_axes', {}), 'evidence_bundle': current.get('evidence_bundle', {}), 'authoritative_selection': selected is not None}
+        selection = {'audit_id':audit.get('audit_id'),'revision':audit.get('revision'),
+            'selected_round_id':current.get('round_id'),'selected_proposal_digest':current.get('proposal_digest'),
+            'selected_evidence_hash':(current.get('evidence_bundle') or {}).get('evidence_hash')}
+        return {**audit, 'selection':selection, 'committee_votes': normalized, 'escalation_reasons': current.get('escalation_reasons') or decision.get('escalation_reasons') or audit.get('context', {}).get('unresolved_issues') or [], 'axes': display_axes(decision) if selected else current.get('review_axes', {}), 'evidence_bundle': current.get('evidence_bundle', {}), 'authoritative_selection': selected is not None}
 
     def decide(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
         request = {**dict(payload), "reviewer": self.config.get("local_operator", "local_operator")}

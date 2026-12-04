@@ -1,17 +1,46 @@
 {
   "schema_version": "review_config_v1",
-  "extraction": {"chunk_size":350,"chunk_overlap":80},
+  "extraction": {
+    "chunk_size": 350,
+    "chunk_overlap": 80
+  },
   "mode": "active",
   "validator_contract_version": "validator_response_v8",
   "validator_prompt_version": "triple_validator_v8_compact_v7",
-  "request_pool": {"enabled":true,"max_workers":6,"max_requests_per_worker":128},
-  "response_correction": {"max_corrections_per_seat":1,"max_calls_per_candidate_version":3,"max_input_bytes":16000,"max_output_tokens":1536,"max_reserved_tokens_per_candidate_version":54000,"timeout_seconds":60,"max_initial_attempts_per_seat":2},
+  "request_pool": {
+    "enabled": true,
+    "max_workers": 6,
+    "max_requests_per_worker": 128
+  },
+  "response_correction": {
+    "max_corrections_per_seat": 1,
+    "max_calls_per_candidate_version": 3,
+    "max_input_bytes": 16000,
+    "max_output_tokens": 1536,
+    "max_reserved_tokens_per_candidate_version": 54000,
+    "timeout_seconds": 60,
+    "max_initial_attempts_per_seat": 2
+  },
   "ontology_context_version": "review_ontology_context_v2",
-  "ontology_context": {"top_k_properties":3,"max_properties":10,"max_classes":24,"max_chars":20000},
-  "mapping_preflight": {"enabled":true},
-  "dispute_review": {"enabled":true,"scope_review":true},
-  "semantic_clarification": {"enabled":true},
-  "output_structure": {"capabilities_path":"config/review_output_capabilities.json"},
+  "ontology_context": {
+    "top_k_properties": 3,
+    "max_properties": 10,
+    "max_classes": 24,
+    "max_chars": 20000
+  },
+  "mapping_preflight": {
+    "enabled": true
+  },
+  "dispute_review": {
+    "enabled": true,
+    "scope_review": true
+  },
+  "semantic_clarification": {
+    "enabled": true
+  },
+  "output_structure": {
+    "capabilities_path": "config/review_output_capabilities.json"
+  },
   "scope_policy": {
     "version": "knowledge_scope_v2",
     "task_goal": "收录可复用的一般领域知识与保留完整条件的知识；局部约定、推导步骤和教学示例保留来源记录，不进入主图。",
@@ -61,23 +90,120 @@
     "max_output_tokens": 1024,
     "max_invalid_steps": 2,
     "max_repeated_actions": 2,
-    "allowed_tools": ["inspect_context", "search_evidence", "inspect_ontology", "lookup_review_memory", "run_validation", "recover_validation", "propose_revision", "review_revision", "apply_reviewed_revision", "request_ontology_extension", "get_ontology_extension_status", "finish_review"],
+    "allowed_tools": [
+      "inspect_context",
+      "search_evidence",
+      "inspect_ontology",
+      "lookup_review_memory",
+      "run_validation",
+      "recover_validation",
+      "propose_revision",
+      "review_revision",
+      "apply_reviewed_revision",
+      "request_ontology_extension",
+      "get_ontology_extension_status",
+      "finish_review"
+    ],
     "model_env": "KG_PLANNER_MODEL",
     "api_key_env": "KG_PLANNER_API_KEY",
     "base_url_env": "KG_PLANNER_BASE_URL"
   },
-  "ontology_extension": {"enabled": true, "strategy": "llm_react", "auto_publish_enabled": false, "require_reasoner": false,
-    "budget": {"max_planner_steps": 14, "max_tool_calls": 18, "max_validation_rounds": 2, "max_llm_calls_per_candidate": 40, "total_timeout_seconds": 360}},
-  "case_budget": {"llm_calls": 96, "tokens": 240000, "tool_calls": 64, "extension_requests": 1, "rebinds": 2},
+  "ontology_extension": {
+    "enabled": true,
+    "constraint_repair": {"enabled": true},
+    "strategy": "llm_react",
+    "auto_publish_enabled": false,
+    "require_reasoner": false,
+    "budget": {
+      "max_planner_steps": 14,
+      "max_tool_calls": 18,
+      "max_validation_rounds": 2,
+      "max_llm_calls_per_candidate": 40,
+      "total_timeout_seconds": 360
+    }
+  },
+  "case_budget": {
+    "llm_calls": 96,
+    "tokens": 240000,
+    "tool_calls": 64,
+    "extension_requests": 1,
+    "rebinds": 2
+  },
   "validators": [
-    {"id": "judge_a", "model_env": "KG_JUDGE_A_MODEL", "family_env": "KG_JUDGE_A_FAMILY", "api_key_env": "KG_JUDGE_A_API_KEY", "base_url_env": "KG_JUDGE_A_BASE_URL", "stream_responses": true},
-    {"id": "judge_b", "model_env": "KG_JUDGE_B_MODEL", "family_env": "KG_JUDGE_B_FAMILY", "api_key_env": "KG_JUDGE_B_API_KEY", "base_url_env": "KG_JUDGE_B_BASE_URL"},
-    {"id": "judge_c", "model_env": "KG_JUDGE_C_MODEL", "family_env": "KG_JUDGE_C_FAMILY", "api_key_env": "KG_JUDGE_C_API_KEY", "base_url_env": "KG_JUDGE_C_BASE_URL"}
+    {
+      "id": "judge_a",
+      "model_env": "KG_JUDGE_A_MODEL",
+      "family_env": "KG_JUDGE_A_FAMILY",
+      "api_key_env": "KG_JUDGE_A_API_KEY",
+      "base_url_env": "KG_JUDGE_A_BASE_URL",
+      "stream_responses": true
+    },
+    {
+      "id": "judge_b",
+      "model_env": "KG_JUDGE_B_MODEL",
+      "family_env": "KG_JUDGE_B_FAMILY",
+      "api_key_env": "KG_JUDGE_B_API_KEY",
+      "base_url_env": "KG_JUDGE_B_BASE_URL"
+    },
+    {
+      "id": "judge_c",
+      "model_env": "KG_JUDGE_C_MODEL",
+      "family_env": "KG_JUDGE_C_FAMILY",
+      "api_key_env": "KG_JUDGE_C_API_KEY",
+      "base_url_env": "KG_JUDGE_C_BASE_URL"
+    }
   ],
-  "consensus": {"version": "committee_qwen_gemma_deepseek_v2", "committee_size": 3, "required_votes": 2, "minimum_distinct_families": 2, "weighted_quorum_enabled": false, "max_rounds": 2},
-  "budget": {"max_planner_steps": 6, "max_validation_rounds": 2, "max_tool_calls": 8, "max_llm_calls_per_candidate": 24, "max_total_tokens": 64000, "max_evidence_items": 12, "max_evidence_chars": 12000, "per_call_timeout_seconds": 90, "total_timeout_seconds": 360, "max_retries_per_request": 1, "max_parallel_validators": 3, "max_parallel_candidates": 2},
-  "calibration": {"enabled": true, "feature_schema_version": "review_features_v3", "model_path": "confidence/calibrator.joblib", "policy_path": "confidence/risk_policy.json", "target_precision": 0.95, "min_policy_selected": 100},
-  "routing": {"auto_routing_enabled": true, "auto_accept_enabled": true, "auto_revise_enabled": true, "semantic_auto_reject_enabled": true, "allow_contradicted_reject_without_threshold": true, "cold_start_fallback_enabled": true, "max_auto_revisions": 1, "knowledge_value_min_score": 0.6, "knowledge_value_reject_max_score": 0.35, "random_audit_fraction": 0.05},
-  "memory": {"enabled": true, "max_positive_cases": 3, "max_negative_cases": 3, "snapshot_policy": "freeze_per_audit"},
-  "neo4j": {"auto_import_enabled": false, "require_current_decision": true}
+  "consensus": {
+    "version": "committee_qwen_gemma_deepseek_v2",
+    "committee_size": 3,
+    "required_votes": 2,
+    "minimum_distinct_families": 2,
+    "weighted_quorum_enabled": false,
+    "max_rounds": 2
+  },
+  "budget": {
+    "max_planner_steps": 6,
+    "max_validation_rounds": 2,
+    "max_tool_calls": 8,
+    "max_llm_calls_per_candidate": 24,
+    "max_total_tokens": 64000,
+    "max_evidence_items": 12,
+    "max_evidence_chars": 12000,
+    "per_call_timeout_seconds": 90,
+    "total_timeout_seconds": 360,
+    "max_retries_per_request": 1,
+    "max_parallel_validators": 3,
+    "max_parallel_candidates": 2
+  },
+  "calibration": {
+    "enabled": true,
+    "feature_schema_version": "review_features_v3",
+    "model_path": "confidence/calibrator.joblib",
+    "policy_path": "confidence/risk_policy.json",
+    "target_precision": 0.95,
+    "min_policy_selected": 100
+  },
+  "routing": {
+    "auto_routing_enabled": true,
+    "auto_accept_enabled": true,
+    "auto_revise_enabled": true,
+    "semantic_auto_reject_enabled": true,
+    "allow_contradicted_reject_without_threshold": true,
+    "cold_start_fallback_enabled": true,
+    "max_auto_revisions": 1,
+    "knowledge_value_min_score": 0.6,
+    "knowledge_value_reject_max_score": 0.35,
+    "random_audit_fraction": 0.05
+  },
+  "memory": {
+    "enabled": true,
+    "max_positive_cases": 3,
+    "max_negative_cases": 3,
+    "snapshot_policy": "freeze_per_audit"
+  },
+  "neo4j": {
+    "auto_import_enabled": false,
+    "require_current_decision": true
+  },
+  "review_input_delivery": "review_input_projection_v1"
 }

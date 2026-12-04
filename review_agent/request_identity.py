@@ -20,7 +20,7 @@ def semantic_request_key(task_type,voter,proposal,prompt_hash=None):
             proposal={**proposal,'prompt_version':PROMPT_VERSION,'prompt_hash':PROMPT_HASH}
             from .contracts import proposal_digest
             proposal['proposal_digest']=proposal_digest(proposal)
-        payload=validator_payload(proposal,voter)
+        payload=validator_payload(proposal,voter,semantic_identity=True)
         payload.pop('proposal_digest',None)
         if proposal.get('response_contract_version') in {'validator_response_v6_1','validator_response_v6_2','validator_response_v6_3','validator_response_v7','validator_response_v8'}:
             payload.pop('output_structure',None);payload.pop('output_template',None)

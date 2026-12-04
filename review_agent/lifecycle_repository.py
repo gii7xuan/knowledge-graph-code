@@ -74,6 +74,16 @@ class LifecycleRepository:
             return None
         identity=target_identity(proposed_changes)
         if identity is not None: gap_key=sha256_json([legacy_gap_key,identity])
+        if full_lookup.get('constraint_repair_key'):
+            from .constraint_repair import POLICY
+            repair_key=[triple.get('relation_id'),triple.get('head_type'),triple.get('tail_type')]
+            if (change_kind!='revise_constraint' or full_lookup['constraint_repair_key']!=repair_key
+                    or proposed_changes.get('term_id')!=repair_key[0]
+                    or full_lookup.get('constraint_repair_policy_hash')!=sha256_json(POLICY)
+                    or proposal.get('constraint_repair_policy')!=POLICY
+                    or proposal.get('constraint_repair_policy_hash')!=sha256_json(POLICY)):
+                raise ValidationError('constraint repair requires an exact frozen policy and relation/type binding')
+            gap_key=sha256_json(['constraint_repair_v1',base,repair_key,proposed_changes])
         if change_kind=='revise_definition' and full_lookup.get('shared_definition_target'):
             target=proposed_changes.get('term_id') or proposed_changes.get('target_id')
             if target!=full_lookup['shared_definition_target']:raise ValidationError('shared definition target differs from exact proposed term')
