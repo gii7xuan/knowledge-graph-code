@@ -59,18 +59,20 @@ def prompt_for(proposal):
 
 def input_budget_status(proposal, config):
     """A local dispatch budget, independent of evidence selection and timeouts."""
-    from .input_delivery import LEAN_POLICY
-    if proposal.get('review_input_policy')==LEAN_POLICY:
+    from .input_delivery import is_lean
+    input_policy=proposal.get('review_input_policy')
+    if is_lean(input_policy):
         size=sum(len(e['quote']) for e in proposal['evidence_bundle']['items'])
-        if size>3000 or config.get('max_focused_input_bytes') is None:
-            return {'policy':'evidence_quote_chars_v2','quote_chars':size,'limit_chars':3000,'exceeded':size>3000}
+        limit=input_policy['max_evidence_quote_chars']
+        if size>limit or config.get('max_focused_input_bytes') is None:
+            return {'policy':'evidence_quote_chars_v2','quote_chars':size,'limit_chars':limit,'exceeded':size>limit}
     limit=config.get('max_focused_input_bytes')
     if limit is not None:
         from . import focused_delivery as delivery
         payload=delivery.payload(proposal) if delivery.enabled(proposal) else {**proposal,'output_contract':schema_for(proposal)}
-        if proposal.get('review_input_policy')==LEAN_POLICY:
+        if is_lean(input_policy):
             from .input_delivery import project
-            payload=project(payload,LEAN_POLICY)
+            payload=project(payload,input_policy)
         prompt=delivery.PROMPT if delivery.enabled(proposal) else prompt_for(proposal)
         size=len(json.dumps(payload,ensure_ascii=False).encode('utf-8'))+len(prompt.encode('utf-8'))
         return {'policy':'focused_input_bytes_v1','serialized_input_bytes':size,'limit_bytes':int(limit),
@@ -162,9 +164,9 @@ def judge_once(voter,proposal,feedback=None):
         else:payload={**proposal,'output_contract':schema_for(proposal)};prompt=prompt_for(proposal)
         if feedback:
             payload['correction_feedback']=deepcopy(feedback)
-        from .input_delivery import LEAN_POLICY,project as project_input
-        if proposal.get('review_input_policy')==LEAN_POLICY:
-            payload=project_input(payload,LEAN_POLICY)
+        from .input_delivery import is_lean,project as project_input
+        if is_lean(proposal.get('review_input_policy')):
+            payload=project_input(payload,proposal['review_input_policy'])
         response=voter['client'].complete_json(payload,system_prompt=prompt,
             max_tokens=int((feedback or {}).get('max_output_tokens',voter.get('max_output_tokens',2048))),
             timeout_seconds=voter.get('http_timeout_seconds'),**kwargs)

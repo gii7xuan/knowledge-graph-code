@@ -292,9 +292,17 @@ def learn_feedback(config,repository,event):
     if event.get('new_revision') is not None:
         corrected=repository.get_revision(event['candidate_id'],event['new_revision'])['triple']
     bundle={'items':candidate.get('evidence_items') or [],'evidence_hash':None}
+    from .repository import NotFoundError
+    audit=None
     if event.get('audit_id'):
+        # An explicit binding must never silently switch to a different audit.
         audit=repository.get_audit(candidate['candidate_id'],event['audit_id'])
-        proposal=next((p for p in reversed(audit['rounds']) if p['candidate']['revision']==candidate['revision']),None)
+    elif hasattr(repository,'get_audit'):
+        try:audit=repository.get_audit(candidate['candidate_id'],revision=candidate['revision'])
+        except NotFoundError:pass
+    if audit:
+        proposal=next((p for p in reversed(audit.get('rounds') or [])
+            if sha256_json(p.get('candidate'))==sha256_json(candidate) and p.get('evidence_bundle')),None)
         if proposal:bundle=proposal['evidence_bundle']
     case=make_case(candidate,bundle,mapped,label_source='human_confirmed',annotation_id=event['event_id'],
         note=event.get('comment') or event.get('reason_code') or '',expected_revision=corrected,

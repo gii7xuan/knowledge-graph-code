@@ -16,7 +16,8 @@ class TieredIntegrationTests(unittest.TestCase):
         orchestrator.config['mode']=mode
         orchestrator.config['routing']={'auto_routing_enabled':True,'auto_accept_enabled':True,
             'auto_revise_enabled':True,'semantic_auto_reject_enabled':True,'cold_start_fallback_enabled':True,
-            'allow_contradicted_reject_without_threshold':True,'max_auto_revisions':1}
+            'allow_contradicted_reject_without_threshold':True,'max_auto_revisions':1,
+            'targeted_revision_before_scope_resolution':True}
         result=orchestrator.audit_candidate(c['candidate_id'],1,self.fixture.fixture.index)
         return c,result,orchestrator
 

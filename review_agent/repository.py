@@ -1336,12 +1336,17 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
             return row['audit_id'], _loads(row['context_json'], {}), bool(row['has_rounds'])
         return None, {}, False
 
-    def get_audit(self, candidate_id: str, audit_id: Optional[str] = None) -> Dict[str, Any]:
+    def get_audit(self, candidate_id: str, audit_id: Optional[str] = None, *, revision: Optional[int] = None) -> Dict[str, Any]:
         with self.connect() as connection:
             if audit_id:
                 audit = connection.execute(
                     "SELECT * FROM audit_runs WHERE audit_id=? AND candidate_id=?",
                     (audit_id, candidate_id),
+                ).fetchone()
+            elif revision is not None:
+                audit = connection.execute(
+                    "SELECT * FROM audit_runs WHERE candidate_id=? AND revision=? ORDER BY created_at DESC,rowid DESC LIMIT 1",
+                    (candidate_id, revision),
                 ).fetchone()
             else:
                 audit = connection.execute(

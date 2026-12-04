@@ -72,7 +72,8 @@ class LeanEvidenceTests(unittest.TestCase):
         self.assertTrue(all(set(e)=={'evidence_id','section','quote'} for e in wire['evidence']))
         self.assertEqual([e['quote'] for e in wire['evidence']],[e['quote'] for e in bundle['items']])
         self.assertEqual(payload,before)
-        with self.assertRaises(ValueError):project({'evidence':[{'evidence_id':'big','quote':'x'*3001}]},LEAN_POLICY)
+        self.assertEqual(unpack(project({'evidence':[{'evidence_id':'big','quote':'x'*4500}]},LEAN_POLICY))['evidence'][0]['quote'],'x'*4500)
+        with self.assertRaises(ValueError):project({'evidence':[{'evidence_id':'big','quote':'x'*4501}]},LEAN_POLICY)
 
     def test_only_explicit_semantic_evidence_insufficiency_requests_more_source(self):
         self.assertFalse(needs_more_source([{'response_status':'output_incomplete','requested_context':{'scope':'same_section'}}]))
@@ -93,6 +94,28 @@ class LeanEvidenceTests(unittest.TestCase):
         self.assertEqual(result['shared_expression'],expression)
         self.assertEqual([t['question'] for t in result['targets']],['source question','mapping question'])
         self.assertFalse(any('claim_id' in t or 'expression' in t for t in result['targets']))
+
+    def test_new_projection_preserves_ids_and_legacy_policy_remains_replayable(self):
+        from review_agent.input_delivery import (LEGACY_LEAN_POLICY,LEGACY_LEAN_VERSION,
+            LEAN_VERSION,policy_for as delivery_policy,enabled)
+        identity='object_property_'+('abcdef'*9)
+        payload={'evidence':[],'rows':[{'id':identity,'label':str(i)} for i in range(12)]}
+        wire=project(payload,LEAN_POLICY)
+        self.assertEqual(wire,payload)
+        legacy=project(payload,LEGACY_LEAN_POLICY)
+        self.assertIn('shared_values',legacy)
+        self.assertEqual(unpack(legacy),payload)
+        config={'validator_contract_version':'validator_response_v8','review_input_delivery':LEGACY_LEAN_VERSION}
+        self.assertEqual(delivery_policy(config),LEGACY_LEAN_POLICY)
+        self.assertEqual(delivery_policy({**config,'review_input_delivery':LEAN_VERSION}),LEAN_POLICY)
+        self.assertTrue(enabled({'review_input_policy':LEGACY_LEAN_POLICY,
+            'review_input_policy_hash':sha256_json(LEGACY_LEAN_POLICY)}))
+        with self.assertRaises(ValueError):project({'evidence':[{'evidence_id':'E','quote':'x'*3001}]},LEGACY_LEAN_POLICY)
+        from review_agent.dispute_review import input_budget_status
+        proposal={'review_input_policy':LEAN_POLICY,'evidence_bundle':{'items':[{'quote':'x'*4000}]}}
+        self.assertFalse(input_budget_status(proposal,{})['exceeded'])
+        proposal['review_input_policy']=LEGACY_LEAN_POLICY
+        self.assertTrue(input_budget_status(proposal,{})['exceeded'])
 
 
 class LeanOntologyTests(unittest.TestCase):

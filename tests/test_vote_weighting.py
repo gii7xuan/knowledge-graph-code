@@ -10,6 +10,29 @@ from tests import test_review_four_axes as fixtures
 
 
 class WeightPolicyTests(unittest.TestCase):
+    def test_explicit_operator_weights_are_frozen_and_do_not_fabricate_history(self):
+        from review_agent.vote_weighting import seat_factor,focused_weighting
+        policy=normalize_policy({'mode':'static','seat_weights':{'a':.40,'b':.45,'c':.15}})
+        committee=Committee(list('abc'),weighting_policy=policy)
+        factors={v:seat_factor(policy,v,.5,1) for v in 'abc'}
+        self.assertEqual(capped_weights(factors,.49),{'a':.40,'b':.45,'c':.15})
+        self.assertEqual(policy['reliability']['models'],{})
+        proposal={'committee_policy':committee_policy(committee),'committee_members':[
+            {'id':v,'model_id':v,'model_family':v} for v in 'abc'],
+            'dispute':{'check':'mapping'},'proposal_digest':'focused_fixture'}
+        result=focused_weighting([{'voter_id':v,'answer':'supports'} for v in 'abc'],proposal)
+        self.assertEqual(result['status'],'resolved_supports')
+        self.assertEqual({v:s['weight'] for v,s in result['weight_snapshot']['axes']['mapping']['seats'].items()},
+                         {'a':.40,'b':.45,'c':.15})
+        with self.assertRaises(ValueError):Committee(['a','b','unknown'],weighting_policy=policy)
+
+    def test_explicit_operator_weights_reject_invalid_mass_caps_and_equal_mode(self):
+        for weights in ({'a':.4,'b':.4,'c':.1},{'a':.7,'b':.2,'c':.1},
+                        {'a':.5,'b':.5},{'a':True,'b':.4,'c':.1}):
+            with self.subTest(weights=weights),self.assertRaises(ValueError):
+                normalize_policy({'mode':'static','seat_weights':weights})
+        with self.assertRaises(ValueError):normalize_policy({'mode':'equal','seat_weights':{'a':.4,'b':.45,'c':.15}})
+
     def test_invalid_modes_numbers_caps_and_history_are_rejected(self):
         invalid = [{'mode':'made_up'}, {'mode':'dynamic','max_seat_weight':.8},
                    {'mode':'dynamic','thresholds':dict.fromkeys(('source','expression','mapping','scope'),float('nan'))},
@@ -95,6 +118,18 @@ class WeightingIntegrationTests(unittest.TestCase):
         self.assertEqual(result['research_operation'],'accept')
         for axis in result['weight_snapshot']['axes'].values():
             self.assertTrue(all(abs(s['weight']-1/3)<1e-12 for s in axis['seats'].values()))
+
+    def test_explicit_seat_weights_reach_frozen_runtime_snapshots(self):
+        weights={'a':.40,'b':.45,'c':.15}
+        candidate,result,owner=self.fixture.run_case(version='validator_response_v8',model_mapping='matched',
+            weighting={'mode':'static','seat_weights':weights},assigned_mapping=True)
+        audit=owner.repository.get_audit(candidate['candidate_id'],result['audit_id'])
+        self.assertEqual(audit['rounds'][0]['committee_policy']['vote_weighting']['seat_weights'],weights)
+        self.assertEqual(result['research_operation'],'accept')
+        for axis in result['weight_snapshot']['axes'].values():
+            for voter,expected in weights.items():
+                self.assertAlmostEqual(axis['seats'][voter]['weight'],expected)
+                self.assertAlmostEqual(axis['seats'][voter]['effective_weight'],expected)
 
     def test_missing_or_duplicate_model_cannot_become_full_mass(self):
         _,result,owner,p,votes=self.run_case(missing=True)

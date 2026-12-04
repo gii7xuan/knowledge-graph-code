@@ -6,6 +6,9 @@ from .contracts import canonical_json, sha256_json
 
 
 def initialize_auto_review(c):
+    c.execute('''CREATE TABLE IF NOT EXISTS auto_revision_task_history(
+        task_id TEXT NOT NULL,parent_audit_id TEXT NOT NULL,record_json TEXT NOT NULL,
+        archived_epoch REAL NOT NULL,PRIMARY KEY(task_id,parent_audit_id))''')
     c.execute('''CREATE TABLE IF NOT EXISTS shadow_audit_observations(
         audit_id TEXT PRIMARY KEY REFERENCES audit_runs(audit_id), candidate_id TEXT NOT NULL,
         revision INTEGER NOT NULL, result_json TEXT NOT NULL, created_at TEXT NOT NULL)''')
@@ -57,8 +60,18 @@ class AutoReviewRepository:
             baseline_row_version,parent_audit_id,status,payload_json,updated_epoch) VALUES(?,?,?,?,?,'auto_revision_pending',?,?)''',
                   (task_id, candidate_id, revision, baseline_row_version, audit_id, canonical_json(payload), time.time()))
         task = c.execute('SELECT * FROM auto_revision_tasks WHERE task_id=?', (task_id,)).fetchone()
+        if (task['parent_audit_id']!=audit_id and task['applied_revision'] is None
+                and task['status'] in {'failed_escalated','aborted_human_modified','superseded_by_newer_audit'}):
+            # A newly committed audit may retry a failed revision. Keep the old
+            # attempt and its costs; never renew an active or applied task.
+            c.execute('INSERT OR IGNORE INTO auto_revision_task_history VALUES(?,?,?,?)',
+                (task_id,task['parent_audit_id'],canonical_json(dict(task)),time.time()))
+            c.execute("UPDATE auto_revision_tasks SET baseline_row_version=?,parent_audit_id=?,status='auto_revision_pending',"
+                "payload_json=?,draft_id=NULL,draft_hash=NULL,applied_revision=NULL,recheck_task_id=NULL,result_json='{}',attempts=0,updated_epoch=? WHERE task_id=?",
+                (baseline_row_version,audit_id,canonical_json(payload),time.time(),task_id))
+            task=c.execute('SELECT * FROM auto_revision_tasks WHERE task_id=?',(task_id,)).fetchone()
         if task['status'] == 'auto_revision_pending' and task['parent_audit_id'] == audit_id:
-            self.enqueue_job_in_transaction(c, 'auto_revise', {'task_id': task_id, 'mode': 'active'})
+            self.enqueue_job_in_transaction(c, 'auto_revise', {'task_id': task_id, 'mode': 'active','parent_audit_id':audit_id})
         return task_id
 
     def auto_revision_task(self, task_id):
@@ -98,8 +111,13 @@ class AutoReviewRepository:
             task=c.execute('SELECT * FROM auto_revision_tasks WHERE task_id=?',(task_id,)).fetchone()
             return self._reconcile_auto_revision_application(c,task) if task else None
 
-    def update_auto_revision_task(self, task_id, status, *, draft_id=None, draft_hash=None, result=None):
+    def update_auto_revision_task(self, task_id, status, *, draft_id=None, draft_hash=None, result=None,parent_audit_id=None):
         with self.transaction(immediate=True) as c:
+            if parent_audit_id is not None:
+                parent=c.execute('SELECT parent_audit_id FROM auto_revision_tasks WHERE task_id=?',(task_id,)).fetchone()
+                if not parent or parent[0]!=parent_audit_id:
+                    from .repository import ConflictError
+                    raise ConflictError('automatic revision task was superseded by a newer audit')
             c.execute("""UPDATE auto_revision_tasks SET status=?,draft_id=COALESCE(?,draft_id),
                 draft_hash=COALESCE(?,draft_hash),result_json=?,updated_epoch=? WHERE task_id=? AND status NOT IN
                 ('applied','failed_escalated','superseded_by_newer_audit','aborted_human_modified')""",

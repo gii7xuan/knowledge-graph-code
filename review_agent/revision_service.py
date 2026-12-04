@@ -367,8 +367,10 @@ class RevisionService:
         return result
 
     def apply(self, draft_id, draft_hash, *, trigger_source=None, parent_audit_id=None, parent_task_id=None,
-              auto_revision_count=None):
+              auto_revision_count=None, skip_approval_check=False):
         from .repository import ConflictError
+        if skip_approval_check and trigger_source!='auto_revise':
+            raise ConflictError('direct application is restricted to a frozen automatic recheck task')
         with self.repository.transaction(immediate=True) as c:
             row=c.execute('SELECT * FROM revision_drafts WHERE draft_id=?',(draft_id,)).fetchone()
             if row and row['status']=='applied' and row['draft_hash']==draft_hash:
@@ -376,18 +378,26 @@ class RevisionService:
                 if receipt:
                     if parent_task_id and receipt.get('parent_task_id')!=parent_task_id:
                         raise ConflictError('application receipt belongs to a different parent task')
+                    if parent_audit_id and receipt.get('parent_audit_id') not in {None,parent_audit_id}:
+                        raise ConflictError('application receipt belongs to a different parent audit')
                     return {**receipt,'idempotent':True}
-            if not row or row['status']!='approved' or row['draft_hash']!=draft_hash:
+            allowed={'proposed','approved'} if skip_approval_check else {'approved'}
+            if not row or row['status'] not in allowed or row['draft_hash']!=draft_hash:
                 raise ConflictError('only the exact independently approved draft can be applied')
             draft=json.loads(row['draft_json']); result=json.loads(row['result_json'])
             if draft.get('operation')=='split_child': raise ConflictError('split children must be applied together through their exact split group')
             original={k:v for k,v in draft.items() if k!='draft_hash'}
-            if sha256_json(original)!=draft_hash or result.get('evidence_hash')!=draft['evidence_bundle']['evidence_hash']:
+            if sha256_json(original)!=draft_hash:
                 raise ConflictError('draft/evidence hash changed')
-            proposal={**draft,'committee_members':result['committee_members'],'committee_policy':result['committee_policy']}
-            proposal['proposal_digest']=sha256_json(proposal)
-            if result.get('draft_hash')!=draft_hash or result.get('proposal_digest')!=proposal['proposal_digest'] or not revision_consensus(result['votes'],proposal)['approved']:
-                raise ConflictError('revision approval is not bound to the exact draft and frozen committee')
+            review_digest=None
+            if not skip_approval_check:
+                if result.get('evidence_hash')!=draft['evidence_bundle']['evidence_hash']:
+                    raise ConflictError('draft/evidence hash changed')
+                proposal={**draft,'committee_members':result['committee_members'],'committee_policy':result['committee_policy']}
+                proposal['proposal_digest']=sha256_json(proposal)
+                if result.get('draft_hash')!=draft_hash or result.get('proposal_digest')!=proposal['proposal_digest'] or not revision_consensus(result['votes'],proposal)['approved']:
+                    raise ConflictError('revision approval is not bound to the exact draft and frozen committee')
+                review_digest=proposal['proposal_digest']
             current=c.execute('SELECT * FROM candidates WHERE candidate_id=?',(draft['candidate_id'],)).fetchone()
             if current['current_revision']!=draft['base_revision'] or current['row_version']!=draft['expected_row_version']:
                 raise ConflictError('revision draft baseline is stale')
@@ -399,8 +409,19 @@ class RevisionService:
                         or task['status'] not in {'auto_revision_approving','auto_revision_ready_to_apply'}):
                     raise ConflictError('automatic revision requires its exact current parent task')
                 prior=self.repository.get_revision(draft['candidate_id'],draft['base_revision'])
+                frozen=json.loads(task['payload_json'])
+                if skip_approval_check:
+                    if (task['status']!='auto_revision_ready_to_apply' or task['draft_id']!=draft_id or task['draft_hash']!=draft_hash
+                            or frozen['context']['admission_policy'].get('direct_apply_auto_revision') is not True
+                            or draft.get('source_audit_id')!=parent_audit_id):
+                        raise ConflictError('direct recheck is not authorized for this exact frozen task and draft')
+                    parent=c.execute('SELECT mode,status FROM audit_runs WHERE audit_id=?',(parent_audit_id,)).fetchone()
+                    decision=self.repository.latest_decision(draft['candidate_id'])
+                    if (not parent or parent['mode']!='active' or parent['status']!='completed'
+                            or not decision or decision.get('audit_id')!=parent_audit_id or decision.get('decision')!='auto_revise'):
+                        raise ConflictError('automatic revision parent decision is no longer current')
                 next_count=int(prior.get('auto_revision_count',0))+1
-                maximum=int(json.loads(task['payload_json'])['context']['admission_policy'].get('max_auto_revisions',1))
+                maximum=int(frozen['context']['admission_policy'].get('max_auto_revisions',1))
                 if next_count>maximum:
                     raise ConflictError('automatic revision limit reached')
                 metadata={'revision_source':'auto_revise','parent_revision':draft['base_revision'],
@@ -408,8 +429,10 @@ class RevisionService:
                           'auto_revision_count':next_count,'revision_diff':draft['changes']}
             candidate=self.repository.revise_candidate(draft['candidate_id'],draft['expected_row_version'],
                 {'triple':draft['changes']},_connection=c,_revision_provenance={'draft_id':draft_id,'draft_hash':draft_hash,
-                    'review_proposal_digest':proposal['proposal_digest'],'field_evidence':draft['field_evidence'],
-                    'verification_scope':draft['verification_scope'],'change_analysis':draft.get('change_analysis')},
+                    'review_proposal_digest':review_digest,'field_evidence':draft['field_evidence'],
+                    'verification_scope':draft['verification_scope'],'change_analysis':draft.get('change_analysis'),
+                    **({'application_policy':'direct_auto_recheck_v1','draft_approval_skipped':True,
+                        'independent_recheck_required':True} if skip_approval_check else {})},
                     _auto_revision_metadata=metadata)
             from .contracts import canonical_triple
             if revision_expression(candidate)!=revision_expression(draft['after']):
@@ -421,8 +444,9 @@ class RevisionService:
                     'recheck_baseline_row_version':candidate['row_version'],
                     'parent_task_id':parent_task_id,'parent_audit_id':parent_audit_id} if metadata else {})})
             receipt={'status':'revision_applied','draft_id':draft_id,'new_revision':candidate['revision'],
-                'reaudit_job_id':job_id,'parent_task_id':parent_task_id,
+                'reaudit_job_id':job_id,'parent_task_id':parent_task_id,'parent_audit_id':parent_audit_id,
                 'old_votes_reusable':False,'new_version_requires_independent_review':True}
+            if skip_approval_check:receipt.update(application_policy='direct_auto_recheck_v1',admission_granted=False)
             result['application_result']=receipt
             c.execute('UPDATE revision_drafts SET result_json=? WHERE draft_id=?',(canonical_json(result),draft_id))
             if metadata:

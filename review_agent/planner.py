@@ -47,7 +47,11 @@ class LLMPlanner:
         for _ in range(self.max_retries + 1):
             if budget.remaining_calls() <= reserve_validation_calls or not budget.reserve_calls(1):
                 break
-            payload = state.planner_input(budget, tools)
+            try:
+                payload = state.planner_input(budget, tools)
+            except Exception:
+                budget.refund_calls(1)  # No provider request has been prepared.
+                raise
             if feedback:
                 payload["correction_feedback"] = feedback
                 payload['output_instruction']='仅返回一个简短 JSON 工具动作；不要输出分析过程、说明段落或 Markdown。'
@@ -57,7 +61,11 @@ class LLMPlanner:
                     'model_id': self.client.model_id, 'model_family': self.client.model_family,
                     'max_output_tokens': self.max_output_tokens, 'request_channel': 'planner'}
                 voter['case_ids']=list(getattr(budget,'case_ids',[]))
-                proposal = proposal_for(state, payload, tools, system_prompt=self.system_prompt,voter=voter)
+                try:
+                    proposal = proposal_for(state, payload, tools, system_prompt=self.system_prompt,voter=voter)
+                except Exception:
+                    budget.refund_calls(1)  # Local contract construction, not a paid/unknown request.
+                    raise
                 if on_request:on_request(payload, attempts, request_proposal=proposal)
                 wait = min(float(budget.config.get('planner_timeout_seconds',
                     budget.config.get('per_call_timeout_seconds', 45))), budget.remaining_seconds())

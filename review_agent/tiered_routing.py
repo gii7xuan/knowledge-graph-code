@@ -221,6 +221,14 @@ def compute_proposed_route(*, guard, evidence, consensus, probability, gaps=None
             blockers.append('CALIBRATOR_POLICY_MISMATCH')
     blockers.extend(routing_global_blockers(guard,evidence,c,axes,gaps))
     if blockers:
+        # Repairing an explicitly source-grounded expression is distinct from
+        # admitting it. Unresolved scope is checked again on the new revision.
+        if (set(blockers)=={'SCOPE_REVIEW'} and targets and p.get('targeted_revision_before_scope_resolution')
+                and p.get('auto_revise_enabled') and count<maximum
+                and c.get('core_source_support_result')=='supported'
+                and c.get('responded_votes',0)>=int(c.get('required_votes') or 3)
+                and c.get('distinct_family_count',0)>=int(c.get('minimum_distinct_families') or 3)):
+            return result('auto_revise',['SOURCE_GROUNDED_REPAIR_REQUIRES_SCOPE_RECHECK'])
         return result('manual_review', blockers)
     kv = knowledge_value_signal(knowledge_value, p)
     if scope.get('excluded') or axes.get('axes_definitive_reject') or kv['status'] == 'low':
@@ -231,7 +239,8 @@ def compute_proposed_route(*, guard, evidence, consensus, probability, gaps=None
     fallback = bool(p.get('cold_start_fallback_enabled') and status in {'ok', 'unavailable'})
     high, low = p.get('high_threshold'), p.get('low_threshold')
     admission_blocked = bool(axes.get('axes_admission_blocking'))
-    rule_high = (c.get('accept_review_completed') and c.get('conflict_level') == 'none'
+    soft_recheck=bool(count and p.get('recheck_soft_abstention_enabled'))
+    rule_high = (c.get('accept_review_completed') and c.get('conflict_level') in ({'none','soft'} if soft_recheck else {'none'})
                  and c.get('invalid_votes', 0) == 0 and guard.get('status') == 'pass'
                  and axes.get('ready_for_admission') and not targets)
     rule_low = bool(c.get('reject_review_completed') and not admission_blocked)

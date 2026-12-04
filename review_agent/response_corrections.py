@@ -13,6 +13,7 @@ PROMPT_HASH=hashlib.sha256(PROMPT.encode()).hexdigest()
 DEFAULT_LIMITS={'max_corrections_per_seat':1,'max_calls_per_candidate_version':3,'max_input_bytes':16000,
     'max_output_tokens':1536,'max_reserved_tokens_per_candidate_version':54000,'timeout_seconds':60,
     'max_initial_attempts_per_seat':2}
+MAX_LIMITS={**DEFAULT_LIMITS,'max_output_tokens':3072}
 
 
 def policy_for(config):
@@ -20,7 +21,7 @@ def policy_for(config):
     incoming=config.get('response_correction') or {}
     if set(incoming)-set(limits):raise ValueError('unknown response correction limit')
     for key,value in incoming.items():
-        if type(value) is not int or value<0 or value>DEFAULT_LIMITS[key]:raise ValueError('correction limits may only tighten defaults: '+key)
+        if type(value) is not int or value<0 or value>MAX_LIMITS[key]:raise ValueError('correction limit exceeds supported bounds: '+key)
         limits[key]=value
     policy={'version':POLICY_VERSION,'prompt_hash':PROMPT_HASH,'limits':limits,
         'mode':'field_patches_only','existing_judgments':'immutable','valid_evidence_and_counter_roles':'immutable',

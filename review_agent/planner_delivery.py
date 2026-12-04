@@ -22,7 +22,10 @@ COMPACT_SUFFIX='仅输出两个顶层键 choice_id 和 parameters。choice_id �
 
 def build(state,payload,tools):
     available=set(payload.get('available_tools',tools))&set(tools)
-    obligations=payload.get('required_obligations',[])
+    # Bootstrap obligations are tool names; scoped obligations are records.
+    # Both occur before the first ballot when the planner owns every step.
+    obligations=[o for o in [*payload.get('required_obligations',[]),
+                             *payload.get('resolution_obligations',[])] if isinstance(o,dict)]
     targets={o['target_issue'] for o in obligations}
     targets|={i['issue_id'] for i in payload.get('unresolved_issues',[]) if i.get('issue_id')}
     if not targets:targets={'candidate:'+state.candidate['candidate_id']}

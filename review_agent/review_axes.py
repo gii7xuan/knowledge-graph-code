@@ -87,7 +87,7 @@ def vote_axes(raw):
 def aggregate_axes(votes, proposal, consensus):
     if (proposal.get('admission_policy') or {}).get('tiered_routing'):
         return aggregate_tiered_axes(votes, proposal, consensus)
-    from .scope_policy import DEFAULT_POLICY, classification_decision
+    from .scope_policy import DEFAULT_POLICY, classification_decision, SCOPES
     all_seats = len(votes) == len(proposal['committee_members']) and consensus.get('diversity_ready', False)
     sources = {v['review_axes']['source']['status'] for v in votes}
     conflicts = bool(consensus.get('unresolved_counterevidence') or consensus.get('unresolved_support_conflict') or
@@ -164,7 +164,7 @@ def display_axes(decision):
 
 def aggregate_tiered_axes(votes, proposal, consensus):
     """Aggregate each axis using its action quorum, preserving every opposing vote."""
-    from .scope_policy import DEFAULT_POLICY, classification_decision
+    from .scope_policy import DEFAULT_POLICY, classification_decision, SCOPES
     committee = proposal.get('committee_policy') or {}
     required = int(committee.get('required_votes', consensus.get('required_votes', 3)))
     families = int(committee.get('minimum_distinct_families', consensus.get('minimum_distinct_families', 3)))
@@ -214,9 +214,10 @@ def aggregate_tiered_axes(votes, proposal, consensus):
     policy = proposal.get('review_scope_policy') or DEFAULT_POLICY
     include_votes, exclude_votes = [], []
     excluded_set = set(policy.get('excluded_scopes', []))
+    categories=SCOPES if policy.get('version')=='knowledge_scope_v1' else set(policy.get('categories',{}))
     for vote in votes:
         category = vote.get('knowledge_scope') or opinion(vote, 'scope').get('knowledge_scope')
-        if category in policy.get('categories', {}) and category != 'unresolved':
+        if category in categories and category != 'unresolved':
             (exclude_votes if category in excluded_set else include_votes).append((category, vote))
     def pick_category(pairs, prefer_conditional=False):
         from collections import Counter

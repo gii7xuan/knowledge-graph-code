@@ -39,6 +39,8 @@ def versions_for(config):
     if 'auto_routing_enabled' in (config.get('routing') or {}):
         from .tiered_routing import VERSION
         versions['routing_version']=VERSION
+        if (config.get('routing') or {}).get('direct_apply_auto_revision'):
+            versions['auto_revision_application_policy_version']='direct_auto_recheck_v1'
     versions['memory_policy_hash']=sha256_json({'scope_hash':scope_hash(resolve_scope(config)),
         'max_positive_cases':(config.get('memory') or {}).get('max_positive_cases',3),
         'max_negative_cases':(config.get('memory') or {}).get('max_negative_cases',3),
@@ -156,6 +158,8 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
     from .recovery_service import seed_service_pauses
     from .request_execution import service_key
     configured=_configured_validators(config)
+    from .reliability_store import freeze_batch_reliability
+    config=freeze_batch_reliability(repository,config,configured)
     seed_service_pauses(repository,configured)
     paused=[v['model_id'] for v in configured if repository.service_pause(service_key(v))]
     if paused:

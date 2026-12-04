@@ -56,6 +56,25 @@ class FrozenProjectionTests(unittest.TestCase):
         with patch.object(voter['client'],'complete_json',return_value=LLMResponse(bad)):
             self.assertEqual(_judge_validator_once(voter,self.p)['response_status'],'invalid_contract')
 
+    def test_empty_memory_is_omitted_and_instructions_are_sent_once(self):
+        from review_agent.experience import INSTRUCTION
+        empty={'positive':[],'negative':[],'annotated_experience':{'cases':[],'instruction':INSTRUCTION}}
+        self.p['review_memory']=empty
+        payload=validator_payload(self.p,self.f.voter)
+        self.assertNotIn('history_examples',payload)
+        self.assertNotIn('annotation_learning_instruction',payload)
+        memory=deepcopy(empty);memory['annotated_experience']['cases']=[{'case_id':'teacher'}]
+        self.p['review_memory']=memory;before=deepcopy(self.p)
+        payload=validator_payload(self.p,self.f.voter)
+        self.assertEqual(payload['annotation_learning_instruction'],INSTRUCTION)
+        self.assertNotIn('instruction',payload['history_examples']['cases']['annotated_experience'])
+        self.assertEqual(payload['history_examples']['cases']['annotated_experience']['cases'],[{'case_id':'teacher'}])
+        self.assertEqual(self.p,before)
+        self.p['review_memory']={**empty,'positive':[{'case_id':'legacy'}]}
+        payload=validator_payload(self.p,self.f.voter)
+        self.assertEqual(payload['history_examples']['cases'],{'positive':[{'case_id':'legacy'}]})
+        self.assertNotIn('annotation_learning_instruction',payload)
+
     def test_policy_is_frozen_and_old_wire_is_preserved(self):
         old=validator_payload(self.f.proposal,self.f.voter)
         self.assertNotIn('input_encoding',old)

@@ -31,9 +31,9 @@ def contract_for(version=None):
 def versions_for(config):
     contract=contract_for(config.get('validator_contract_version'))
     from .ontology_context import LEAN_VERSION as lean_ontology
-    from .input_delivery import LEAN_VERSION as lean_input
-    if config.get('ontology_context_version')==lean_ontology and config.get('review_input_delivery')!=lean_input:
-        raise ValueError('ontology context V3 requires its frozen V2 model projection')
+    from .input_delivery import LEAN_VERSION as lean_input, LEGACY_LEAN_VERSION
+    if config.get('ontology_context_version')==lean_ontology and config.get('review_input_delivery') not in {lean_input,LEGACY_LEAN_VERSION}:
+        raise ValueError('ontology context V3 requires its frozen V2 or V3 model projection')
     correction={}
     if getattr(contract,'TARGETED_REPAIRS',False):
         from .response_corrections import policy_for

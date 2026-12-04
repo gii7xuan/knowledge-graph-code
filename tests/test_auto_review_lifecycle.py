@@ -63,6 +63,23 @@ class AutoReviewLifecycleTests(unittest.TestCase):
         with self.repo.connect() as c:
             self.assertEqual(c.execute("SELECT COUNT(*) FROM jobs WHERE job_type='auto_revise'").fetchone()[0],1)
 
+    def test_new_authoritative_audit_can_retry_failed_task_and_preserves_old_attempt(self):
+        old=self.handoff()
+        self.repo.escalate_failed_revision_to_manual_review('cand_test',1,old['baseline_row_version'],old['task_id'],['AUTO_REVISE_UNRESOLVED'])
+        latest=self.handoff()
+        self.assertEqual(latest['task_id'],old['task_id'])
+        self.assertNotEqual(latest['parent_audit_id'],old['parent_audit_id'])
+        self.assertEqual(latest['status'],'auto_revision_pending')
+        with self.repo.connect() as c:
+            row=c.execute('SELECT record_json FROM auto_revision_task_history WHERE task_id=?',(old['task_id'],)).fetchone()
+        import json
+        self.assertEqual(json.loads(row[0])['status'],'failed_escalated')
+        from review_agent.auto_revision import execute_auto_revision
+        from review_agent.service import ReviewService
+        stale=execute_auto_revision(ReviewService(self.repo),{'task_id':old['task_id'],'parent_audit_id':old['parent_audit_id']})
+        self.assertEqual(stale['status'],'superseded_by_newer_audit')
+        self.assertEqual(self.repo.auto_revision_task(latest['task_id'])['status'],'auto_revision_pending')
+
     def test_failed_draft_is_visible_and_shadow_does_not_take_authority(self):
         task=self.handoff()
         self.start('shadow')

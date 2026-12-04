@@ -63,13 +63,17 @@ def recover_validation(runtime):
             cap=int(budget.config.get('validation_recovery_max_output_tokens',16384))
             current['max_output_tokens']=max(tokens,min(tokens*2,cap))
         voters.append(current)
-    if not budget.reserve_calls(len(voters)):
+    count=len(voters)
+    retries=min(max(0,int(budget.config.get('max_retries_per_request',1))),
+                max(0,(budget.remaining_calls()-count)//max(1,count)))
+    reserved=count*(1+retries)
+    if not budget.reserve_calls(reserved):
         return {'status':'budget_exhausted','error':'no remaining call budget for failed seats'}
     runtime.checkpoint('recovering_validation')
-    votes=judge_independently(voters,proposal,max_retries=0,
+    votes=judge_independently(voters,proposal,max_retries=retries,
         per_call_timeout_seconds=float(budget.config.get('per_call_timeout_seconds',45)),
         repository=runtime.repository,deadline_epoch=budget.deadline_epoch)
-    budget.refund_calls(len(voters)-sum(model_request_count(v) for v in votes))
+    budget.refund_calls(reserved-sum(model_request_count(v) for v in votes))
     merged={v['voter_id']:copy.deepcopy(v) for v in validation['votes']}
     for vote in votes:
         for attempt in vote.get('attempts') or [vote]: budget.tokens(attempt)

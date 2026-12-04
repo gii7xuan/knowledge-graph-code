@@ -20,6 +20,8 @@ class Committee:
         if self.weighting_policy is not None:
             from .vote_weighting import normalize_policy
             object.__setattr__(self, 'weighting_policy', normalize_policy(dict(self.weighting_policy), len(self.voter_ids)))
+            if self.weighting_policy and self.weighting_policy.get('seat_weights') and set(self.weighting_policy['seat_weights'])!=set(self.voter_ids):
+                raise ValueError('explicit seat weights differ from frozen committee voter IDs')
         if len(set(self.voter_ids)) != len(self.voter_ids):
             raise ValueError("committee voter ids must be unique")
         if self.required_votes < 1 or self.required_votes > len(self.voter_ids):

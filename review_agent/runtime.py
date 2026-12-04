@@ -202,6 +202,9 @@ class AgentRuntime:
             "review_memory": examples, "memory_bundle_hash": sha256_json(examples),
             "execution_deadline_epoch": self.budget.deadline_epoch}
         if experience:ctx['review_experience']=experience
+        if ctx.get('review_input_policy') and (self.orchestrator.config.get('dispute_review') or {}).get('resolution_snapshots'):
+            ctx.update(resolution_snapshots_enabled=True,
+                agent_resolution_policy={'max_attempts_per_issue':2,'max_semantic_revisions':0})
         if self.planner_config.get('compact_view'):
             ctx['planner_compact_view']=True
         if self.planner_config.get('delivery_version'):ctx['planner_delivery_version']=self.planner_config['delivery_version']
@@ -223,6 +226,8 @@ class AgentRuntime:
                        agent_resolution_policy={'max_attempts_per_issue':3,'max_semantic_revisions':0,
                            'reserve_final_committee_calls':0,'fixed_candidate_limits':True})
         ctx["execution_row_version"] = self.repository.get_candidate(candidate_id)["row_version"]
+        from .reliability_store import feedback_partition
+        ctx['reliability_partition']=feedback_partition(self.orchestrator.config)
         self.state = AgentState(candidate=candidate, context=ctx, audit_id=audit_id)
         from .issue_ledger import IssueLedger
         IssueLedger(self.state).inherit(self.repository)
@@ -535,12 +540,17 @@ class AgentRuntime:
                     state.context['resolution_no_further_validation']=budget.usage['validation_rounds']>=int(budget.config.get('max_validation_rounds',2))
                     state.context['resolution_obligations']=resolution_obligations(state,budget)
                     if not state.ontology_checked:
-                        fixed=self.deterministic_action()
+                        fixed={'action':'inspect_ontology','arguments':{'issue':'initial frozen ontology check',
+                            'relation_id':state.candidate.get('triple',{}).get('relation_id')},
+                            'target_issue':'initial_review','rationale_summary':'按冻结配置检查本体，供 Agent 后续规划使用'}
                     elif (not state.current_validation() and not state.context.get('dispute_baseline') and state.bundle.get('items')
                           and not state.context['resolution_no_further_validation']):
                         fixed={'action':'run_validation','arguments':{},'target_issue':'initial_review','rationale_summary':'核验当前冻结候选的完整委员会'}
                     else:fixed=ready_action(state,budget)
                     if fixed and fixed['action'] not in self.policy.allowed:fixed=None
+                    if (fixed and fixed['action']=='finish_review' and self.planner_config.get('require_planner_decision')
+                            and budget.usage['planner_steps']==0):
+                        fixed=None
                 if fixed:
                     action=fixed
                     record={'status':'not_called_fixed_transition','action':action,'role':'system'}

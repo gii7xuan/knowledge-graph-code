@@ -346,6 +346,7 @@ class ResolutionRuntimeTests(unittest.TestCase):
         f=self.f.fixture;states=[]
         for n in range(2):
             candidate=deepcopy(c);candidate['candidate_id']+='_shared_'+str(n);f.repo.add_candidate(candidate)
+            candidate=f.repo.get_revision(candidate['candidate_id'],candidate['revision'])
             state=AgentState(candidate,{},'source-audit-'+str(n))
             state.bundle={'evidence_hash':'bound-source','items':[]}
             state.ontology_lookup={'mapping_preflight':{'relation_candidates':[{'id':'R_old','missing_information':['definition_missing_in_bound_release']}],

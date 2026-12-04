@@ -53,8 +53,6 @@ def validator_payload(proposal: Mapping[str, Any], voter=None, *, semantic_ident
            if proposal.get('response_contract_version')in {'validator_response_v6_3','validator_response_v7','validator_response_v8'} else {}),
         "evidence": evidence,
         "allowed_evidence_ids": [item["evidence_id"] for item in evidence],
-        "history_examples": {"purpose": "审核标准示例，禁止引用其中证据 ID",
-                             "cases": proposal.get("review_memory", {})},
         "rubric": [
             "完整主谓宾是否被原文支持", "否定、条件、数量、时间和指代是否保留",
             "关系语义及方向是否一致", "类型和本体约束是否满足", "是否存在反证",
@@ -72,9 +70,15 @@ def validator_payload(proposal: Mapping[str, Any], voter=None, *, semantic_ident
         if 'mapping_preflight_policy' in proposal:
             from .mapping_preflight import frozen, model_view
             payload['mapping_preflight'] = model_view(frozen(proposal))
-    experience=(proposal.get('review_memory') or {}).get('annotated_experience')
-    if experience:
-        payload['annotation_learning_instruction']=experience['instruction']
+    memory=proposal.get('review_memory') or {}
+    experience=memory.get('annotated_experience') or {}
+    cases={k:copy.deepcopy(memory[k]) for k in ('positive','negative') if memory.get(k)}
+    if experience.get('cases'):
+        cases['annotated_experience']={k:copy.deepcopy(v) for k,v in experience.items() if k!='instruction'}
+        if experience.get('instruction'):
+            payload['annotation_learning_instruction']=experience['instruction']
+    if cases:
+        payload['history_examples']={'purpose':'审核标准示例，禁止引用其中证据 ID','cases':cases}
     if proposal.get('response_contract_version') == 'validator_response_v8':
         from .field_spec import frozen
         payload['field_spec'] = copy.deepcopy(proposal['field_spec'])

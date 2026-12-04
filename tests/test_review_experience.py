@@ -139,6 +139,41 @@ class ExperienceTests(unittest.TestCase):
         self.assertEqual(axes['admission_preference']['abstentions'],[])
         self.assertEqual(axes['admission_preference']['not_judged'],['uncertain','timed-out'])
 
+    def test_feedback_without_audit_uses_verified_packet_for_the_original_revision(self):
+        from unittest.mock import Mock
+        raw=deepcopy(self.candidate)
+        raw['evidence_items']=[{'evidence_id':'teacher-evidence','quote':'unverified raw text'}]
+        repository=Mock()
+        repository.get_revision.return_value=raw
+        repository.get_audit.return_value={'rounds':[{'candidate':raw,'evidence_bundle':self.bundle}]}
+        event={'label_source':'human_confirmed','candidate_id':raw['candidate_id'],'revision':1,
+            'labels':{'source_support':'supported'},'action':'defer','event_id':'missing-audit'}
+        config={'memory':{'experience':{'enabled':True,'store_path':str(self.store.path)}}}
+        learned=learn_feedback(config,repository,event)
+        repository.get_audit.assert_called_once_with(raw['candidate_id'],revision=1)
+        self.assertEqual(learned['status'],'learned')
+        self.assertFalse(learn_feedback(config,repository,event)['inserted'])
+        with self.store.connect() as c:
+            record=json.loads(c.execute('SELECT record_json FROM review_experiences').fetchone()[0])
+        self.assertEqual(record['evidence_bundle_hash'],'packet')
+        self.assertEqual(record['evidence'][0]['quote'],self.bundle['items'][0]['quote'])
+        changed=deepcopy(raw);changed['triple']['tail']='different statement'
+        repository.get_audit.return_value={'rounds':[{'candidate':changed,'evidence_bundle':self.bundle}]}
+        with self.assertRaisesRegex(ValueError,'verified source context'):
+            learn_feedback(config,repository,{**event,'event_id':'mismatched-packet'})
+
+    def test_missing_verified_audit_never_promotes_raw_evidence(self):
+        from unittest.mock import Mock
+        from review_agent.repository import NotFoundError
+        raw=deepcopy(self.candidate);raw['evidence_items']=[{'evidence_id':'raw','quote':'unverified'}]
+        repository=Mock();repository.get_revision.return_value=raw
+        repository.get_audit.side_effect=NotFoundError('audit not found')
+        config={'memory':{'experience':{'enabled':True,'store_path':str(self.store.path)}}}
+        event={'label_source':'human_confirmed','candidate_id':raw['candidate_id'],'revision':1,
+            'labels':{},'action':'reject','event_id':'no-packet'}
+        with self.assertRaisesRegex(ValueError,'verified source context'):learn_feedback(config,repository,event)
+        self.assertEqual(self.store.snapshot()['case_count'],0)
+
     def test_import_requires_the_original_annotation_binding_and_is_repeatable(self):
         from evaluation.experience_learning import build
         binding={'candidate_content_hash':sha256_json(self.candidate),'evidence_hash':'packet'}
@@ -209,7 +244,7 @@ class ExperienceRuntimeTests(unittest.TestCase):
         self.assertFalse(comparison['original_votes_changed'])
 
     def test_new_human_feedback_is_automatically_available_to_the_next_candidate(self):
-        from review_agent.feedback import FeedbackService
+        from review_agent.feedback import FeedbackService,submit_feedback
         c,result,old=self.fixture.run_case(version='validator_response_v8')
         repository=self.fixture.fixture.repo;candidate=repository.get_candidate(c['candidate_id'])
         config={'memory':{'enabled':True,'experience':{'enabled':True,'store_path':str(self.fixture.fixture.folder/'feedback-memory.sqlite3')}}}
@@ -217,14 +252,33 @@ class ExperienceRuntimeTests(unittest.TestCase):
             'expected_row_version':candidate['row_version'],'idempotency_key':'human-teacher-feedback',
             'action':'defer','reason_code':'SCHEMA_GAP','labels':{'source_support':'supported','valid_for_kg':None},
             'reviewer':'test human','comment':'Source is explicit; missing relation is a mapping task.'}
-        feedback=FeedbackService(repository,config=config).submit(payload)
+        feedback=submit_feedback(repository,payload,config=config)
         self.assertEqual(feedback['experience_learning']['status'],'learned',feedback)
+        self.assertEqual(feedback['reliability_update']['status'],'recorded',feedback)
+        self.assertEqual(feedback['reliability_update']['inserted'],3,feedback)
+        from review_agent.reliability_store import build_reliability_snapshot
+        reliability=build_reliability_snapshot(repository,old.committee_members())
+        self.assertEqual(len(reliability['models']),3)
+        self.assertTrue(all(r['axes']=={'source':{'correct':1,'evaluated':1}} for r in reliability['models'].values()))
         store=ExperienceStore(config['memory']['experience']['store_path'])
         query=deepcopy(c);query['candidate_id']='another-candidate'
         cases=store.lookup(query)['cases']
         self.assertTrue(cases[0]['human_confirmed']);self.assertEqual(cases[0]['annotator_labels']['source_support'],'supported')
         self.assertEqual(cases[0]['annotator_labels']['admission_preference'],'unresolved')
         self.assertEqual(FeedbackService(repository,config=config).submit(payload)['experience_learning']['version'],1)
+        from unittest.mock import patch
+        with patch('review_agent.experience.learn_feedback',side_effect=OSError('store unavailable')):
+            with self.assertLogs('review_agent.feedback',level='WARNING') as logged:
+                failed=submit_feedback(repository,payload,config=config)
+        self.assertIn(c['candidate_id'],logged.output[0])
+        self.assertEqual(failed['experience_learning']['status'],'experience_write_failed')
+        self.assertTrue(failed['experience_learning']['feedback_committed'])
+        retried=submit_feedback(repository,payload,config=config)
+        self.assertEqual(retried['event']['event_id'],feedback['event']['event_id'])
+        self.assertEqual(retried['experience_learning']['version'],1)
+        with repository.transaction(immediate=True) as connection:
+            connection.execute('UPDATE review_events SET active=0 WHERE event_id=?',(feedback['event']['event_id'],))
+        self.assertEqual(build_reliability_snapshot(repository,old.committee_members())['models'],{})
 
 
 if __name__=='__main__':unittest.main()

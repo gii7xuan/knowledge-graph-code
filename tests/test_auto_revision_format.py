@@ -114,6 +114,32 @@ class DraftFormatTests(unittest.TestCase):
         self.run_task([bad, self.action])
         self.assertEqual(len(self.client.calls), 1)
 
+    def test_truncated_draft_gets_one_larger_frozen_response_without_semantic_rewrite_feedback(self):
+        from review_agent.auto_revision import model_task
+        seen=[]
+        class Client(MockLLMClient):
+            def complete_json(inner,payload,**kwargs):
+                seen.append(kwargs)
+                return super(Client,inner).complete_json(payload,**kwargs)
+        client=Client([LLMResponse('{"action":',input_tokens=7,output_tokens=3072,finish_reason='length'),
+            LLMResponse(json.dumps(self.action),input_tokens=7,output_tokens=3)])
+        result=model_task(self.repo,client,self.candidate,'draft1','revision_draft',self.payload,self.budget)
+        self.assertEqual(result['response_status'],'ok',result)
+        self.assertEqual([r['max_tokens'] for r in seen],[3072,6144])
+        self.assertNotIn('format_correction',client.calls[1])
+        self.assertEqual(self.budget.calls,2)
+
+    def test_planner_timeout_is_configured_and_bounded_by_remaining_deadline(self):
+        from unittest.mock import patch
+        from review_agent.auto_revision import model_task
+        self.budget.deadline_epoch=time.time()+180
+        client=MockLLMClient(self.action)
+        with patch('review_agent.request_execution.judge_typed',return_value={'response_status':'unavailable','actual_calls':0}) as judge:
+            model_task(self.repo,client,self.candidate,'draft-timeout','revision_draft',self.payload,self.budget,timeout_seconds=120)
+        self.assertEqual(judge.call_args.kwargs['timeout'],120)
+        self.assertEqual(judge.call_args.args[0]['http_timeout_seconds'],120)
+        self.assertEqual(self.budget.calls,0)
+
 
 if __name__ == '__main__':
     unittest.main()

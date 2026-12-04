@@ -9,6 +9,7 @@ import math
 from .contracts import sha256_json
 
 VERSION = 'axis_weighting_v1'
+DYNAMIC_VERSION = 'axis_weighting_v2'
 FEATURE_VERSION = 'check_completion_v1'
 AXES = ('source', 'expression', 'mapping', 'scope')
 DECISIVE = {'source': {'supported', 'contradicted'},
@@ -30,7 +31,8 @@ def normalize_policy(value, size=3):
         raise ValueError('vote_weighting must be an object')
     allowed = {'mode', 'version', 'feature_version', 'thresholds', 'min_available_mass',
                'min_opinions', 'min_families', 'max_seat_weight', 'adaptation_floor',
-               'prior', 'prior_strength', 'min_history_samples', 'reliability', 'disagreement_margin'}
+               'prior', 'prior_strength', 'min_history_samples', 'reliability', 'disagreement_margin','seat_weights',
+               'auto_load_reliability','reliability_window_size'}
     if set(value) - allowed:
         raise ValueError('unknown vote_weighting fields: ' + ', '.join(sorted(set(value) - allowed)))
     mode = value.get('mode', 'legacy')
@@ -49,13 +51,25 @@ def normalize_policy(value, size=3):
          'min_history_samples': 8,
          'reliability': {'data_version': 'cold_start', 'partition': 'development', 'models': {}}}
     p.update(deepcopy(value))
+    if 'auto_load_reliability' in p and type(p['auto_load_reliability']) is not bool:
+        raise ValueError('invalid weighting auto_load_reliability')
+    if 'reliability_window_size' in p and (type(p['reliability_window_size']) is not int or not 10<=p['reliability_window_size']<=10000):
+        raise ValueError('invalid weighting reliability_window_size')
+    if 'seat_weights' in p:
+        weights=p['seat_weights']
+        if (mode=='equal' or not isinstance(weights,dict) or len(weights)!=size
+                or any(not isinstance(k,str) or not k.strip() for k in weights)):
+            raise ValueError('explicit seat weights require every frozen committee seat in static/dynamic mode')
+        p['seat_weights']={k:_number(v,'seat weight',.000001,1) for k,v in weights.items()}
+        if abs(sum(p['seat_weights'].values())-1)>1e-9:
+            raise ValueError('explicit seat weights must sum to one')
     # Opt in per frozen policy; historical policies retain strict disagreement.
     if 'disagreement_margin' in p:
         margins=p['disagreement_margin']
         if not isinstance(margins,dict) or set(margins)-{'mapping','scope'}:
             raise ValueError('disagreement margins only apply to mapping and scope')
         p['disagreement_margin']={a:_number(v,a+' disagreement margin',.000001,1) for a,v in margins.items()}
-    if p['version'] != VERSION or p['feature_version'] != FEATURE_VERSION:
+    if p['version'] not in {VERSION,DYNAMIC_VERSION} or p['feature_version'] != FEATURE_VERSION:
         raise ValueError('unsupported weighting/feature version')
     for key in ('min_opinions', 'min_families', 'min_history_samples'):
         if type(p[key]) is not int or p[key] < (0 if key == 'min_history_samples' else 2):
@@ -69,6 +83,8 @@ def normalize_policy(value, size=3):
         raise ValueError('infeasible seat cap or zero prior/adaptation')
     if p['min_available_mass'] <= p['max_seat_weight']:
         raise ValueError('one seat cannot satisfy available-mass quorum')
+    if p.get('seat_weights') and max(p['seat_weights'].values())>p['max_seat_weight']:
+        raise ValueError('explicit seat weight exceeds the frozen single-seat cap')
     if not isinstance(p['thresholds'], dict) or set(p['thresholds']) != set(AXES):
         raise ValueError('all four weighting thresholds must be explicit')
     p['thresholds'] = {a: _number(p['thresholds'][a], a + ' threshold') for a in AXES}
@@ -166,6 +182,24 @@ def _reliability(p, voter, axis, member):
     return r, {'reason': 'smoothed_development_accuracy', 'counts': deepcopy(stats)}
 
 
+def seat_factor(p,voter,reliability,adaptation):
+    if p.get('seat_weights'):
+        base=p['seat_weights'][voter]
+        return base*reliability*adaptation if p['mode']=='dynamic' else base
+    return 1.0 if p['mode']=='equal' else reliability*(adaptation if p['mode']=='dynamic' else 1.0)
+
+
+def effective_factor(p,voter,axis,member,adaptation):
+    r,history=_reliability(p,voter,axis,member)
+    if p['version']!=DYNAMIC_VERSION or p['mode']!='dynamic':
+        return seat_factor(p,voter,r,adaptation),r,history
+    base=r
+    if history['reason']!='smoothed_development_accuracy' and p.get('seat_weights'):
+        base=p['seat_weights'][voter]
+        history={**history,'fallback':'configured_seat_weight'}
+    return base*adaptation,r,history
+
+
 def completion_features(vote, report, axis, raw=None):
     from .review_observability import DEPENDENCIES
     from .validator_contracts import raw_from_vote
@@ -211,7 +245,7 @@ def weight_report(report, votes, proposal, committee, *, raw_overrides=None, evi
     counters = sorted({eid for voter, v in selected.items()
                        if report['vote_validation'].get(voter, {}).get('global_trustworthy')
                        for eid in v.get('counter_evidence_ids', []) if eid in available_ids} - set(resolved_counter_ids))
-    snapshot = {'version': VERSION, 'mode': p['mode'], 'policy_hash': sha256_json(p),
+    snapshot = {'version': p['version'], 'mode': p['mode'], 'policy_hash': sha256_json(p),
                 'reliability_hash': sha256_json(p['reliability']), 'feature_version': FEATURE_VERSION,
                 'candidate_hash': sha256_json(proposal['candidate']), 'proposal_digest': proposal['proposal_digest'],
                 'evidence_hash': bundle.get('evidence_hash'), 'ontology_context_hash': proposal.get('ontology_context_hash'),
@@ -226,7 +260,6 @@ def weight_report(report, votes, proposal, committee, *, raw_overrides=None, evi
         for voter in committee.voter_ids:
             v = selected.get(voter, {})
             member=next((m for m in proposal['committee_members'] if m['id']==voter),{})
-            r, history = _reliability(p, voter, axis, member)
             features = completion_features(v, report['vote_validation'].get(voter), axis,
                                           (raw_overrides or {}).get(voter))
             g = p['adaptation_floor'] + (1 - p['adaptation_floor']) * features['known_fraction'] if features['available'] else 1.0
@@ -235,7 +268,7 @@ def weight_report(report, votes, proposal, committee, *, raw_overrides=None, evi
             if axis == 'mapping' and label == 'valid':
                 raw = (raw_overrides or {}).get(voter) or v
                 usable = (raw.get('dimensions') or {}).get('mapping', {}).get('relation_id') == proposal['candidate']['triple'].get('relation_id')
-            factors[voter] = 1.0 if p['mode'] == 'equal' else r * (g if p['mode'] == 'dynamic' else 1.0)
+            factors[voter],r,history = effective_factor(p,voter,axis,member,g)
             seats[voter] = {'model_id': member.get('model_id'), 'model_family': member.get('model_family'),
                             'reliability': r, 'history': history, 'adaptation': g,
                             'features': features, 'opinion': label, 'usable': usable,
@@ -326,9 +359,8 @@ def focused_weighting(votes, proposal):
         for member in proposal['committee_members']:
             voter = member['id']; v = by_id.get(voter, {})
             answer = v.get('answer'); usable = answer in {'supports', 'opposes'}
-            r, history = _reliability(p, voter, axis, member)
             g = (1.0 if usable else p['adaptation_floor']) if v else 1.0
-            factors[voter] = 1.0 if p['mode']=='equal' else r * (g if p['mode']=='dynamic' else 1.0)
+            factors[voter],r,history = effective_factor(p,voter,axis,member,g)
             seats[voter] = {'model_family': member['model_family'], 'answer': answer, 'usable': usable,
                             'reliability': r, 'adaptation': g, 'history': history}
         # Unconfigured frozen slots remain in the denominator, even in focused review.
@@ -357,7 +389,7 @@ def focused_weighting(votes, proposal):
             axes[axis].update(scores=scores,disagreement_margin=p['disagreement_margin'][axis])
         accepted.append(winner)
     winner = accepted[0] if accepted and accepted[0] and len(set(accepted))==1 else None
-    snapshot = {'version':VERSION,'kind':'focused_review','mode':p['mode'],'policy_hash':sha256_json(p),
+    snapshot = {'version':p['version'],'kind':'focused_review','mode':p['mode'],'policy_hash':sha256_json(p),
                 'proposal_digest':proposal['proposal_digest'],'votes_hash':sha256_json(votes),'axes':axes}
     snapshot['snapshot_id']='weights_'+sha256_json(snapshot)
     return {'status':'resolved_'+winner if winner else 'human_review' if len(by_id)==len(proposal['committee_members']) else 'review_incomplete',
@@ -373,7 +405,7 @@ def apply_to_consensus(consensus, report, proposal, *, admission_blocked=False):
     from .review_axes import VERSION as axes_version
     result['review_axes'] = {'version':axes_version, **{a: deepcopy(d) for a, d in dimensions.items()}}
     source = dimensions['source']['status']
-    result['source_support_consensus'] = {'result': source, 'derivation': VERSION,
+    result['source_support_consensus'] = {'result': source, 'derivation': snapshot['version'],
         'support_voter_ids': [v for v, s in snapshot['axes']['source']['seats'].items() if s['usable'] and s['opinion'] == 'supported']}
     expected = {'source': 'supported', 'expression': 'standard', 'mapping': 'valid', 'scope': 'include'}
     ready = all(dimensions[a]['status'] == wanted for a, wanted in expected.items()) and not admission_blocked

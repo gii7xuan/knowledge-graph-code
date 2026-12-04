@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, Mapping, Optional
 
 from .repository import ReviewRepository, UnprocessableEntityError, ValidationError
 
+logger = logging.getLogger(__name__)
 
 NON_FACTUAL_REJECTIONS = {"DUPLICATE", "OUT_OF_SCOPE", "NOT_RELEVANT_TO_TASK", "SCHEMA_GAP", "SCHEMA_UNRESOLVED", "REJECT_FOR_SCHEMA", "SCHEMA_INCOMPATIBLE"}
 FACTUAL_REJECTIONS = {
@@ -72,11 +74,17 @@ class FeedbackService:
         event = self.repository.apply_human_feedback(request)
         from .experience import learn_feedback
         try:learning=learn_feedback(self.config,self.repository,event)
-        except Exception as exc:learning={'status':'experience_write_failed','error':str(exc),'feedback_committed':True}
+        except Exception as exc:
+            logger.warning('Experience learning failed for candidate %s, event %s',
+                           event['candidate_id'], event['event_id'], exc_info=True)
+            learning={'status':'experience_write_failed','error':str(exc),'feedback_committed':True}
         result={"ok": True, "event": event, "candidate": self.repository.get_candidate(request["candidate_id"])}
         if learning['status']!='disabled':result['experience_learning']=learning
+        from .reliability_store import update_from_feedback
+        result['reliability_update']=update_from_feedback(self.config,self.repository,event)
         return result
 
 
-def submit_feedback(repository: ReviewRepository, payload: Mapping[str, Any], *, ontology_guard: Any = None) -> Dict[str, Any]:
-    return FeedbackService(repository, ontology_guard=ontology_guard).submit(payload)
+def submit_feedback(repository: ReviewRepository, payload: Mapping[str, Any], *, ontology_guard: Any = None,
+                    config: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    return FeedbackService(repository, ontology_guard=ontology_guard, config=config).submit(payload)

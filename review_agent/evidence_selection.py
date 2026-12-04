@@ -129,7 +129,12 @@ def initial(candidate,index):
     from evidence.hierarchical_retriever import retrieve_initial
     return select(candidate,index,retrieve_initial(candidate,index,max_items=32),initial=True)
 
-def needs_more_source(votes):
+def needs_more_source(votes,*,preflight=None):
+    # An explicit server diagnosis of missing source referents also needs source
+    # context. Missing formal definitions and scope disagreement alone do not.
+    if any('referent_source_context_unavailable' in (b.get('fields') or [])
+           for b in (preflight or {}).get('blocking_information',[]) if isinstance(b,dict)):
+        return True
     for vote in votes:
         if vote.get('response_status')!='ok':continue
         if 'EVIDENCE_INSUFFICIENT' in (vote.get('reason_codes') or []):return True

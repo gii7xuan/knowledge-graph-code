@@ -21,6 +21,7 @@ Never relabel an irreducible event or proposition as an entity just to pass a si
 return finish_review if a faithful minimal patch cannot represent the original fact.
 not_stated requires a reviewed_scopes entry with scope=current_chunk and exact evidence_ids.
 Never invent entities, ontology IDs, conditions, time, polarity, modality or quantifiers.
+Choose mapping IDs only from the supplied bound formal definitions; never widen ontology constraints by editing the fact.
 This is a draft, never an approval. Return exactly action, arguments, target_issue, rationale_summary.'''
 
 
@@ -57,7 +58,7 @@ def draft_format_errors(value, payload):
 
 
 def correctable_draft_response(result):
-    return (result.get('response_status') in {'invalid_json', 'invalid_contract'}
+    return (result.get('response_status') in {'invalid_json', 'invalid_contract', 'output_incomplete'}
             and not result.get('outcome_unknown') and not result.get('pause_job'))
 
 
@@ -92,13 +93,14 @@ def judge_auto_once(voter, proposal, feedback=None):
     response = None
     try:
         payload = proposal['payload']
-        if feedback:
+        if feedback and feedback.get('response_status')!='output_incomplete':
             payload = {**payload, 'format_correction': feedback,
                 'correction_instruction': 'Correct only the reported structural defects in the original draft. '
                 'Preserve its claims, changes, uncertainty and source evidence. Do not seek an approval outcome. '
                 'Do not invent evidence or reinterpret the fact; finish_review if a faithful correction is impossible.'}
         response = voter['client'].complete_json(payload, system_prompt=proposal['system_prompt'],
-            max_tokens=voter.get('max_output_tokens', 2048), timeout_seconds=voter.get('http_timeout_seconds', 45))
+            max_tokens=int((feedback or {}).get('max_output_tokens',voter.get('max_output_tokens',2048))),
+            timeout_seconds=voter.get('http_timeout_seconds', 45))
         if response.finish_reason in {'length','max_tokens','incomplete'}:
             return {**base,'response_status':'output_incomplete','error':'automatic task output was truncated',
                     'raw_response':response.content,**response_metadata(response)}
@@ -122,7 +124,7 @@ def judge_auto_once(voter, proposal, feedback=None):
                 **({} if isinstance(exc, ValueError) else api_error_fields(exc))}
 
 
-def model_task(repository, client, candidate, task_id, kind, payload, budget):
+def model_task(repository, client, candidate, task_id, kind, payload, budget, *, timeout_seconds=None):
     from .request_execution import judge_typed
     if client is None or not budget.reserve_calls(1):
         return {'response_status': 'unavailable', 'error': 'model or task budget unavailable'}
@@ -133,6 +135,12 @@ def model_task(repository, client, candidate, task_id, kind, payload, budget):
              'model_id': getattr(client, 'model_id', 'planner'),
              'model_family': getattr(client, 'model_family', 'planner'),
              'max_output_tokens': 512 if kind == 'knowledge_value' else 3072}
+    config=getattr(budget,'config',{})
+    configured_timeout=(timeout_seconds if timeout_seconds is not None else
+        config.get('planner_timeout_seconds',getattr(client,'timeout_seconds',120)))
+    call_timeout=min(float(configured_timeout),max(0.,budget.remaining_seconds()))
+    voter.update(http_timeout_seconds=call_timeout,request_timeout_seconds=call_timeout,
+                 case_ids=list(getattr(budget,'case_ids',[])))
     voter['model_identity'] = voter['model_id'].casefold()
     binding = {'task_type': 'auto_review_model_task', 'task_id': task_id,
                'object_revision': candidate['revision'], 'candidate_id': candidate['candidate_id'],
@@ -152,7 +160,8 @@ def model_task(repository, client, candidate, task_id, kind, payload, budget):
     result = judge_typed(voter, proposal, repository, task_type='auto_review_model_task', binding=binding,
         invoke=invoke, validate_cached=cached_errors, retries=reserved-1,
         retry_filter=correctable_draft_response,
-        prompt_hash=sha256_json(prompt), timeout=min(45, budget.remaining_seconds()), deadline_epoch=budget.deadline_epoch)
+        retry_output_token_cap=8192 if kind=='revision_draft' else None,
+        prompt_hash=sha256_json(prompt), timeout=call_timeout, deadline_epoch=budget.deadline_epoch)
     budget.refund_calls(max(0, reserved-result.get('actual_calls', 0)))
     for attempt in result.get('attempts') or [result]:
         budget.tokens(attempt)
@@ -170,7 +179,9 @@ def execute_auto_revision(service, payload):
         repository.job_lease_binding = {'job_id':payload['_job_id'],'owner':payload['_job_owner'],
                                         'lease_token':payload['_job_lease_token']}
     task = repository.auto_revision_task(payload['task_id'])
-    if task['status'] in {'applied', 'failed_escalated', 'aborted_human_modified', 'superseded_by_newer_audit'}:
+    if payload.get('parent_audit_id') and payload['parent_audit_id']!=task['parent_audit_id']:
+        return {'status':'superseded_by_newer_audit','task_id':task['task_id']}
+    if task['status'] in {'applied', 'failed_escalated', 'aborted_human_modified', 'superseded_by_newer_audit','ontology_repair_submitted'}:
         return {'status': task['status'], **task['result']}
     receipt=repository.reconcile_auto_revision_application(task['task_id'])
     if receipt:
@@ -178,7 +189,7 @@ def execute_auto_revision(service, payload):
     candidate = repository.get_revision(task['candidate_id'], task['base_revision'])
     current = repository.get_candidate(task['candidate_id'])
     if current['revision'] != task['base_revision'] or current['row_version'] != task['baseline_row_version']:
-        repository.update_auto_revision_task(task['task_id'], 'aborted_human_modified')
+        repository.update_auto_revision_task(task['task_id'], 'aborted_human_modified',parent_audit_id=task['parent_audit_id'])
         return {'status': 'aborted_human_modified'}
     # The current operator switches are also checked before any new mutation.
     routing = service.config.get('routing') or {}
@@ -191,11 +202,6 @@ def execute_auto_revision(service, payload):
     revision = RevisionService(repository)
     try:
         release, document = load_admission_artifacts(repository, candidate)
-        chunk=(document.get('by_chunk_id') or {}).get(candidate.get('source_chunk_id')) or {}
-        checked_scopes={}
-        if isinstance(chunk.get('content'),str) and len(chunk['content'])<=20000:
-            checked_scopes['current_chunk']={'chunk_id':candidate.get('source_chunk_id'),
-                'document_version':candidate['document_version'],'content':chunk['content']}
         orchestrator = service.orchestrator
         if orchestrator is None:
             from .orchestrator import ReviewOrchestrator
@@ -206,39 +212,62 @@ def execute_auto_revision(service, payload):
                 _configured_validators(service.config), config=service.config,
                 planner_client=create_planner_client(service.config))
         if not task['draft_id']:
-            repository.update_auto_revision_task(task['task_id'], 'auto_revision_drafting')
             parent = task['payload']['result']
+            from .auto_revision_context import draft_context
+            bundle,checked_scopes,draft_payload,proposal=draft_context(repository,candidate,task,document)
+            guard=orchestrator.ontology_guard.check(candidate)
+            failures=set(guard.get('reason_codes') or [])
+            if (set(parent.get('repair_targets') or [])=={'ONTOLOGY_MAPPING_REPAIRABLE'}
+                    and failures and failures<={'DOMAIN_CONSTRAINT_FAILED','RANGE_CONSTRAINT_FAILED'}):
+                from .constraint_repair import plan,submit
+                audit=repository.get_audit(candidate['candidate_id'],task['parent_audit_id'])
+                votes=[v for v in audit['votes'] if proposal and v.get('proposal_digest')==proposal['proposal_digest']]
+                repair=plan(orchestrator.ontology_guard,candidate,proposal or {},votes,parent.get('consensus') or {},
+                    parent.get('routing_gaps') or {},parent.get('issue_history') or [])
+                if repair['status']!='proposed':
+                    raise ValueError('constraint-only conflict requires ontology review: '+str(repair.get('reason',repair['status'])))
+                extension=submit(repository,candidate,proposal,repair,task['baseline_row_version'])
+                outcome={'status':'ontology_repair_submitted','extension_id':extension['task']['extension_id'],
+                    'workflow_state':extension['workflow_state'],'candidate_expression_changed':False,'admission_granted':False}
+                repository.update_auto_revision_task(task['task_id'],'ontology_repair_submitted',result=outcome,parent_audit_id=task['parent_audit_id'])
+                return outcome
+            repository.update_auto_revision_task(task['task_id'], 'auto_revision_drafting',parent_audit_id=task['parent_audit_id'])
+            draft_payload['output_schema']=draft_schema()
+            planner_timeout=float((service.config.get('planner') or {}).get('http_timeout_seconds',
+                (service.config.get('budget') or {}).get('planner_timeout_seconds',120)))
             record = model_task(repository, orchestrator.planner_client, candidate, task['task_id'], 'revision_draft',
-                {'candidate': candidate, 'evidence_bundle': parent['evidence_bundle'],
-                 'checked_source_scopes':checked_scopes,
-                 'repair_targets': parent.get('repair_targets', []), 'issues': parent.get('issue_history', []),
-                 'output_schema': draft_schema()}, budget)
+                draft_payload,budget,timeout_seconds=planner_timeout)
             if record.get('response_status') != 'ok':
                 raise ValueError('automatic draft unavailable: ' + str(record.get('error', 'unknown response')))
             action = record['value']
             from .expression_revision import validate_revision_action
-            field_map = validate_revision_action(action, candidate, parent['evidence_bundle'], checked_scopes=tuple(checked_scopes))
+            field_map = validate_revision_action(action, candidate, bundle, checked_scopes=tuple(checked_scopes))
             args = action['arguments']
-            current_ids={e['evidence_id'] for e in parent['evidence_bundle']['items'] if e.get('chunk_id')==candidate.get('source_chunk_id')}
+            current_ids={e['evidence_id'] for e in bundle['items'] if e.get('chunk_id')==candidate.get('source_chunk_id')}
             for field,scope in (args.get('reviewed_scopes') or {}).items():
                 if args['changes'].get('qualifier_status',{}).get(field)=='not_stated' and (
                         scope.get('scope')!='current_chunk' or not set(scope.get('evidence_ids') or [])<=current_ids):
                     raise ValueError('not_stated evidence must bind the fully inspected current source chunk')
             draft = revision.propose(candidate, task['baseline_row_version'], args['changes'], args['evidence_ids'],
-                args['reason'], parent['evidence_bundle'], document, source_audit_id=task['parent_audit_id'],
-                field_evidence=field_map, qualifier_verification={'checked_scopes':checked_scopes},
+                args['reason'], bundle, document, source_audit_id=task['parent_audit_id'],
+                field_evidence=field_map, qualifier_verification={'checked_scopes':checked_scopes,
+                    'reviewed_scopes':args.get('reviewed_scopes',{}),'field_notes':args.get('field_notes',{})},
                 protected_ids=parent.get('consensus', {}).get('counter_evidence_ids', []))
             repository.update_auto_revision_task(task['task_id'], 'auto_revision_approving',
-                                                draft_id=draft['draft_id'], draft_hash=draft['draft_hash'])
+                                                draft_id=draft['draft_id'], draft_hash=draft['draft_hash'],parent_audit_id=task['parent_audit_id'])
         else:
             draft = revision.draft(task['draft_id'])
-        approval = revision.review(draft['draft_id'], orchestrator.validators, orchestrator.committee, budget)
-        if approval['status'] != 'approved':
-            raise ValueError('independent draft approval failed: ' + approval['status'])
+        direct_apply=(routing.get('direct_apply_auto_revision') is True and
+            (task['payload']['context'].get('admission_policy') or {}).get('direct_apply_auto_revision') is True)
+        if not direct_apply:
+            approval = revision.review(draft['draft_id'], orchestrator.validators, orchestrator.committee, budget)
+            if approval['status'] != 'approved':
+                raise ValueError('independent draft approval failed: ' + approval['status'])
         repository.update_auto_revision_task(task['task_id'], 'auto_revision_ready_to_apply',
-                                            draft_id=draft['draft_id'], draft_hash=draft['draft_hash'])
+                                            draft_id=draft['draft_id'], draft_hash=draft['draft_hash'],parent_audit_id=task['parent_audit_id'])
         return revision.apply(draft['draft_id'], draft['draft_hash'], trigger_source='auto_revise',
-                              parent_audit_id=task['parent_audit_id'], parent_task_id=task['task_id'])
+                              parent_audit_id=task['parent_audit_id'], parent_task_id=task['task_id'],
+                              skip_approval_check=direct_apply)
     except Exception as exc:
         if getattr(exc, 'abort_source_dispatch', False):
             raise
@@ -305,7 +334,7 @@ def recover_auto_reviews(repository, *, stale_seconds=300, max_attempts=3):
             if row['attempts'] >= max_attempts:
                 exhausted.append(dict(row))
             else:
-                job = repository.enqueue_job_in_transaction(c, 'auto_revise', {'task_id': row['task_id'], 'mode': 'active'})
+                job = repository.enqueue_job_in_transaction(c, 'auto_revise', {'task_id': row['task_id'], 'mode': 'active','parent_audit_id':row['parent_audit_id']})
                 c.execute('UPDATE auto_revision_tasks SET attempts=attempts+1,updated_epoch=? WHERE task_id=?', (time.time(), row['task_id']))
                 repaired.append(job)
         audits = c.execute("SELECT audit_id,candidate_id,status,context_json FROM audit_runs WHERE mode='active' AND status IN ('running','failed','paused','timeout') AND julianday(created_at)<julianday(?)",

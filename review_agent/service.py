@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import threading
@@ -496,9 +497,21 @@ class ReviewService:
             annotation=save_annotation(self.repository,payload.get('raw_annotation') or {},candidate,proposal,adjudication,release.ontology)
             from .experience import learn_annotation
             try:learning=learn_annotation(self.config,candidate,proposal,annotation)
-            except Exception as exc:learning={'status':'experience_write_failed','error':str(exc),'annotation_saved':True}
+            except Exception as exc:
+                logging.getLogger(__name__).warning('Annotation experience learning failed for candidate %s',
+                    candidate['candidate_id'],exc_info=True)
+                learning={'status':'experience_write_failed','error':str(exc),'annotation_saved':True}
             if learning['status']!='disabled':
                 self.repository.update_audit_context(audit['audit_id'],{'annotation_experience_learning':learning})
+            if annotation.get('adjudication_status')=='resolved':
+                from .reliability_store import update_from_feedback
+                update=update_from_feedback(self.config,self.repository,{
+                    'event_id':'ann_'+annotation['annotation_hash'],'candidate_id':candidate['candidate_id'],
+                    'revision':candidate['revision'],'audit_id':audit['audit_id'],
+                    'label_source':'human_confirmed','labels':annotation['adjudicated_label'],
+                },sample_source='structured_annotation',proposal_digest=proposal['proposal_digest'])
+                self.repository.update_audit_context(audit['audit_id'],{'annotation_reliability_update':update})
+                annotation={**annotation,'reliability_update':update}
             return annotation
         except ValueError as exc: raise ValidationError(str(exc)) from exc
 

@@ -43,6 +43,16 @@ class TieredRoutingTests(unittest.TestCase):
         self.assertEqual(result['decision'],'auto_accept')
         self.assertEqual(result['admission_basis'],'rule_fallback')
 
+    def test_recheck_soft_abstention_requires_full_axis_quorum_and_no_opposition(self):
+        c=self.counts(2,0,1);c.update(required_votes=2,minimum_distinct_families=2)
+        c.update(completion_signals(c))
+        policy=self.policy(recheck_soft_abstention_enabled=True)
+        self.assertEqual(self.route(c,policy=policy,auto_revision_count=1)['decision'],'auto_accept')
+        self.assertNotEqual(self.route(c,policy=policy)['decision'],'auto_accept')
+        self.assertNotEqual(self.route(c,self.axes(source='unresolved'),policy,auto_revision_count=1)['decision'],'auto_accept')
+        c['invalid_votes']=1
+        self.assertNotEqual(self.route(c,policy=policy,auto_revision_count=1)['decision'],'auto_accept')
+
     def test_weak_support_with_explicit_target_can_revise(self):
         c=self.counts(1,0,2,repairs=['CONDITION_MISSING'])
         self.assertEqual(self.route(c,self.axes(source='unresolved'),p=.2)['decision'],'auto_revise')

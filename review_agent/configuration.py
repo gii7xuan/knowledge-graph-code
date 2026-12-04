@@ -5,6 +5,8 @@ from copy import deepcopy
 def normalize_config(source):
     config = deepcopy(source)
     routing = config.setdefault("routing", {})
+    for key in ('direct_apply_auto_revision','recheck_soft_abstention_enabled','targeted_revision_before_scope_resolution'):
+        if key in routing and not isinstance(routing[key],bool):raise ValueError(key+' must be boolean')
     if "mode" in routing:
         if "mode" in config and config["mode"] != routing["mode"]: raise ValueError("conflicting top-level and routing mode")
         config["mode"] = routing.pop("mode")

@@ -47,6 +47,10 @@ class Budget:
         self.llm_calls += count
         return True
 
+    def remaining_llm(self) -> int:
+        remaining = max(0, self.max_llm_calls - self.llm_calls)
+        return min(remaining, self.shared.remaining_calls()) if self.shared else remaining
+
     def refund_llm(self, count: int) -> None:
         if self.shared: self.shared.refund_calls(count)
         self.llm_calls = max(0, self.llm_calls - max(0, int(count)))
@@ -293,6 +297,8 @@ class ReviewOrchestrator:
         # Persist the same configuration identity used by batch checkpoint
         # selection, including scope and configured (even disabled) planner keys.
         context.update(versions_for(self.config))
+        from .reliability_store import feedback_partition
+        context['reliability_partition']=feedback_partition(self.config)
         from .memory_scope import resolve_scope,scope_hash
         memory_scope=resolve_scope(self.config,context)
         context.update(memory_scope=memory_scope,memory_scope_hash=scope_hash(memory_scope))
@@ -368,13 +374,17 @@ class ReviewOrchestrator:
                 (self.config.get("budget") or {}).get("max_retries_per_request", 1)
             ))
             base_calls = len(self.validators)
-            remaining_calls = max(0, budget.max_llm_calls - budget.llm_calls)
+            remaining_calls = budget.remaining_llm()
             effective_retries = min(
                 configured_retries,
                 max(0, (remaining_calls - base_calls) // max(1, base_calls)),
             )
             reserved_calls = base_calls * (1 + effective_retries)
             calls_allowed = bool(self.validators and bundle.get("items") and budget.allow_llm(reserved_calls))
+            if not calls_allowed and effective_retries and self.validators and bundle.get('items'):
+                effective_retries = 0
+                reserved_calls = base_calls
+                calls_allowed = budget.allow_llm(reserved_calls)
             call_budget_exhausted = bool(self.validators and bundle.get("items") and not calls_allowed)
             if calls_allowed:
                 try:
@@ -441,7 +451,7 @@ class ReviewOrchestrator:
                 gaps['need_more_evidence']=False
             if evidence_policy:
                 from .evidence_selection import needs_more_source
-                gaps['need_more_evidence']=needs_more_source(last_votes)
+                gaps['need_more_evidence']=needs_more_source(last_votes,preflight=proposal.get('mapping_preflight'))
                 if bundle.get('selection_error'):
                     gaps.update(protected_evidence_omitted=True,critical_issues_unresolved=True)
             self.repository.append_round(audit_id, proposal, last_votes, consensus, gaps)
@@ -458,6 +468,14 @@ class ReviewOrchestrator:
                 gaps["stop_reason"] = ("call_budget_exhausted" if call_budget_exhausted else
                     "round_limit" if gaps["need_more_evidence"] else
                     "committee_unresolved" if consensus["result"] == "unresolved" else "resolved")
+                if call_budget_exhausted and budget.shared:
+                    accounts=[self.repository.case_status(cid) for cid in budget.shared.case_ids]
+                    if any(a['usage']['tokens']>=a['limits']['tokens'] for a in accounts):
+                        gaps['stop_reason']='case_token_budget_exhausted'
+                    elif any(a['limits']['llm_calls']-a['usage']['llm_calls']<base_calls for a in accounts):
+                        gaps['stop_reason']='case_call_budget_exhausted'
+                elif not bundle.get('items'):
+                    gaps['stop_reason']='required_evidence_exceeds_bound' if bundle.get('selection_error') else 'no_verified_evidence'
                 self.repository.update_round_gaps(audit_id, round_id, gaps)
                 break
             request = next((vote.get("requested_context") for vote in last_votes if vote.get("requested_context")), None)
@@ -510,7 +528,11 @@ class ReviewOrchestrator:
                 lifecycle.context=context
                 results=followup(self,lifecycle,proposal,last_votes,next_bundle,budget,budget_config)
                 context=lifecycle.context
-                if results:
+                from .resolution_state import from_context
+                snapshot=from_context(proposal,last_votes,self.committee,context)
+                if (results and snapshot and (snapshot.get('accepted_resolutions')
+                        or snapshot.get('accepted_semantic_review_ids') or snapshot.get('accepted_original_receipt_ids'))
+                        and not snapshot.get('new_obligations')):
                     bundle=next_bundle
                 gaps['stop_reason']='focused_failed_checks_only'
                 self.repository.update_round_gaps(audit_id,round_id,gaps)
@@ -555,6 +577,13 @@ class ReviewOrchestrator:
         tiered = bool((context.get('admission_policy') or {}).get('tiered_routing'))
         if tiered:
             independently_reviewed = bool(selected and not gaps.get('ontology_not_checked') and consensus.get('independent_review_completed'))
+            if self.committee.weighting_policy:
+                seats=(consensus.get('weight_snapshot') or {}).get('axes',{}).get('source',{}).get('seats',{})
+                eligible=set(consensus.get('eligible_voter_ids',[]))
+                receipt_mass=sum(s.get('weight',0) for voter,s in seats.items() if voter in eligible)
+                if receipt_mass+1e-12<self.committee.weighting_policy['min_available_mass']:
+                    independently_reviewed=False
+                    gaps['insufficient_response_weight']=True
         completion=('independent_review_completed' if independently_reviewed else
             'independent_review_incomplete' if selected else
             'manual_handoff_no_evidence' if context.get('review_completion_status')=='manual_handoff_no_evidence' and not bundle.get('items') else
@@ -716,6 +745,8 @@ class ReviewOrchestrator:
             result['pending_actions'] = tiered_signals['axes_signal']['pending_actions']
             result['workflow_state'] = ('auto_revision_pending' if result['decision']=='auto_revise' else
                 'review_completed' if result['decision'] in {'auto_accept','auto_reject'} else workflow)
+            if gaps.get('insufficient_response_weight'):
+                result['reason_codes']=sorted(set(result['reason_codes'])|{'REVIEW_INCOMPLETE','INSUFFICIENT_RESPONSE_WEIGHT'})
         if not tiered and context.get('response_contract_version') in {'validator_response_v7','validator_response_v8'}:
             from .review_axes import route_axes, VERSION
             axes = consensus.get('review_axes') or {'version': VERSION, 'source': {'status': 'unresolved'},

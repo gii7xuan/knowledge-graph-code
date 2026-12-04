@@ -298,6 +298,6 @@ def planner_view(state,budget,tools):
         after=len(json.dumps(result,ensure_ascii=False).encode('utf-8'))
         result['input_size']={'before_deduplication_bytes':before,'after_deduplication_bytes':after,
             'evidence_items':len(catalog),'full_material_preserved_server_side':True}
-    if state.context.get('planner_compact_view') and not state.context.get('resolution_snapshots_enabled'):
+    if state.context.get('planner_compact_view'):
         return compact_planner_payload(result)
     return result
