@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import random
+import ssl
 import threading
 import time
 from collections import deque
@@ -67,6 +68,37 @@ def performance_options(values=None, *, prefix="EXTRACTION", environ=None):
     result["resume_from_checkpoint"] = boolean(values.get(
         "resume_from_checkpoint", env.get("KG_RESUME_FROM_CHECKPOINT", "true")))
     return result
+
+
+def error_chain(error):
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        yield error
+        error = error.__cause__ or error.__context__
+
+
+class ModelServiceError(RuntimeError):
+    abort_source_dispatch = True
+
+    def __init__(self, reason_code, message, http_status=None):
+        super().__init__(message)
+        self.failure = {'reason_code': reason_code, 'message': message, 'http_status': http_status}
+
+
+def model_service_error(error):
+    if any(isinstance(cause, ssl.SSLCertVerificationError) for cause in error_chain(error)):
+        return ModelServiceError('MODEL_TLS_CERTIFICATE', '模型服务的 TLS 证书校验失败。请选择证书有效的服务地址，或配置已核验的证书。')
+    status = getattr(error, 'status_code', None)
+    failures = {
+        401: ('MODEL_AUTHENTICATION', '模型鉴权失败。请检查所选模型的 API Key。'),
+        402: ('MODEL_INSUFFICIENT_BALANCE', '模型账户余额不足。请处理余额或选择其他模型。'),
+        403: ('MODEL_ACCESS_DENIED', '所选账户没有调用该模型的权限。请检查权限或选择其他模型。'),
+    }
+    if status in failures:
+        reason, message = failures[status]
+        return ModelServiceError(reason, message, status)
+    return None
 
 
 def retryable_error(error):

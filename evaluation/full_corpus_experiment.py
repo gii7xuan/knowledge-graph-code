@@ -286,7 +286,7 @@ class Experiment:
             try:
                 result = extract_candidates_from_chunk(contextual, retry_count=1, ontology_context=context,
                     llm_client=adapter, model=self.builder.model_id, max_output_tokens=8192,
-                    adaptive_split_on_timeout=False)
+                    adaptive_split_on_timeout=False, compact_output=False)
                 record = {'status': 'generated_unreviewed', 'scope': scope, 'result': result}
             except CorpusBudgetStopped:
                 raise

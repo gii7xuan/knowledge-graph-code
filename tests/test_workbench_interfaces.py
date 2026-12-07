@@ -1,4 +1,5 @@
 """Workbench API contracts use isolated files/SQLite and never call models or Neo4j."""
+import hashlib
 import io
 import json
 import subprocess
@@ -251,11 +252,49 @@ class WorkbenchInterfaces(unittest.TestCase):
 
     def test_book_id_resolves_path_and_rejects_mismatch(self):
         self.catalog.upload('one.md', '# One')
-        with patch.object(app, 'book_catalog', return_value=self.catalog), patch.object(app, 'safe_markdown_path', return_value=self.root / 'mdfiles/other.md'):
+        with patch.object(app, 'book_catalog', return_value=self.catalog), patch.object(app, 'local_markdown_path', return_value=self.root / 'mdfiles/other.md'):
             with patch.object(app, 'ROOT', self.root):
                 self.assertEqual(app.bind_book_payload({'book_id': 'one'})['markdown_path'], 'mdfiles/one.md')
                 with self.assertRaises(ValueError):
                     app.bind_book_payload({'book_id': 'one', 'markdown_path': 'mdfiles/other.md'})
+
+    def test_book_ontology_build_can_use_a_registered_book_outside_the_active_experiment(self):
+        self.catalog.upload('active.md', '# Filtered experiment')
+        self.catalog.upload('other.md', '# Independent book')
+        self.catalog.upload('archive.md', '# Archived source')
+        active = self.root / 'mdfiles/active.md'
+        other = self.root / 'mdfiles/other.md'
+        config_dir = self.root / 'config'
+        config_dir.mkdir()
+        (config_dir / 'active_corpus.json').write_text(json.dumps({
+            'model_input': 'mdfiles/active.md', 'source_manifest': 'source.json'}), encoding='utf-8')
+        (self.root / 'source.json').write_text(json.dumps({'merged_path': 'mdfiles/active.md',
+            'merged_sha256': hashlib.sha256(active.read_bytes()).hexdigest()}), encoding='utf-8')
+        self.catalog.entries = [{'book_id': 'active', 'markdown_path': 'mdfiles/active.md',
+                                 'aliases': ['mdfiles/archive.md']}]
+        with (patch.object(app, 'ROOT', self.root), patch.object(app, 'MDFILES_DIR', other.parent),
+              patch.object(app, 'book_catalog', return_value=self.catalog), patch.object(app, 'ontology_job', {}),
+              patch.object(app, 'resolve_model_config', return_value={}),
+              patch('ontologyBuild.pipeline.PROJECT_ROOT', self.root),
+              patch('ontologyBuild.pipeline.create_run_dir', side_effect=RuntimeError('fixture reached pipeline')) as create_run,
+              patch.object(app.threading, 'Thread') as thread):
+            for payload in ({'markdown_path': 'mdfiles/other.md', 'book_source': str(other)},
+                            {'book_id': 'archive', 'markdown_path': 'mdfiles/archive.md'}):
+                request = self.handler('/api/ontology/build-run', payload)
+                request.do_POST()
+                self.assertEqual(request.send_json.call_args.args[1], 400)
+            thread.assert_not_called()
+
+            request = self.handler('/api/ontology/build-run', {
+                'book_id': 'other', 'markdown_path': 'mdfiles/other.md'})
+            request.do_POST()
+            job = request.send_json.call_args.args[0]
+            self.assertTrue(job['running'])
+            self.assertEqual(job['markdown_path'], 'mdfiles/other.md')
+            worker = thread.call_args.kwargs
+            worker['target'](*worker['args'], **worker['kwargs'])
+            create_run.assert_called_once()
+            self.assertEqual(app.ontology_job['error'], 'fixture reached pipeline')
 
     def test_extraction_option_defaults_and_validation(self):
         options = app.extraction_options({})

@@ -150,8 +150,9 @@ class BookCatalog:
         if release_id and release_id not in {r['release_id'] for r in versions}:
             raise NotFoundError('该发布版本不属于当前书籍')
         current = release_id or (versions[0]['release_id'] if versions else None)
-        building = self.build_job.get('running') and self.relative(self.build_job.get('markdown_path')) == self.relative(path)
-        result = {'book_id': self.book_id(path), 'title': self.metadata(path)['title'], 'markdown_path': self.relative(path), 'status': 'building' if building else 'published' if current else 'unbuilt', 'current_release_id': current, 'releases': versions, 'build_job': self.build_job if building else None, 'schema': {'classes': [], 'relations': [], 'attributes': []}, 'auto_publish_summary': {}}
+        build_job = self.build_job if self.relative(self.build_job.get('markdown_path')) == self.relative(path) else None
+        building = build_job and build_job.get('running')
+        result = {'book_id': self.book_id(path), 'title': self.metadata(path)['title'], 'markdown_path': self.relative(path), 'status': 'building' if building else 'published' if current else 'unbuilt', 'current_release_id': current, 'releases': versions, 'build_job': build_job, 'schema': {'classes': [], 'relations': [], 'attributes': []}, 'auto_publish_summary': {}}
         if current:
             version = next(row for row in versions if row['release_id'] == current)
             release_path = self.root / 'runs' / 'ontology_releases' / current

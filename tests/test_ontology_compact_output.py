@@ -11,42 +11,88 @@ from llm_runtime import fingerprint
 
 
 class CompactOntologyTests(unittest.TestCase):
-    def test_compact_prompt_keeps_six_fields_and_disables_thinking(self):
+    def test_default_prompt_requests_only_three_candidate_arrays(self):
         requests = []
         def create(**request):
             requests.append(request)
             return SimpleNamespace(choices=[SimpleNamespace(
                 finish_reason='stop', message=SimpleNamespace(
-                    content=json.dumps(candidate.empty_extraction_result())))])
+                    content='{}'))])
         client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
         result = candidate.extract_candidates_from_chunk(
             {'chunk_id': 'one', 'content': '操作系统管理进程。'}, llm_client=client,
-            model='fixture', compact_output=True, thinking_mode='disabled', stream_responses=False)
+            model='fixture', thinking_mode='disabled', stream_responses=False)
         self.assertEqual(result, candidate.empty_extraction_result())
         request = requests[0]
         self.assertEqual(request['extra_body']['thinking']['type'], 'disabled')
         prompt = request['messages'][1]['content']
-        self.assertIn('"ontology_mapping": [],', prompt)
-        self.assertNotIn('"mapping_confidence":', prompt)
-        self.assertNotIn('"why_uncertain":', prompt)
-        self.assertIn('chunk_id: one', prompt)
+        for section in ('classes', 'object_properties', 'datatype_properties'):
+            self.assertIn(f'"{section}":', prompt)
+        for removed in (*candidate.RESULT_FIELDS, 'confidence', 'reason', 'unit', 'example_value', 'chunk_id'):
+            self.assertNotIn(f'"{removed}"', prompt)
+            self.assertNotIn(removed, request['messages'][0]['content'])
+
+    def test_hydration_uses_full_index_and_preserves_internal_format(self):
+        from ontologyBuild.business_validate import validate_business_rules
+        from ontologyBuild.ontology_candidate_schema import validate_candidate_data, validate_compact_format_data
+
+        chunk = {'chunk_id': 'source', 'content': '进程由操作系统调度，进程编号为整数。线程执行任务。'}
+        wire = {'classes': [{'name': '执行进程', 'evidence': ' 进程由操作系统调度 '},
+                            {'name': '线程', 'evidence': ['线程执行任务', '', '线程执行任务']}],
+                'object_properties': [{'name': '调度', 'evidence': ['进程由操作系统调度']}],
+                'datatype_properties': [{'name': '进程编号', 'datatype': 'integer', 'evidence': '进程编号为整数'}]}
+        full_context = {'class_list': [{'id': 'Process', 'label': '进程'}],
+                        'object_property_list': [{'id': 'Schedule', 'label': '调度'}],
+                        'datatype_property_list': [{'id': 'Pid', 'label': '进程编号'}],
+                        'synonym_mapping': {'Process': ['执行进程']}}
+        self.assertTrue(validate_compact_format_data(wire).valid)
+        result = candidate.normalize_extraction_result(wire, chunk, {}, candidate.build_compact_ontology_indexes(full_context))
+        process, thread = result['candidate_classes']
+        self.assertEqual((process['status'], process['matched_existing_class']), ('existing', 'Process'))
+        self.assertEqual((thread['status'], thread['matched_existing_class']), ('new_candidate', None))
+        self.assertIsNone(thread['parent_candidate'])
+        self.assertEqual(thread['evidence'], [{'chunk_id': 'source', 'text': '线程执行任务'}])
+        dtype = result['candidate_datatype_properties'][0]
+        self.assertEqual((dtype['range_datatype'], dtype['unit'], dtype['example_value']), ('integer', None, None))
+        self.assertEqual(result['candidate_object_properties'][0]['matched_existing_property'], 'Schedule')
+        self.assertEqual(set(result), set(candidate.RESULT_FIELDS))
+        report = validate_business_rules(validate_candidate_data(result), {'source': chunk['content']}, {
+            'classes': {'Process', '进程'}, 'object_properties': {'Schedule', '调度'},
+            'datatype_properties': {'Pid', '进程编号'},
+        })
+        self.assertTrue(report.valid, report)
+
+    def test_unexpected_model_field_requests_schema_repair(self):
+        invalid = {'classes': [{'name': '进程', 'evidence': ['进程'], 'confidence': 0.9}]}
+        with patch.object(candidate, '_complete_json_text', side_effect=[
+            (json.dumps(invalid), 'stop'), ('{"classes":[]}', 'stop'),
+        ]) as complete:
+            result = candidate.extract_candidates_from_chunk({'chunk_id': 'a', 'content': '进程'},
+                llm_client=object(), model='fixture', retry_count=2)
+        self.assertEqual(result, candidate.empty_extraction_result())
+        self.assertIn('$.classes[0].confidence', complete.call_args.kwargs['messages'][1]['content'])
 
     def test_split_retry_inherits_compact_contract(self):
         chunk = {'chunk_id': 'one', 'content': '操作系统管理进程。' * 40}
-        responses = [(json.dumps(candidate.empty_extraction_result()), 'stop')] * 20
+        wire = {'classes': [{'name': '进程', 'evidence': '操作系统管理进程。'}]}
+        responses = [(json.dumps(wire), 'stop')] * 20
         with patch.object(candidate, '_complete_json_text', side_effect=[
                 candidate.OutputTruncatedError('length'), *responses]) as complete, \
                 patch.object(candidate, 'wait_before_retry'):
-            candidate.extract_candidates_from_chunk(chunk, llm_client=object(), model='fixture',
-                compact_output=True, adaptive_retry_chunk_size=180, stream_responses=False)
+            result = candidate.extract_candidates_from_chunk(chunk, llm_client=object(), model='fixture',
+                compact_output=True, adaptive_retry_chunk_size=180, stream_responses=False,
+                full_ontology_indexes={'classes': {'进程': 'Process'}})
         self.assertGreater(complete.call_count, 1)
         for call in complete.call_args_list:
-            self.assertIn('"ontology_mapping": [],', call.kwargs['messages'][1]['content'])
+            self.assertIn('"classes":', call.kwargs['messages'][1]['content'])
+        self.assertTrue(result['candidate_classes'])
+        self.assertEqual({row['matched_existing_class'] for row in result['candidate_classes']}, {'Process'})
 
     def test_config_exposes_output_mode_without_credentials(self):
-        config = OntologyPipelineConfig.from_env(environ={'ONTOLOGY_COMPACT_OUTPUT': 'true'})
+        config = OntologyPipelineConfig.from_env(environ={})
         self.assertTrue(config.compact_output)
         self.assertTrue(public_config(config)['compact_output'])
+        self.assertFalse(OntologyPipelineConfig.from_env(environ={'ONTOLOGY_COMPACT_OUTPUT': 'false'}).compact_output)
 
     def test_checkpoint_reuse_does_not_count_as_fresh_throughput(self):
         chunks = [{'chunk_id': 'one', 'content': 'source'}]

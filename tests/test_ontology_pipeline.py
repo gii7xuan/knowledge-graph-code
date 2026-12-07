@@ -106,6 +106,24 @@ class OntologyPipelineTests(unittest.TestCase):
 
         self.assertEqual(delays, [1.0, 2.0, 4.0, 8.0, 8.0])
 
+    def test_workbench_model_certificate_failure_is_not_retried(self):
+        import ssl
+        from unittest.mock import Mock
+        from llm_runtime import ModelServiceError
+
+        error = ConnectionError('wrapper')
+        error.__cause__ = ssl.SSLCertVerificationError('untrusted certificate')
+        create = Mock(side_effect=error)
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        with patch.object(ontology_candidate, 'wait_before_retry') as wait:
+            with self.assertRaises(ModelServiceError) as raised:
+                ontology_candidate.extract_candidates_from_chunk(
+                    {'chunk_id': 'fixture', 'content': 'Test source.'}, retry_count=4,
+                    llm_client=client, fail_fast_model_errors=True)
+        self.assertEqual(raised.exception.failure['reason_code'], 'MODEL_TLS_CERTIFICATE')
+        create.assert_called_once()
+        wait.assert_not_called()
+
     def test_timeout_fallback_splits_large_chunk_and_limits_output(self):
         empty_result = {field: [] for field in ontology_candidate.RESULT_FIELDS}
 

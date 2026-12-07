@@ -7,7 +7,6 @@ import json
 import time
 import threading
 import os
-import ssl
 from copy import deepcopy
 from types import SimpleNamespace
 from collections import deque
@@ -21,7 +20,8 @@ from document.index_integrity import validate_document_index
 from schema.subontology_retriever import SubOntologyRetriever
 from .candidate_contract import RESPONSE_SCHEMA, normalize_candidate
 from llm_runtime import (CallBudget, JsonCheckpoint, RequestGate, fingerprint,
-                         performance_options, retryable_error, retry_delay, atomic_write_json, boolean)
+                         performance_options, retryable_error, retry_delay, atomic_write_json, boolean,
+                         error_chain, ModelServiceError as ExtractionModelError, model_service_error)
 
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "extraction_v5.txt"
 
@@ -116,41 +116,10 @@ def source_scope(index, chunk, start=None, end=None, neighbors=2):
             "context_end": max([end, *[s["document_end"] for s in nearby]])}
 
 
-def error_chain(error):
-    current, seen = error, set()
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        yield current
-        current = current.__cause__ or current.__context__
-
-
 def connection_failure(error):
     """Smaller text cannot repair a TCP/TLS/pool/protocol connection failure."""
     return any(type(cause).__name__ in {'APIConnectionError', 'ConnectTimeout', 'ConnectError',
         'PoolTimeout', 'RemoteProtocolError', 'ReadError', 'WriteError'} for cause in error_chain(error))
-
-
-class ExtractionModelError(RuntimeError):
-    abort_source_dispatch = True
-
-    def __init__(self, reason_code, message, http_status=None):
-        super().__init__(message)
-        self.failure = {'reason_code': reason_code, 'message': message, 'http_status': http_status}
-
-
-def model_service_error(error):
-    if any(isinstance(cause, ssl.SSLCertVerificationError) for cause in error_chain(error)):
-        return ExtractionModelError('MODEL_TLS_CERTIFICATE', '抽取模型的 TLS 证书校验失败。请在模型设置中选择证书有效的服务地址。')
-    status = getattr(error, 'status_code', None)
-    failures = {
-        401: ('MODEL_AUTHENTICATION', '抽取模型鉴权失败。请检查所选模型的 API Key。'),
-        402: ('MODEL_INSUFFICIENT_BALANCE', '抽取模型余额不足。请处理账户余额或选择其他模型。'),
-        403: ('MODEL_ACCESS_DENIED', '所选账户没有调用该抽取模型的权限。请检查权限或选择其他模型。'),
-    }
-    if status in failures:
-        reason, message = failures[status]
-        return ExtractionModelError(reason, message, status)
-    return None
 
 
 def extract_source_scope(scope, *, index, ontology, llm_client, model, settings=None):
@@ -571,7 +540,11 @@ def run_v4_extraction(args, bridge):
     settings = {**extraction_config, "max_chunks": args.max_chunks}
     options = performance_options(settings)
     settings.update(options)
-    settings['_prompt'] = prompt_template()
+    if settings.get('prompt_path'):
+        prompt_text = Path(settings['prompt_path']).read_text(encoding='utf-8')
+        settings['_prompt'] = (prompt_text, hashlib.sha256(prompt_text.encode('utf-8')).hexdigest())
+    else:
+        settings['_prompt'] = prompt_template()
     settings.setdefault("checkpoint_dir", str(Path(bridge.project_root) / "runs" / "checkpoints" / "source_extraction"))
     pending = Path(bridge.project_root) / "runs" / "v3" / (run_id + ".pending")
     if (pending.parent / run_id).exists():

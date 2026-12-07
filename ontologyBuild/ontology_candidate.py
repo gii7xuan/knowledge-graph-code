@@ -6,6 +6,8 @@ import re
 import sys
 import time
 
+from pydantic import ValidationError
+
 from langchain_text_splitters import (
     MarkdownHeaderTextSplitter,
     RecursiveCharacterTextSplitter,
@@ -13,13 +15,19 @@ from langchain_text_splitters import (
 from tqdm import tqdm
 
 try:
-    from ontologyBuild.ontology_candidate_schema import validate_format_data
+    from ontologyBuild.ontology_candidate_schema import (
+        CompactOntologyExtractionResult, FormatValidationReport, build_schema_issues, validate_format_data,
+    )
+    from ontologyBuild.ontology_adapter import normalize_name
     from ontologyBuild.business_validate import (
         validate_and_process_business_data,
         validate_business_data,
     )
 except ImportError:
-    from ontology_candidate_schema import validate_format_data
+    from ontology_candidate_schema import (
+        CompactOntologyExtractionResult, FormatValidationReport, build_schema_issues, validate_format_data,
+    )
+    from ontology_adapter import normalize_name
     from business_validate import validate_and_process_business_data, validate_business_data
 
 
@@ -237,13 +245,85 @@ RESULT_FIELDS = (
 
 
 def empty_extraction_result():
-    """创建与提示词输出结构一致的空结果。"""
+    """创建供校验、归一与发布使用的空结果。"""
     return {field: [] for field in RESULT_FIELDS}
 
 
-def normalize_extraction_result(parsed, chunk):
-    """保留 LLM 原始结果，并在汇总前执行第一层格式校验。"""
-    validation_report = validate_format_data(parsed)
+def build_compact_ontology_indexes(context):
+    indexes = {}
+    synonyms = context.get('synonym_mapping') or {}
+    if not isinstance(synonyms, dict):
+        synonyms = {}
+    for section, source in (('classes', 'class_list'), ('object_properties', 'object_property_list'),
+                            ('datatype_properties', 'datatype_property_list')):
+        named = {}
+        labels = {}
+        for row in context.get(source) or []:
+            if isinstance(row, str) and (key := normalize_name(row)):
+                named.setdefault(key, row)
+            elif isinstance(row, dict):
+                identity = row.get('id') or row.get('label') or row.get('name') or row.get('field')
+                if not (key := normalize_name(identity)):
+                    continue
+                named.setdefault(key, identity)
+                for field in ('label', 'name', 'field'):
+                    if key := normalize_name(row.get(field)):
+                        labels.setdefault(key, identity)
+        index = {**labels, **named}
+        for name, aliases in synonyms.items():
+            if isinstance(aliases, str):
+                target = index.get(normalize_name(aliases))
+                if target and (key := normalize_name(name)):
+                    index.setdefault(key, target)
+            elif isinstance(aliases, list) and (target := index.get(normalize_name(name))):
+                for alias in aliases:
+                    if isinstance(alias, str) and (key := normalize_name(alias)):
+                        index.setdefault(key, target)
+        indexes[section] = index
+    return indexes
+
+
+def hydrate_compact_result(compact_model, chunk, ontology_context=None, full_ontology_indexes=None):
+    indexes = full_ontology_indexes
+    if indexes is None:
+        indexes = build_compact_ontology_indexes(ontology_context or {})
+    result = empty_extraction_result()
+    for section, candidates in compact_model:
+        for item in candidates:
+            matched = indexes.get(section, {}).get(normalize_name(item.name))
+            row = {
+                'name': item.name, 'normalized_name': item.name,
+                'definition_candidate': item.definition,
+                'status': 'existing' if matched else 'new_candidate',
+                'evidence': [{'chunk_id': chunk['chunk_id'], 'text': text} for text in dict.fromkeys(item.evidence)],
+                'confidence': 0.8, 'reason': None,
+            }
+            if section == 'classes':
+                row.update(parent_candidate=item.parent, matched_existing_class=matched)
+            else:
+                row.update(domain_candidate=item.domain, matched_existing_property=matched)
+                if section == 'object_properties':
+                    row['range_candidate'] = item.range
+                else:
+                    row.update(range_datatype=item.datatype, unit=None, example_value=None)
+            result['candidate_' + section].append(row)
+    return result
+
+
+def is_compact_payload(parsed):
+    return isinstance(parsed, dict) and not any(field in parsed for field in RESULT_FIELDS)
+
+
+def normalize_extraction_result(parsed, chunk, ontology_context=None, full_ontology_indexes=None):
+    """Map compact model output to the same internal contract as historical results."""
+    try:
+        if is_compact_payload(parsed):
+            compact = CompactOntologyExtractionResult.model_validate(parsed)
+            parsed = hydrate_compact_result(compact, chunk, ontology_context, full_ontology_indexes)
+        validation_report = validate_format_data(parsed)
+    except ValidationError as error:
+        validation_report = FormatValidationReport(valid=False, json_valid=True, schema_valid=False,
+                                                   issues=build_schema_issues(error))
     if not validation_report.valid:
         raise SchemaValidationError(
             "LLM 返回结果未通过第一层格式校验: "
@@ -259,7 +339,8 @@ class OutputTruncatedError(ValueError):
 def _complete_json_text(llm_client, request_gate, *, stream_responses, thinking_mode='disabled', **kwargs):
     """Drain SSE inside the gate so stream lifetime counts towards concurrency."""
     from types import SimpleNamespace
-    use_stream = stream_responses and not getattr(llm_client, 'is_mock_ontology_client', False)
+    is_mock = getattr(llm_client, 'is_mock_ontology_client', False) is True
+    use_stream = stream_responses and not is_mock
 
     def consume(client, request):
         response = client.chat.completions.create(**request)
@@ -285,7 +366,7 @@ def _complete_json_text(llm_client, request_gate, *, stream_responses, thinking_
                 close()
 
     def complete(**request):
-        factory = getattr(llm_client, '_ontology_client_factory', None)
+        factory = getattr(llm_client, '__dict__', {}).get('_ontology_client_factory')
         client = factory() if factory else llm_client
         try:
             return consume(client, request)
@@ -297,7 +378,7 @@ def _complete_json_text(llm_client, request_gate, *, stream_responses, thinking_
         kwargs.update(stream=True, stream_options={'include_usage': True})
     if thinking_mode not in {'enabled', 'disabled', 'unset'}:
         raise ValueError('unsupported ontology thinking mode')
-    if thinking_mode != 'unset' and not getattr(llm_client, 'is_mock_ontology_client', False):
+    if thinking_mode != 'unset' and not is_mock:
         kwargs['extra_body'] = {'thinking': {'type': thinking_mode}}
     response = request_gate.call(complete, **kwargs)
     if response.finish_reason in {'length', 'max_tokens', 'incomplete'}:
@@ -305,36 +386,7 @@ def _complete_json_text(llm_client, request_gate, *, stream_responses, thinking_
     return response.text, response.finish_reason
 
 
-def extract_candidates_from_chunk(
-    chunk,
-    retry_count=3,
-    ontology_context=None,
-    llm_client=None,
-    model=None,
-    allow_empty_on_failure=False,
-    max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
-    adaptive_split_on_timeout=True,
-    adaptive_retry_chunk_size=DEFAULT_ADAPTIVE_RETRY_CHUNK_SIZE,
-    adaptive_retry_chunk_overlap=DEFAULT_ADAPTIVE_RETRY_CHUNK_OVERLAP,
-    request_gate=None,
-    split_pool=None,
-    checkpoint=None,
-    checkpoint_namespace="",
-    stream_responses=True,
-    split_depth=0,
-    max_split_depth=2,
-    thinking_mode='disabled',
-    compact_output=False,
-):
-    """调用 LLM，从一个文档片段中抽取候选类别、关系、domain 和 range。"""
-    ontology_context = ontology_context or {}
-    llm_client = llm_client or create_default_client()
-    model = model or MODEL
-    if request_gate is None:
-        options = performance_options({'max_workers': int(os.environ.get('ONTOLOGY_MAX_WORKERS', 2))}, prefix="ONTOLOGY")
-        request_gate = RequestGate(options["max_workers"], options["rpm_limit"], options["tpm_limit"])
-    if not model:
-        raise ValueError("缺少 ONTOLOGY_MODEL，不能执行真实 LLM 本体抽取")
+def legacy_extraction_prompts(chunk, ontology_context):
     class_list = json.dumps(
         ontology_context.get("class_list", []), ensure_ascii=False, indent=2
     )
@@ -634,22 +686,77 @@ chunk_text:
 }}
 """.strip()
 
-    if compact_output:
-        # Keep the six-field contract while avoiding verbose optional material.
-        user_prompt = user_prompt[:user_prompt.index('  "ontology_mapping": [')] + (
-            '  "ontology_mapping": [],\n  "uncertain_candidates": []\n}')
-        compact_rules = (
-            '\n\n【本次精简抽取模式，优先于前述可选候选规则】\n'
-            'ontology_mapping 和 uncertain_candidates 必须固定返回空数组 []。'
-            '不输出无法确认的候选；保留有原文证据的类别、对象属性、数据属性和约束。'
-            'reason 使用简短理由，evidence 使用足以支持候选的最短原文片段。'
-            '不得为缩短输出而遗漏有证据的类别、关系或合法 domain/range 组合。')
-        system_prompt += compact_rules
-        user_prompt += compact_rules
+    return system_prompt, user_prompt
+
+
+def compact_extraction_prompts(chunk, ontology_context):
+    system = (
+        '从 chunk_text 中提取本体候选。仅返回包含 classes、object_properties、datatype_properties 的 JSON 对象。'
+        '每项必填 name 和 evidence，证据为足以支持该项、逐字出自当前片段的最短原文字符串列表。'
+        '优先复用已有类名和属性名。不要将具体实例、泛化词抽为类别。'
+        '同一对象属性有多组明确的定义域和值域时，每组单独输出。'
+        '缺少原文依据时省略对应可选键，尤其不要推测数据类型。无候选的数组可以省略或返回空数组。'
+        '只输出 JSON，无空字符串占位，无 Markdown。'
+    )
+    fields = ('id', 'label', 'name', 'field', 'definition', 'parent', 'domain', 'range', 'datatype')
+    context = {'domain': ontology_context.get('domain'), 'synonyms': ontology_context.get('synonym_mapping', {})}
+    for section in ('class_list', 'object_property_list', 'datatype_property_list'):
+        context[section] = [{key: row[key] for key in fields if row.get(key)} if isinstance(row, dict) else row
+                            for row in ontology_context.get(section) or []]
+    template = {
+        'classes': [{'name': '类名', 'parent': '上位类', 'definition': '定义', 'evidence': ['原文']}],
+        'object_properties': [{'name': '关系名', 'domain': '定义域', 'range': '值域',
+                               'definition': '定义', 'evidence': ['原文']}],
+        'datatype_properties': [{'name': '属性名', 'domain': '定义域', 'datatype': 'string',
+                                 'definition': '定义', 'evidence': ['原文']}],
+    }
+    user = '\n'.join((
+        '已有本体：' + json.dumps(context, ensure_ascii=False, separators=(',', ':')),
+        'datatype 只接受 string、integer、float、boolean、date 或 datetime。',
+        'JSON 结构示例：' + json.dumps(template, ensure_ascii=False, separators=(',', ':')),
+        'chunk_text:\n' + chunk['content'],
+    ))
+    return system, user
+
+
+def extract_candidates_from_chunk(
+    chunk,
+    retry_count=3,
+    ontology_context=None,
+    llm_client=None,
+    model=None,
+    allow_empty_on_failure=False,
+    max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
+    adaptive_split_on_timeout=True,
+    adaptive_retry_chunk_size=DEFAULT_ADAPTIVE_RETRY_CHUNK_SIZE,
+    adaptive_retry_chunk_overlap=DEFAULT_ADAPTIVE_RETRY_CHUNK_OVERLAP,
+    request_gate=None,
+    split_pool=None,
+    checkpoint=None,
+    checkpoint_namespace="",
+    stream_responses=True,
+    split_depth=0,
+    max_split_depth=2,
+    thinking_mode='disabled',
+    compact_output=True,
+    fail_fast_model_errors=False,
+    full_ontology_indexes=None,
+):
+    """调用 LLM，从一个文档片段中抽取候选类别、关系、domain 和 range。"""
+    ontology_context = ontology_context or {}
+    llm_client = llm_client or create_default_client()
+    model = model or MODEL
+    if request_gate is None:
+        options = performance_options({'max_workers': int(os.environ.get('ONTOLOGY_MAX_WORKERS', 2))}, prefix="ONTOLOGY")
+        request_gate = RequestGate(options["max_workers"], options["rpm_limit"], options["tpm_limit"])
+    if not model:
+        raise ValueError("缺少 ONTOLOGY_MODEL，不能执行真实 LLM 本体抽取")
+    prompts = compact_extraction_prompts if compact_output else legacy_extraction_prompts
+    system_prompt, user_prompt = prompts(chunk, ontology_context)
 
     retry_feedback = ""
     attempts = []
-    checkpoint_key = fingerprint(["ontology_request_v1", checkpoint_namespace, system_prompt, user_prompt,
+    checkpoint_key = fingerprint(["ontology_request_v2", checkpoint_namespace, system_prompt, user_prompt,
                                   model, max_output_tokens, stream_responses, thinking_mode, str(getattr(llm_client, "base_url", ""))])
     cached = checkpoint.get(checkpoint_key) if checkpoint else None
     if cached is not None:
@@ -675,9 +782,8 @@ chunk_text:
                 max_tokens=max_output_tokens,
             )
             parsed = json.loads(text)
-            if compact_output and (parsed.get('ontology_mapping') or parsed.get('uncertain_candidates')):
-                raise SchemaValidationError('精简模式要求 ontology_mapping 和 uncertain_candidates 均为空数组')
-            result = normalize_extraction_result(parsed, chunk)
+            result = (normalize_extraction_result(parsed, chunk, ontology_context, full_ontology_indexes)
+                      if is_compact_payload(parsed) else normalize_extraction_result(parsed, chunk))
             if checkpoint:
                 checkpoint.put(checkpoint_key, result)
             return result
@@ -691,6 +797,10 @@ chunk_text:
         except Exception as error:
             if getattr(error, 'abort_source_dispatch', False):
                 raise
+            if fail_fast_model_errors:
+                from llm_runtime import model_service_error
+                if failure := model_service_error(error):
+                    raise failure from None
             chain, cause, seen = [], error, set()
             while cause is not None and id(cause) not in seen:
                 seen.add(id(cause))
@@ -745,6 +855,8 @@ chunk_text:
                             stream_responses=stream_responses,
                             thinking_mode=thinking_mode,
                             compact_output=compact_output,
+                            full_ontology_indexes=full_ontology_indexes,
+                            fail_fast_model_errors=fail_fast_model_errors,
                         )
                 if split_pool is None:
                     with SplitPool(int(os.environ.get('ONTOLOGY_MAX_WORKERS', 2))) as local_pool:
@@ -761,7 +873,8 @@ chunk_text:
                 break
             if isinstance(error, json.JSONDecodeError):
                 retry_feedback = f"上一次输出不是合法 JSON：{error}"
-            elif not retryable_error(error):
+                continue
+            if not retryable_error(error):
                 break
             if attempt < retry_count:
                 wait_before_retry(chunk["chunk_id"], attempt)
@@ -780,7 +893,8 @@ def extract_ontology_candidates(chunks, ontology_context=None, llm_client=None, 
     settings.setdefault('max_workers', int(os.environ.get('ONTOLOGY_MAX_WORKERS', 2)))
     stream_responses = boolean(settings.get('stream_responses', os.environ.get('ONTOLOGY_STREAM_RESPONSES', 'true')))
     thinking_mode = settings.get('thinking_mode', os.environ.get('ONTOLOGY_THINKING_MODE', 'disabled'))
-    compact_output = boolean(settings.get('compact_output', os.environ.get('ONTOLOGY_COMPACT_OUTPUT', 'false')))
+    compact_output = boolean(settings.get('compact_output', os.environ.get('ONTOLOGY_COMPACT_OUTPUT', 'true')))
+    full_ontology_indexes = build_compact_ontology_indexes(ontology_context or {})
     max_output_tokens = int(settings.get('max_output_tokens', os.environ.get('ONTOLOGY_MAX_OUTPUT_TOKENS', 8192)))
     options = performance_options(settings, prefix="ONTOLOGY")
     llm_client = llm_client or create_default_client()
@@ -802,6 +916,7 @@ def extract_ontology_candidates(chunks, ontology_context=None, llm_client=None, 
                 stream_responses=stream_responses, max_output_tokens=max_output_tokens,
                 thinking_mode=thinking_mode,
                 compact_output=compact_output,
+                full_ontology_indexes=full_ontology_indexes,
                 checkpoint=checkpoint, checkpoint_namespace=source_version)
             if checkpoint:
                 checkpoint.put(key, result)

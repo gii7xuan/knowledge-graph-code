@@ -158,6 +158,53 @@ class OntologyCandidateExtractionResult(StrictBaseModel):
     uncertain_candidates: List[UncertainCandidate]
 
 
+def normalize_evidence_texts(value):
+    if isinstance(value, str):
+        value = [value]
+    if isinstance(value, list):
+        return [item.strip() if isinstance(item, str) else item for item in value
+                if not isinstance(item, str) or item.strip()]
+    return value
+
+
+class CompactCandidateClass(StrictBaseModel):
+    name: str = Field(min_length=1)
+    evidence: List[str] = Field(min_length=1)
+    parent: Optional[str] = None
+    definition: Optional[str] = None
+
+    _normalize_empty = field_validator('parent', 'definition', mode='before')(empty_to_none)
+    _normalize_evidence = field_validator('evidence', mode='before')(normalize_evidence_texts)
+
+
+class CompactCandidateObjectProperty(StrictBaseModel):
+    name: str = Field(min_length=1)
+    evidence: List[str] = Field(min_length=1)
+    domain: Optional[str] = None
+    range: Optional[str] = None
+    definition: Optional[str] = None
+
+    _normalize_empty = field_validator('domain', 'range', 'definition', mode='before')(empty_to_none)
+    _normalize_evidence = field_validator('evidence', mode='before')(normalize_evidence_texts)
+
+
+class CompactCandidateDatatypeProperty(StrictBaseModel):
+    name: str = Field(min_length=1)
+    evidence: List[str] = Field(min_length=1)
+    domain: Optional[str] = None
+    datatype: Optional[Literal['string', 'integer', 'float', 'boolean', 'date', 'datetime']] = None
+    definition: Optional[str] = None
+
+    _normalize_empty = field_validator('domain', 'datatype', 'definition', mode='before')(empty_to_none)
+    _normalize_evidence = field_validator('evidence', mode='before')(normalize_evidence_texts)
+
+
+class CompactOntologyExtractionResult(StrictBaseModel):
+    classes: List[CompactCandidateClass] = Field(default_factory=list)
+    object_properties: List[CompactCandidateObjectProperty] = Field(default_factory=list)
+    datatype_properties: List[CompactCandidateDatatypeProperty] = Field(default_factory=list)
+
+
 class FormatValidationIssue(BaseModel):
     """第一层格式校验发现的单个问题。"""
 
@@ -247,6 +294,15 @@ def validate_format_data(data: Any) -> FormatValidationReport:
             issues=build_schema_issues(error),
         )
 
+    return FormatValidationReport(valid=True, json_valid=True, schema_valid=True)
+
+
+def validate_compact_format_data(data: Any) -> FormatValidationReport:
+    try:
+        CompactOntologyExtractionResult.model_validate(data)
+    except ValidationError as error:
+        return FormatValidationReport(valid=False, json_valid=True, schema_valid=False,
+                                      issues=build_schema_issues(error))
     return FormatValidationReport(valid=True, json_valid=True, schema_valid=True)
 
 

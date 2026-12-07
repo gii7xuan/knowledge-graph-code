@@ -46,6 +46,7 @@ from ontologyBuild.document_preprocessor import (
 )
 from ontologyBuild.ontology_candidate import (
     ChunkExtractionError,
+    build_compact_ontology_indexes,
     extract_candidates_from_chunk,
 )
 from ontologyBuild.ontology_normalizer import normalize_candidate_data
@@ -173,6 +174,7 @@ class MockOntologyClient:
         class _Completions:
             def create(self, **kwargs):
                 prompt = "\n".join(message.get("content", "") for message in kwargs.get("messages", []))
+                compact = 'JSON 结构示例：' in prompt
                 chunk_id = "mock_chunk"
                 marker = "chunk_id:"
                 if marker in prompt:
@@ -190,14 +192,16 @@ class MockOntologyClient:
                     if match:
                         name = match.group(1).strip()
                         break
-                result = empty_candidates()
+                result = {} if compact else empty_candidates()
                 evidence = ""
                 for line in chunk_text.splitlines():
                     line = line.strip()
                     if name and name in line:
                         evidence = line
                         break
-                if name and evidence:
+                if name and evidence and compact:
+                    result['classes'] = [{'name': name, 'definition': evidence, 'evidence': [evidence]}]
+                elif name and evidence:
                     result["candidate_classes"].append(
                         {
                             "name": name,
@@ -269,10 +273,13 @@ def extract_with_llm(
     gate = RequestGate(config.ontology_max_workers, config.rpm_limit, config.tpm_limit)
     checkpoint = JsonCheckpoint(config.checkpoint_dir or RUNS_DIR / "checkpoints", config.resume_from_checkpoint)
     source_version = sha256_file(SCRIPT_DIR / "ontology_candidate.py")
+    full_context = getattr(context_builder, 'full_context', None)
+    full_ontology_indexes = build_compact_ontology_indexes(full_context) if full_context is not None else None
+    checkpoint_namespace = fingerprint([source_version, full_ontology_indexes])
     started = time.monotonic()
     def extract(chunk):
         context = context_builder.for_chunk(chunk)
-        key = fingerprint(["ontology_chunk_v2", source_version, chunk, context, config.model,
+        key = fingerprint(["ontology_chunk_v3", checkpoint_namespace, chunk, context, config.model,
                            config.openai_base_url or config.qwen_base_url, config.extraction_engine,
                            config.max_output_tokens, config.stream_responses, config.thinking_mode, config.compact_output, config.adaptive_retry_chunk_size, config.adaptive_retry_chunk_overlap])
         try:
@@ -289,7 +296,9 @@ def extract_with_llm(
                     adaptive_retry_chunk_size=config.adaptive_retry_chunk_size,
                     adaptive_retry_chunk_overlap=config.adaptive_retry_chunk_overlap,
                     request_gate=gate, split_pool=split_pool,
-                    checkpoint=checkpoint, checkpoint_namespace=source_version,
+                    checkpoint=checkpoint, checkpoint_namespace=checkpoint_namespace,
+                    full_ontology_indexes=full_ontology_indexes,
+                    fail_fast_model_errors=config.fail_fast_model_errors,
                 )
                 checkpoint.put(key, chunk_result)
             count = sum(len(chunk_result.get(field, [])) for field in RESULT_FIELDS)
@@ -406,6 +415,7 @@ def run_ontology_pipeline(
     llm_ontology_reviewer=None,
     resume_successes_path=None,
     retry_failed_run_path=None,
+    book_source: Path | None = None,
 ) -> dict[str, Any]:
     config = config or OntologyPipelineConfig.from_env()
     config.validate()
@@ -415,7 +425,7 @@ def run_ontology_pipeline(
     if not markdown_path.exists() or markdown_path.suffix.lower() not in {".md", ".markdown"}:
         raise ValueError("请选择存在的 Markdown 文档")
     from document.corpus_registry import ensure_model_source
-    ensure_model_source(markdown_path, PROJECT_ROOT)
+    ensure_model_source(markdown_path, PROJECT_ROOT, book_source=book_source)
 
     run_id = f"{now_stamp()}_{hashlib.sha1(str(markdown_path).encode('utf-8')).hexdigest()[:8]}"
     run_dir = create_run_dir(run_id)
@@ -552,10 +562,8 @@ def run_ontology_pipeline(
             write_json(run_dir / "manifest.json", manifest)
             if progress_callback:
                 progress_callback(manifest)
-        if retry_failed_run_path:
-            extraction_progress({'completed_chunks': 0, 'total_chunks': len(extraction_chunks),
-                'failed_chunks': 0, 'resumed_chunks': 0, 'elapsed_seconds': 0.0,
-                'model_calls': 0})
+        extraction_progress({'completed_chunks': 0, 'total_chunks': len(extraction_chunks),
+            'failed_chunks': 0, 'resumed_chunks': 0, 'elapsed_seconds': 0.0, 'model_calls': 0})
         raw_candidates, chunk_status, extraction_stats = extract_with_llm(
             extraction_chunks,
             config=config,

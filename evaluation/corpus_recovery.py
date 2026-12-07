@@ -174,7 +174,7 @@ def repair_known_ontology(engine, job):
         try:
             extracted = extract_candidates_from_chunk(chunk, retry_count=1, ontology_context=context,
                 llm_client=SDKAdapter(client), model=client.model_id, max_output_tokens=8192,
-                adaptive_split_on_timeout=False)
+                adaptive_split_on_timeout=False, compact_output=False)
             result = {'status': 'recovered', 'scope': scope, 'result': extracted}
         except CorpusBudgetStopped:
             raise

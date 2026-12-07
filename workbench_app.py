@@ -70,19 +70,25 @@ def rel_path(path):
     return str(Path(path).resolve().relative_to(ROOT)).replace("\\", "/")
 
 
-def safe_markdown_path(value):
+def local_markdown_path(value):
     if not value:
         raise ValueError("请选择 Markdown 文档")
     path = (ROOT / value).resolve()
     if MDFILES_DIR.resolve() not in path.parents or not path.is_file() or path.suffix.lower() not in {".md", ".markdown"}:
         raise ValueError("请选择 mdfiles 目录内存在的 Markdown 文档")
-    ensure_model_source(path, ROOT)
     return path
+
+
+def safe_markdown_path(value, *, book_source=None):
+    return ensure_model_source(local_markdown_path(value), ROOT, book_source=book_source)
 
 
 def list_markdown_files():
     if not MDFILES_DIR.exists():
         return []
+    active = active_corpus_path(ROOT)
+    if active is not None:
+        return [rel_path(active)]
     return sorted(rel_path(path) for path in MDFILES_DIR.rglob('*') if path.is_file() and path.suffix.lower() in {'.md', '.markdown'} and MDFILES_DIR.resolve() in path.resolve().parents)
 
 
@@ -119,7 +125,7 @@ def bind_book_payload(payload):
     if payload.get('book_id'):
         catalog = book_catalog()
         path = catalog.path_for(payload['book_id'])
-        if payload.get('markdown_path') and safe_markdown_path(payload['markdown_path']) != path.resolve():
+        if payload.get('markdown_path') and local_markdown_path(payload['markdown_path']) != path.resolve():
             raise ValueError('书籍与 Markdown 路径不一致')
         payload['markdown_path'] = rel_path(path)
         payload['book_id'] = catalog.book_id(path)
@@ -440,23 +446,31 @@ def triplet_status():
     }
 
 
+def default_model_certificate_file(model_config):
+    from extract_triplets.tls import CERTIFICATE_FILE_ENV, pinned_tls_context, provisioned_certificate_path
+
+    if model_config.get('id') != 'default':
+        return None
+    certificate_file = os.environ.get(CERTIFICATE_FILE_ENV)
+    if not certificate_file:
+        provisioned = provisioned_certificate_path(model_config['base_url'], ROOT / 'config' / 'workbench_tls')
+        if provisioned and provisioned.is_file():
+            certificate_file = provisioned
+    if certificate_file:
+        pinned_tls_context(model_config['base_url'], certificate_file)
+        return Path(certificate_file).resolve()
+    return None
+
+
 def start_triplet_extraction(payload):
     global triplet_job
-    from extract_triplets.tls import CERTIFICATE_FILE_ENV, pinned_tls_context, provisioned_certificate_path
+    from extract_triplets.tls import CERTIFICATE_FILE_ENV
 
     payload = bind_book_payload(payload)
     markdown_path = safe_markdown_path(payload.get("markdown_path"))
     output_stem = sanitize_stem(payload.get("output_stem") or default_stem(markdown_path))
     model_config = resolve_model_config(payload.get("model_id"))
-    certificate_file = None
-    if model_config.get('id') == 'default':
-        certificate_file = os.environ.get(CERTIFICATE_FILE_ENV)
-        if not certificate_file:
-            provisioned = provisioned_certificate_path(model_config['base_url'], ROOT / 'config' / 'workbench_tls')
-            if provisioned and provisioned.is_file():
-                certificate_file = provisioned
-    if certificate_file:
-        pinned_tls_context(model_config['base_url'], certificate_file)
+    certificate_file = default_model_certificate_file(model_config)
     from llm_runtime import performance_options
     performance = performance_options({'max_workers': 4, **payload})
     options = extraction_options(payload)
@@ -592,9 +606,11 @@ def publish_ontology_import(payload):
     return {"status": "published", **release.binding(), "application_profile": release.application_profile}
 
 
-def ontology_build_status():
+def ontology_build_status(book_id=None):
     with ontology_lock:
         result = ontology_job.copy()
+    if book_id is not None and result.get('book_id') != book_id:
+        return {'exists': False, 'running': False}
     progress = result.get('progress') or {}
     seconds = elapsed(result.get('started_at'), result.get('finished_at'))
     done, total = progress.get('completed_chunks', 0), progress.get('total_chunks', 0)
@@ -602,7 +618,8 @@ def ontology_build_status():
     return result
 
 
-def run_ontology_build(markdown_path, review_mode, reviewer, base_policy, model_config, *, performance=None):
+def run_ontology_build(markdown_path, review_mode, reviewer, base_policy, model_config, *, performance=None,
+                       book_source=None):
     global ontology_job
     try:
         def progress(manifest):
@@ -618,6 +635,9 @@ def run_ontology_build(markdown_path, review_mode, reviewer, base_policy, model_
             model_config=model_config,
             performance=performance,
             progress_callback=progress,
+            book_source=book_source,
+            fail_fast_model_errors=True,
+            tls_certificate_file=default_model_certificate_file(model_config),
         )
         with ontology_data_lock:
             result = ontology.review_result_for_build(manifest, review_mode, reviewer)
@@ -630,7 +650,8 @@ def run_ontology_build(markdown_path, review_mode, reviewer, base_policy, model_
             cache_ontology_result(result)
     except Exception as exc:
         with ontology_lock:
-            ontology_job = {**ontology_job, "running": False, "error": str(exc), "finished_at": now_iso()}
+            ontology_job = {**ontology_job, "running": False, "stage": "failed", "run_status": "failed",
+                            "error": str(exc), "failure": getattr(exc, 'failure', None), "finished_at": now_iso()}
     else:
         with ontology_lock:
             ontology_job = {
@@ -651,7 +672,8 @@ def run_ontology_build(markdown_path, review_mode, reviewer, base_policy, model_
 def start_ontology_build(payload):
     global ontology_job
     payload = bind_book_payload(payload)
-    markdown_path = safe_markdown_path(payload.get("markdown_path"))
+    book_source = local_markdown_path(payload['markdown_path']) if payload.get('book_id') else None
+    markdown_path = safe_markdown_path(payload.get('markdown_path'), book_source=book_source)
     review_mode = payload.get("review_mode", "manual")
     if review_mode not in {"manual", "hybrid", "auto"}:
         raise ValueError("review_mode 必须是 manual/hybrid/auto")
@@ -683,7 +705,7 @@ def start_ontology_build(payload):
         threading.Thread(
             target=run_ontology_build,
             args=(markdown_path, review_mode, reviewer, base_policy, model_config),
-            kwargs={"performance": performance},
+            kwargs={"performance": performance, "book_source": book_source},
             daemon=True,
             name="ontology-build",
         ).start()
@@ -976,7 +998,7 @@ class WorkbenchHandler(triplets.ReviewHandler, ontology.OntologyBuildHandler):
             elif path == "/api/triplet/status":
                 self.send_json(triplet_status())
             elif path == "/api/ontology/build-status":
-                self.send_json(ontology_build_status())
+                self.send_json(ontology_build_status(query.get('book_id', [None])[0]))
             else:
                 frontend_path = frontend_file_for(path)
                 if frontend_path:

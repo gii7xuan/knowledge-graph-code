@@ -45,7 +45,7 @@ class OntologyPipelineConfig:
     max_output_tokens: int = 8192
     stream_responses: bool = True
     thinking_mode: str = 'disabled'
-    compact_output: bool = False
+    compact_output: bool = True
     adaptive_retry_chunk_size: int = 400
     adaptive_retry_chunk_overlap: int = 40
     base_policy: str = "strict"
@@ -68,6 +68,8 @@ class OntologyPipelineConfig:
     skip_llm_ontology_review: bool = True
     skip_human_ontology_review: bool = True
     auto_publish_ontology: bool = True
+    fail_fast_model_errors: bool = False
+    tls_certificate_file: str = ''
 
     @classmethod
     def from_env(cls, environ: Optional[dict[str, str]] = None, **overrides: Any) -> "OntologyPipelineConfig":
@@ -107,7 +109,7 @@ class OntologyPipelineConfig:
             "max_output_tokens": int_env("ONTOLOGY_MAX_OUTPUT_TOKENS", 8192),
             "stream_responses": boolean(env.get('ONTOLOGY_STREAM_RESPONSES', 'true')),
             "thinking_mode": env.get('ONTOLOGY_THINKING_MODE', 'disabled').strip().lower(),
-            "compact_output": boolean(env.get('ONTOLOGY_COMPACT_OUTPUT', 'false')),
+            "compact_output": boolean(env.get('ONTOLOGY_COMPACT_OUTPUT', 'true')),
             "adaptive_retry_chunk_size": int_env("ONTOLOGY_ADAPTIVE_RETRY_CHUNK_SIZE", 400),
             "adaptive_retry_chunk_overlap": int_env("ONTOLOGY_ADAPTIVE_RETRY_CHUNK_OVERLAP", 40),
             "base_policy": env.get("ONTOLOGY_BASE_POLICY", "strict").strip().lower(),
@@ -226,6 +228,10 @@ def create_llm_client(config: OntologyPipelineConfig, *, environ: Optional[dict[
             timeout=config.timeout_seconds,
             max_retries=0,
         )
+    verify = llm_verify_ssl(environ)
+    if config.tls_certificate_file:
+        from extract_triplets.tls import pinned_tls_context
+        verify = pinned_tls_context(base_url, config.tls_certificate_file)
     client = OpenAI(
         api_key=api_key,
         base_url=base_url,
@@ -234,7 +240,7 @@ def create_llm_client(config: OntologyPipelineConfig, *, environ: Optional[dict[
         http_client=httpx.Client(
             timeout=config.timeout_seconds,
             trust_env=False,
-            verify=llm_verify_ssl(environ),
+            verify=verify,
             limits=httpx.Limits(max_connections=max(16, config.ontology_max_workers * 2),
                                 max_keepalive_connections=max(8, config.ontology_max_workers)),
         ),

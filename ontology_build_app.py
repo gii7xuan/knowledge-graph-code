@@ -4,7 +4,7 @@ import os
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from document.corpus_registry import active_corpus_path, ensure_model_source
+from document.corpus_registry import active_corpus_path
 from urllib.parse import urlparse
 
 from ontologyBuild.candidate_validator import annotate_legacy_candidate
@@ -221,11 +221,13 @@ def normalize_base_policy(value):
 
 
 def run_extraction(markdown_path, review_mode=None, base_policy=None, model_config=None,
-                   performance=None, progress_callback=None):
-    ensure_model_source(markdown_path, ROOT)
+                   performance=None, progress_callback=None, *, book_source=None,
+                   fail_fast_model_errors=False, tls_certificate_file=None):
     overrides = {
         "review_mode": review_mode or os.environ.get("ONTOLOGY_REVIEW_MODE", "manual"),
         "base_policy": normalize_base_policy(base_policy),
+        "fail_fast_model_errors": fail_fast_model_errors,
+        "tls_certificate_file": str(tls_certificate_file or ''),
     }
     if model_config:
         overrides.update({
@@ -246,7 +248,7 @@ def run_extraction(markdown_path, review_mode=None, base_policy=None, model_conf
                 from llm_runtime import boolean
                 overrides[name] = boolean(performance[name])
     config = OntologyPipelineConfig.from_env(**overrides)
-    return run_ontology_pipeline(markdown_path, config, progress_callback=progress_callback)
+    return run_ontology_pipeline(markdown_path, config, progress_callback=progress_callback, book_source=book_source)
 
 
 def review_result_for_build(manifest, review_mode, reviewer):

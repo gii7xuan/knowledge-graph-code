@@ -27,11 +27,11 @@ def active_corpus_path(root):
     return source
 
 
-def ensure_model_source(path, root):
-    """Guard user-selectable book files; isolated fixtures outside mdfiles are unaffected."""
+def ensure_model_source(path, root, *, book_source=None):
+    """Require the active experiment source unless the workbench resolved a specific book."""
     path, root = Path(path).resolve(), Path(root).resolve()
     if path.is_relative_to(root / 'mdfiles'):
         active = active_corpus_path(root)
-        if active is not None and path != active:
+        if active is not None and path != active and path != book_source:
             raise ValueError('当前实验已绑定过滤语料，请选择当前过滤版本；原始分段仅用于归档')
     return path
