@@ -1,15 +1,15 @@
 {
   "schema_version": "review_config_v1",
   "extraction": {
-    "chunk_size": 350,
-    "chunk_overlap": 80
+    "chunk_size": 1000,
+    "chunk_overlap": 120
   },
   "mode": "active",
   "validator_contract_version": "validator_response_v8",
   "validator_prompt_version": "triple_validator_v8_compact_v7",
   "request_pool": {
     "enabled": true,
-    "max_workers": 6,
+    "max_workers": 12,
     "max_requests_per_worker": 128
   },
   "response_correction": {
@@ -138,21 +138,26 @@
       "family_env": "KG_JUDGE_A_FAMILY",
       "api_key_env": "KG_JUDGE_A_API_KEY",
       "base_url_env": "KG_JUDGE_A_BASE_URL",
-      "stream_responses": true
+      "stream_responses": true,
+      "thinking_mode": "disabled"
     },
     {
       "id": "judge_b",
       "model_env": "KG_JUDGE_B_MODEL",
       "family_env": "KG_JUDGE_B_FAMILY",
       "api_key_env": "KG_JUDGE_B_API_KEY",
-      "base_url_env": "KG_JUDGE_B_BASE_URL"
+      "base_url_env": "KG_JUDGE_B_BASE_URL",
+      "thinking_mode": "disabled",
+      "stream_responses": true
     },
     {
       "id": "judge_c",
       "model_env": "KG_JUDGE_C_MODEL",
       "family_env": "KG_JUDGE_C_FAMILY",
       "api_key_env": "KG_JUDGE_C_API_KEY",
-      "base_url_env": "KG_JUDGE_C_BASE_URL"
+      "base_url_env": "KG_JUDGE_C_BASE_URL",
+      "thinking_mode": "disabled",
+      "stream_responses": true
     }
   ],
   "consensus": {
@@ -175,7 +180,7 @@
     "total_timeout_seconds": 360,
     "max_retries_per_request": 1,
     "max_parallel_validators": 3,
-    "max_parallel_candidates": 2
+    "max_parallel_candidates": 4
   },
   "calibration": {
     "enabled": true,
@@ -217,15 +222,27 @@
     "version": "axis_weighting_v2",
     "auto_load_reliability": true,
     "reliability_window_size": 200,
-    "thresholds": {"source": 0.65, "expression": 0.65, "mapping": 0.60, "scope": 0.60},
-    "min_available_mass": 0.60,
+    "thresholds": {
+      "source": 0.65,
+      "expression": 0.65,
+      "mapping": 0.6,
+      "scope": 0.6
+    },
+    "min_available_mass": 0.6,
     "min_opinions": 2,
     "min_families": 2,
     "max_seat_weight": 0.49,
     "prior": 0.5,
     "prior_strength": 6.0,
     "min_history_samples": 10,
-    "disagreement_margin": {"mapping": 0.45, "scope": 0.45},
-    "seat_weights": {"judge_a": 0.36, "judge_b": 0.36, "judge_c": 0.28}
+    "disagreement_margin": {
+      "mapping": 0.45,
+      "scope": 0.45
+    },
+    "seat_weights": {
+      "judge_a": 0.36,
+      "judge_b": 0.36,
+      "judge_c": 0.28
+    }
   }
 }

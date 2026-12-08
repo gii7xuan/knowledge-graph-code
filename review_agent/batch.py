@@ -74,17 +74,22 @@ def versions_for(config):
     return {**versions,**validator_versions(config)}
 
 
-def _candidate_worker(sender, payload):
-    """Everything able to block is owned by this disposable process."""
-    repository = ReviewRepository(payload["database"])
-    repository.job_lease_binding=payload.get('job_binding')
-    repository.request_pool_endpoint=payload.get('request_pool_endpoint')
+def _execute_candidate_payload(payload, cache=None):
+    """Execute one candidate audit, reusing cached document/ontology/calibrator when available."""
+    cache = cache if cache is not None else {}
+    db_path = payload["database"]
+    repos = cache.setdefault("repos", {})
+    repository = repos.get(db_path)
+    if repository is None:
+        repository = ReviewRepository(db_path)
+        repos[db_path] = repository
+    repository.job_lease_binding = payload.get('job_binding')
+    repository.request_pool_endpoint = payload.get('request_pool_endpoint')
     try:
         from .run_control import drain_before_new_candidate
-        paused=drain_before_new_candidate(repository,payload)
+        paused = drain_before_new_candidate(repository, payload)
         if paused is not None:
-            sender.send(paused)
-            return
+            return paused
         from confidence.calibrator import TripleCalibrator, load_calibrator
         from confidence.risk_policy import RiskPolicy, load_policy
         from document.hierarchy_index import load_document_index
@@ -93,12 +98,33 @@ def _candidate_worker(sender, payload):
         from .orchestrator import ReviewOrchestrator
 
         config = payload["config"]
-        manifest = repository.get_run(payload["run_id"])
-        document = load_document_index(manifest["document_path"], manifest.get("source_index_hash"),
-                                       require_verified=manifest.get("candidate_contract_version") == "extraction_candidate_v4")
+        run_key = (db_path, payload["run_id"])
+        manifests = cache.setdefault("manifests", {})
+        manifest = manifests.get(run_key)
+        if manifest is None:
+            manifest = repository.get_run(payload["run_id"])
+            manifests[run_key] = manifest
+
+        doc_key = (manifest["document_path"], manifest.get("source_index_hash"),
+                   manifest.get("candidate_contract_version") == "extraction_candidate_v4")
+        documents = cache.setdefault("documents", {})
+        document = documents.get(doc_key)
+        if document is None:
+            document = load_document_index(manifest["document_path"], manifest.get("source_index_hash"),
+                                           require_verified=manifest.get("candidate_contract_version") == "extraction_candidate_v4")
+            documents[doc_key] = document
+
         candidate = repository.get_revision(payload["candidate_id"], payload["revision"])
-        guard = OntologyGuard(load_snapshot(candidate.get("ontology_path") or manifest["ontology_path"],
-                                           candidate.get("ontology_version") or manifest.get("ontology_hash")))
+        onto_path = candidate.get("ontology_path") or manifest["ontology_path"]
+        onto_ver = candidate.get("ontology_version") or manifest.get("ontology_hash")
+        onto_key = (onto_path, onto_ver)
+        snapshots = cache.setdefault("ontology_snapshots", {})
+        snapshot = snapshots.get(onto_key)
+        if snapshot is None:
+            snapshot = load_snapshot(onto_path, onto_ver)
+            snapshots[onto_key] = snapshot
+        guard = OntologyGuard(snapshot)
+
         calibration = config.get("calibration") or {}
         root = Path(__file__).resolve().parents[1]
 
@@ -109,30 +135,67 @@ def _candidate_worker(sender, payload):
             return str(path if path.is_absolute() else root / path)
 
         model, policy = resolved(calibration.get("model_path")), resolved(calibration.get("policy_path"))
+        calibrators = cache.setdefault("calibrators", {})
+        if model not in calibrators:
+            calibrators[model] = load_calibrator(model) if model else TripleCalibrator()
+        policies = cache.setdefault("policies", {})
+        if policy not in policies:
+            policies[policy] = load_policy(policy) if policy else RiskPolicy()
+
         def should_stop():
             job_id = payload.get("job_id")
             return bool(job_id and repository.get_job(job_id).get("cancel_requested"))
 
         orchestrator = ReviewOrchestrator(repository, guard, _configured_validators(config),
-            calibrator=load_calibrator(model) if model else TripleCalibrator(),
-            risk_policy=load_policy(policy) if policy else RiskPolicy(), config=config,
+            calibrator=calibrators[model],
+            risk_policy=policies[policy], config=config,
             planner_client=create_planner_client(config), should_cancel=should_stop)
         result = orchestrator.audit_candidate(payload["candidate_id"], payload["revision"], document,
             context={"audit_id": payload["audit_id"], "memory_snapshot_id": payload["memory_snapshot_id"],
                      "execution_id": payload["execution_id"], "execution_version": "bounded_batch_v1",
                      "request_cache_namespace": payload.get("request_cache_namespace", "default"),
                      "job_id": payload.get("job_id"),
-                     **({'experiment_id':payload['experiment_id']} if payload.get('experiment_id') else {}),
+                     **({'experiment_id': payload['experiment_id']} if payload.get('experiment_id') else {}),
                      "execution_deadline_epoch": payload["deadline_epoch"]})
         status = repository.get_audit(payload["candidate_id"], payload["audit_id"])["status"]
-        sender.send({"status": "completed" if status == "completed" else status, "result": result})
+        return {"status": "completed" if status == "completed" else status, "result": result}
     except AuditPaused as exc:
-        sender.send({"status": "paused", "reason_code": "INSUFFICIENT_BALANCE", "vote": exc.vote})
+        return {"status": "paused", "reason_code": "INSUFFICIENT_BALANCE", "vote": exc.vote}
     except Exception as exc:
         repository.finish_incomplete_audit(payload["audit_id"], "failed", {"error": str(exc)})
-        sender.send({"status": "failed", "error": str(exc)})
+        return {"status": "failed", "error": str(exc)}
+
+
+def _candidate_worker(sender, payload):
+    """Everything able to block is owned by this disposable process."""
+    try:
+        sender.send(_execute_candidate_payload(payload))
     finally:
         sender.close()
+
+
+def _persistent_candidate_worker(task_receiver, result_sender):
+    """Warm, killable candidate worker that caches document/ontology/calibrator across tasks."""
+    cache = {}
+    try:
+        while True:
+            try:
+                payload = task_receiver.recv()
+            except (EOFError, OSError):
+                break
+            if payload is None:
+                break
+            outcome = _execute_candidate_payload(payload, cache=cache)
+            try:
+                result_sender.send(outcome)
+            except (BrokenPipeError, OSError):
+                break
+    finally:
+        for pipe in (task_receiver, result_sender):
+            try:
+                pipe.close()
+            except OSError:
+                pass
 
 
 def _stop_process(process):
@@ -233,9 +296,39 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
              "progress_write_failures": 0, "progress_file_stale": False}
     state['contract_upgrade_deferred']=upgrade_deferred
     ctx = multiprocessing.get_context("spawn")
+    use_persistent_pool = _worker_target is None
+    idle_slots = []
     active, index = {}, 0
     last_progress, last_published = None, 0.0
     last_write_warning = None
+
+    def _start_persistent_slot():
+        task_rx, task_tx = ctx.Pipe(duplex=False)
+        result_rx, result_tx = ctx.Pipe(duplex=False)
+        proc = ctx.Process(target=_persistent_candidate_worker, args=(task_rx, result_tx),
+                           name="review-candidate")
+        try:
+            proc.start()
+        except BaseException:
+            for p in (task_rx, task_tx, result_rx, result_tx):
+                p.close()
+            raise
+        task_rx.close()
+        result_tx.close()
+        return {"process": proc, "task_tx": task_tx, "result_rx": result_rx}
+
+    def _close_slot(slot, *, force_kill=False):
+        if not force_kill and slot["process"].is_alive():
+            try:
+                slot["task_tx"].send(None)
+            except (BrokenPipeError, OSError):
+                pass
+        for p in (slot["task_tx"], slot["result_rx"]):
+            try:
+                p.close()
+            except OSError:
+                pass
+        _stop_process(slot["process"])
 
     def publish():
         nonlocal last_progress, last_published, last_write_warning
@@ -266,12 +359,26 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
         if on_progress:
             on_progress(progress)
 
-    def reap(connection, outcome):
+    def reap(connection, outcome, *, kill_slot=False):
         worker = active.pop(connection)
         payload = worker["payload"]
-        _stop_process(worker["process"])
-        connection.close()
         status = outcome.get("status", "failed")
+        slot = worker.get("slot")
+        if slot is not None:
+            reusable = (
+                not kill_slot
+                and status in {"completed", "superseded", "failed"}
+                and slot["process"].is_alive()
+                and not state.get("paused")
+                and not state.get("cancelled")
+            )
+            if reusable:
+                idle_slots.append(slot)
+            else:
+                _close_slot(slot, force_kill=True)
+        else:
+            _stop_process(worker["process"])
+            connection.close()
         if status not in {"completed",'superseded'}:
             repository.finish_incomplete_audit(payload["audit_id"],
                 status if status in {"timeout", "paused", "interrupted"} else "failed", outcome)
@@ -341,18 +448,37 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
                         payload["audit_id"] = resume["audit_id"]
                         payload["deadline_epoch"] = min(payload["deadline_epoch"],
                             resume["context"].get("execution_deadline_epoch", payload["deadline_epoch"]))
-                receiver, sender = ctx.Pipe(duplex=False)
-                process = ctx.Process(target=_worker_target or _candidate_worker, args=(sender, payload),
-                                      name="review-candidate")
                 began = time.monotonic()
-                try:
-                    process.start()
-                except BaseException:
-                    receiver.close()
+                if use_persistent_pool:
+                    slot = None
+                    while idle_slots:
+                        candidate_slot = idle_slots.pop()
+                        if candidate_slot["process"].is_alive():
+                            slot = candidate_slot
+                            break
+                        _close_slot(candidate_slot, force_kill=True)
+                    if slot is None:
+                        slot = _start_persistent_slot()
+                    try:
+                        slot["task_tx"].send(payload)
+                    except (BrokenPipeError, OSError):
+                        _close_slot(slot, force_kill=True)
+                        slot = _start_persistent_slot()
+                        slot["task_tx"].send(payload)
+                    active[slot["result_rx"]] = {"process": slot["process"], "payload": payload,
+                                                 "started": began, "slot": slot}
+                else:
+                    receiver, sender = ctx.Pipe(duplex=False)
+                    process = ctx.Process(target=_worker_target or _candidate_worker, args=(sender, payload),
+                                          name="review-candidate")
+                    try:
+                        process.start()
+                    except BaseException:
+                        receiver.close()
+                        sender.close()
+                        raise
                     sender.close()
-                    raise
-                sender.close()
-                active[receiver] = {"process": process, "payload": payload, "started": began}
+                    active[receiver] = {"process": process, "payload": payload, "started": began}
             ready = wait(list(active), timeout=.1) if active else []
             outcomes = []
             for connection in ready:
@@ -371,7 +497,7 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
             for connection, worker in list(active.items()):
                 if time.monotonic() - worker["started"] >= timeout or time.time() >= worker["payload"]["deadline_epoch"]:
                     reap(connection, {"status": "timeout", "reason_code": "HARD_CANDIDATE_TIMEOUT",
-                                      "error": "candidate exceeded its total hard deadline"})
+                                      "error": "candidate exceeded its total hard deadline"}, kill_slot=True)
                 elif not worker["process"].is_alive():
                     # On Windows the process handle can become signalled a few milliseconds
                     # before the pipe's feeder thread makes the final result observable.  Give
@@ -394,7 +520,9 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
     finally:
         try:
             for connection in list(active):
-                reap(connection, {"status": "interrupted", "reason_code": "BATCH_" + state["status"].upper()})
+                reap(connection, {"status": "interrupted", "reason_code": "BATCH_" + state["status"].upper()}, kill_slot=True)
+            while idle_slots:
+                _close_slot(idle_slots.pop())
             state["finished_at_epoch"] = time.time()
             publish()
         finally:

@@ -20,6 +20,20 @@ import threading
 import time
 
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024
+POOL_SUPPORTED_TASK_TYPES = frozenset({
+    'triple_review',
+    'auto_review_model_task',
+    'candidate_revision_review',
+    'candidate_dispute_review',
+    'candidate_dispute_repair',
+    'candidate_semantic_recheck_v1',
+    'ontology_review',
+    'ontology_competency_review',
+    'ontology_vote_clarification',
+    'ontology_coverage_assessment_v1',
+    'ontology_definition_audit_v1',
+    'planner_action',
+})
 
 
 def _receive(connection):
@@ -148,7 +162,7 @@ class RequestPool:
         self._thread.start()
 
     def submit(self,descriptor):
-        if descriptor['task_type']!='triple_review':raise ValueError('pool only accepts triple reviews')
+        if descriptor['task_type'] not in POOL_SUPPORTED_TASK_TYPES:raise ValueError('unsupported task_type for request pool')
         from .repository import ReviewRepository
         attempt=ReviewRepository(descriptor['database']).request_attempt(descriptor['attempt_id'])
         if (not attempt or attempt['state']!='running' or attempt['owner_token']!=descriptor['owner']

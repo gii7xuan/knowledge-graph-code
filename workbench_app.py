@@ -192,7 +192,7 @@ def workbench_summary(query):
 def extraction_options(payload):
     from llm_runtime import boolean
     result = {}
-    for key, default, low, high in (('chunk_size', 600, 100, 50000), ('max_output_tokens', 4096, 256, 131072), ('split_depth', 2, 0, 2)):
+    for key, default, low, high in (('chunk_size', 1000, 100, 50000), ('max_output_tokens', 4096, 256, 131072), ('split_depth', 2, 0, 2)):
         value = int(payload.get(key, default))
         if not low <= value <= high:
             raise ValueError(f'{key} 必须在 {low} 至 {high} 之间')
@@ -467,12 +467,13 @@ def start_triplet_extraction(payload):
     from extract_triplets.tls import CERTIFICATE_FILE_ENV
 
     payload = bind_book_payload(payload)
-    markdown_path = safe_markdown_path(payload.get("markdown_path"))
+    book_source = local_markdown_path(payload['markdown_path']) if payload.get('book_id') else None
+    markdown_path = safe_markdown_path(payload.get('markdown_path'), book_source=book_source)
     output_stem = sanitize_stem(payload.get("output_stem") or default_stem(markdown_path))
     model_config = resolve_model_config(payload.get("model_id"))
     certificate_file = default_model_certificate_file(model_config)
     from llm_runtime import performance_options
-    performance = performance_options({'max_workers': 4, **payload})
+    performance = performance_options({'max_workers': 8, **payload})
     options = extraction_options(payload)
     release_value = payload.get("ontology_release") or "current"
     book_release_path = None
@@ -516,6 +517,7 @@ def start_triplet_extraction(payload):
             'EXTRACTION_PARTIAL_KEEP': str(options['partial_keep']).lower(),
             'KG_ENABLE_THINKING': str(options['enable_thinking']).lower(),
             'KG_BOOK_ID': str(payload.get('book_id') or ''),
+            'KG_WORKBENCH_FULL_BOOK_EXTRACTION': str(bool(book_source)).lower(),
             "TRIPLET_MARKDOWN_FILE": str(markdown_path),
             "TRIPLET_OUTPUT_JSON": str(outputs["accepted"]),
             "TRIPLET_REJECTED_JSON": str(outputs["rejected"]),
@@ -619,7 +621,7 @@ def ontology_build_status(book_id=None):
 
 
 def run_ontology_build(markdown_path, review_mode, reviewer, base_policy, model_config, *, performance=None,
-                       book_source=None):
+                       book_source=None, resume_successes_path=None):
     global ontology_job
     try:
         def progress(manifest):
@@ -638,6 +640,7 @@ def run_ontology_build(markdown_path, review_mode, reviewer, base_policy, model_
             book_source=book_source,
             fail_fast_model_errors=True,
             tls_certificate_file=default_model_certificate_file(model_config),
+            resume_successes_path=resume_successes_path,
         )
         with ontology_data_lock:
             result = ontology.review_result_for_build(manifest, review_mode, reviewer)
@@ -680,8 +683,19 @@ def start_ontology_build(payload):
     base_policy = ontology.normalize_base_policy(payload.get("base_policy") or "draft")
     reviewer = str(payload.get("reviewer") or "human")
     model_config = resolve_model_config(payload.get("model_id"))
+    resume_successes_path = None
+    if resume_run_id := payload.get('resume_from_run_id'):
+        if not re.fullmatch(r'\d{8}_\d{6}_[0-9a-f]{8}', str(resume_run_id)):
+            raise ValueError('续跑的本体构建编号无效')
+        old_dir = ROOT / 'runs' / 'ontology' / resume_run_id
+        old_manifest = json.loads((old_dir / 'manifest.json').read_text(encoding='utf-8-sig'))
+        if old_manifest.get('status') == 'running' or Path(old_manifest['markdown_path']).resolve() != markdown_path:
+            raise ValueError('续跑必须使用已结束且属于同一本书的旧任务')
+        resume_successes_path = old_dir / 'resume_successes.json'
+        if not resume_successes_path.is_file():
+            raise ValueError('旧任务缺少已核验的断点清单')
     from llm_runtime import performance_options
-    performance = performance_options(payload if 'max_workers' in payload or 'ontology_max_workers' in payload else {'max_workers': 4, **payload}, prefix="ONTOLOGY")
+    performance = performance_options(payload if 'max_workers' in payload or 'ontology_max_workers' in payload else {'max_workers': 6, **payload}, prefix="ONTOLOGY")
     performance['max_output_tokens'] = extraction_options(payload)['max_output_tokens']
     for name in ('skip_llm_ontology_review', 'skip_human_ontology_review', 'auto_publish_ontology'):
         if name in payload:
@@ -705,7 +719,8 @@ def start_ontology_build(payload):
         threading.Thread(
             target=run_ontology_build,
             args=(markdown_path, review_mode, reviewer, base_policy, model_config),
-            kwargs={"performance": performance, "book_source": book_source},
+            kwargs={"performance": performance, "book_source": book_source,
+                    "resume_successes_path": resume_successes_path},
             daemon=True,
             name="ontology-build",
         ).start()

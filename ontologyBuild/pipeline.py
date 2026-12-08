@@ -278,13 +278,14 @@ def extract_with_llm(
     checkpoint_namespace = fingerprint([source_version, full_ontology_indexes])
     started = time.monotonic()
     def extract(chunk):
-        context = context_builder.for_chunk(chunk)
-        key = fingerprint(["ontology_chunk_v3", checkpoint_namespace, chunk, context, config.model,
-                           config.openai_base_url or config.qwen_base_url, config.extraction_engine,
-                           config.max_output_tokens, config.stream_responses, config.thinking_mode, config.compact_output, config.adaptive_retry_chunk_size, config.adaptive_retry_chunk_overlap])
+        reused = (verified_successes or {}).get(chunk['chunk_id'])
+        if reused is None:
+            context = context_builder.for_chunk(chunk)
+            key = fingerprint(["ontology_chunk_v3", checkpoint_namespace, chunk, context, config.model,
+                               config.openai_base_url or config.qwen_base_url, config.extraction_engine,
+                               config.max_output_tokens, config.stream_responses, config.thinking_mode, config.compact_output, config.adaptive_retry_chunk_size, config.adaptive_retry_chunk_overlap])
         try:
-            reused = (verified_successes or {}).get(chunk['chunk_id'])
-            chunk_result = deepcopy(reused['payload']) if reused else checkpoint.get(key)
+            chunk_result = deepcopy(reused['payload']) if reused is not None else checkpoint.get(key)
             resumed = chunk_result is not None
             if not resumed:
                 chunk_result = extract_candidates_from_chunk(
@@ -551,6 +552,7 @@ def run_ontology_pipeline(
         manifest["stage_status"]["context_build"] = "passed"
 
         client = extraction_client(config, llm_client=llm_client)
+        last_manifest_write = [0.0]
         def extraction_progress(detail):
             if retry_failed_run_path:
                 detail = {**detail, 'retry_completed_chunks': detail['completed_chunks'],
@@ -559,7 +561,12 @@ def run_ontology_pipeline(
                     'total_chunks': len(chunks),
                     'resumed_chunks': len(inherited_rows) + detail.get('resumed_chunks', 0)}
             manifest["progress"] = detail
-            write_json(run_dir / "manifest.json", manifest)
+            now = time.monotonic()
+            done = detail.get("completed_chunks", 0)
+            total = detail.get("total_chunks", 0)
+            if done == 0 or (total and done >= total) or now - last_manifest_write[0] >= 2.0:
+                write_json(run_dir / "manifest.json", manifest)
+                last_manifest_write[0] = now
             if progress_callback:
                 progress_callback(manifest)
         extraction_progress({'completed_chunks': 0, 'total_chunks': len(extraction_chunks),

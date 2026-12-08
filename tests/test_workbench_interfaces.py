@@ -296,6 +296,29 @@ class WorkbenchInterfaces(unittest.TestCase):
             create_run.assert_called_once()
             self.assertEqual(app.ontology_job['error'], 'fixture reached pipeline')
 
+    def test_ontology_resume_starts_only_with_a_stopped_book_run_and_receipt(self):
+        self.catalog.upload('one.md', '# Book')
+        book_path = self.root / 'mdfiles/one.md'
+        run_id = '20261207_110946_f06b8942'
+        previous = self.root / 'runs' / 'ontology' / run_id
+        previous.mkdir(parents=True)
+        manifest = previous / 'manifest.json'
+        receipt = previous / 'resume_successes.json'
+        payload = {'book_id': 'one', 'resume_from_run_id': run_id}
+        with (patch.object(app, 'ROOT', self.root), patch.object(app, 'MDFILES_DIR', book_path.parent),
+              patch.object(app, 'book_catalog', return_value=self.catalog), patch.object(app, 'ontology_job', {}),
+              patch.object(app, 'resolve_model_config', return_value={}), patch.object(app.threading, 'Thread') as thread):
+            manifest.write_text(json.dumps({'status': 'running', 'markdown_path': str(book_path)}), encoding='utf-8')
+            with self.assertRaises(ValueError):
+                app.start_ontology_build(payload)
+            manifest.write_text(json.dumps({'status': 'interrupted', 'markdown_path': str(book_path)}), encoding='utf-8')
+            with self.assertRaises(ValueError):
+                app.start_ontology_build(payload)
+            thread.assert_not_called()
+            receipt.write_text('{}', encoding='utf-8')
+            app.start_ontology_build(payload)
+            self.assertEqual(thread.call_args.kwargs['kwargs']['resume_successes_path'], receipt)
+
     def test_extraction_option_defaults_and_validation(self):
         options = app.extraction_options({})
         self.assertEqual(options['chunk_size'], 600)
@@ -457,6 +480,26 @@ class WorkbenchInterfaces(unittest.TestCase):
         self.assertEqual(result['total'], 6)
         self.assertEqual([r['candidate_id'] for r in result['items']], ['a2', 'b0'])
         self.assertTrue(all(call.kwargs['decision_filter'] == 'manual_review' for call in service.items.call_args_list))
+
+    def test_book_extraction_uses_its_own_source_when_an_experiment_is_active(self):
+        catalog = self.logical_catalog()
+        path = catalog.path_for('systems')
+        active = catalog.path_for('networks')
+        release = SimpleNamespace(path=self.root / 'release', binding=lambda: {'ontology_release_id': 'release_a'})
+        process = Mock()
+        process.poll.return_value = None
+        model = {'api_key': 'fixture', 'base_url': 'https://fixture.invalid', 'model': 'fixture'}
+        with (patch.object(app, 'ROOT', self.root), patch.object(app, 'MDFILES_DIR', self.root / 'mdfiles'),
+              patch.object(app, 'WORKBENCH_RUN_DIR', self.root / 'runs/workbench'), patch.object(app, 'triplet_job', None),
+              patch.object(app, 'book_catalog', return_value=catalog), patch.object(catalog, 'ontology', return_value={'current_release_id': 'release_a'}),
+              patch('document.corpus_registry.active_corpus_path', return_value=active), patch.object(app, 'resolve_model_config', return_value=model),
+              patch.object(app, 'select_release', return_value=release), patch.object(app.subprocess, 'Popen', return_value=process) as popen):
+            with self.assertRaises(ValueError):
+                app.start_triplet_extraction({'markdown_path': catalog.relative(path)})
+            job = app.start_triplet_extraction({'book_id': 'systems', 'markdown_path': catalog.relative(path)})
+        self.assertTrue(job['running'])
+        self.assertEqual(job['book_id'], 'systems')
+        self.assertEqual(popen.call_args.kwargs['env']['KG_WORKBENCH_FULL_BOOK_EXTRACTION'], 'true')
 
     def test_extraction_options_reach_the_subprocess_environment(self):
         model = {'api_key': 'fixture', 'base_url': 'https://fixture.invalid', 'model': 'fixture'}

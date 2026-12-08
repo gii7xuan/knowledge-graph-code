@@ -222,7 +222,7 @@ def normalize_base_policy(value):
 
 def run_extraction(markdown_path, review_mode=None, base_policy=None, model_config=None,
                    performance=None, progress_callback=None, *, book_source=None,
-                   fail_fast_model_errors=False, tls_certificate_file=None):
+                   fail_fast_model_errors=False, tls_certificate_file=None, resume_successes_path=None):
     overrides = {
         "review_mode": review_mode or os.environ.get("ONTOLOGY_REVIEW_MODE", "manual"),
         "base_policy": normalize_base_policy(base_policy),
@@ -248,7 +248,8 @@ def run_extraction(markdown_path, review_mode=None, base_policy=None, model_conf
                 from llm_runtime import boolean
                 overrides[name] = boolean(performance[name])
     config = OntologyPipelineConfig.from_env(**overrides)
-    return run_ontology_pipeline(markdown_path, config, progress_callback=progress_callback, book_source=book_source)
+    return run_ontology_pipeline(markdown_path, config, progress_callback=progress_callback, book_source=book_source,
+                                 resume_successes_path=resume_successes_path)
 
 
 def review_result_for_build(manifest, review_mode, reviewer):

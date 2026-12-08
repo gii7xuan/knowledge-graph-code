@@ -334,7 +334,14 @@ def configure_from_cli(args):
     if not MARKDOWN_FILE_PATH:
         raise ValueError('请通过 --input 或 TRIPLET_MARKDOWN_FILE 指定输入文档')
     from document.corpus_registry import ensure_model_source
-    ensure_model_source(Path(project_root) / MARKDOWN_FILE_PATH, project_root)
+    book_source = None
+    if os.environ.get('KG_WORKBENCH_FULL_BOOK_EXTRACTION') == 'true':
+        from workbench_catalog import BookCatalog
+        catalog = BookCatalog(project_root, Path(project_root) / 'mdfiles', None)
+        book_source = catalog.path_for(os.environ['KG_BOOK_ID']).resolve()
+        if (Path(project_root) / MARKDOWN_FILE_PATH).resolve() != book_source:
+            raise ValueError('书籍与 Markdown 路径不一致')
+    ensure_model_source(Path(project_root) / MARKDOWN_FILE_PATH, project_root, book_source=book_source)
     ontology_value = args.ontology or os.environ.get("TRIPLET_ONTOLOGY_FILE", ONTOLOGY_FILE_PATH)
     release_value = getattr(args, "ontology_release", None) or (
         os.environ.get("TRIPLET_ONTOLOGY_RELEASE") if not args.ontology else None)

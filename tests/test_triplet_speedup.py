@@ -106,6 +106,34 @@ class SpeedupTests(unittest.TestCase):
             completion_response(client)
         self.assertTrue(stream.closed)
 
+    def test_temporary_transport_failure_leaves_other_source_scopes_running(self):
+        from httpx import RemoteProtocolError
+        from unittest.mock import patch
+
+        calls = 0
+        class UpstreamError(RuntimeError):
+            status_code = 502
+
+        def respond(_):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RemoteProtocolError('incomplete response stream')
+            if calls == 2:
+                raise UpstreamError('upstream gateway failed')
+            return {'triplets': [], 'coverage_status': 'complete_for_supplied_scope'}
+
+        client = Client(respond)
+        index = self.index('A relates B. ' * 280)
+        with patch('extract_triplets.pipeline_v4.time.sleep'):
+            result = extract_candidates(index, ONTOLOGY, {}, llm_client=client, model='fixture', run_id='fixture',
+                settings={'max_workers': 1, 'fail_fast_model_errors': True})
+        self.assertEqual(result['requests'][0]['status'], 'failed')
+        self.assertEqual(len(result['requests'][0]['attempts']), 2)
+        self.assertTrue(all(row['status'] == 'complete_for_supplied_scope' for row in result['requests'][1:]))
+        self.assertEqual(len(result['requests']), len(index['chunks']))
+        self.assertGreater(calls, 2)
+
     def test_four_valid_one_malformed_does_not_split_whole_scope(self):
         text = ' '.join('A%d relates B%d.' % (i, i) for i in range(5))
         rows = [valid('A%d' % i, 'B%d' % i, 'A%d relates B%d.' % (i, i)) for i in range(5)]

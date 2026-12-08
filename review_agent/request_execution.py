@@ -203,7 +203,8 @@ def durable_attempt(repository, key, owner, binding, voter, proposal, feedback, 
             'max_output_tokens':metadata['generation']['max_output_tokens']}
         descriptor['client']['thinking_mode']=getattr(client,'thinking_mode',None)
         descriptor['client']['stream_responses']=getattr(client,'stream_responses',False)
-        pool_endpoint=getattr(repository,'request_pool_endpoint',None) if task_type=='triple_review' else None
+        from .request_pool import POOL_SUPPORTED_TASK_TYPES
+        pool_endpoint=getattr(repository,'request_pool_endpoint',None) if task_type in POOL_SUPPORTED_TASK_TYPES else None
         if pool_endpoint:
             try:
                 from .request_pool import pool_call
@@ -278,6 +279,7 @@ def durable_attempt(repository, key, owner, binding, voter, proposal, feedback, 
         repository.finish_request_attempt(attempt_id, owner, result)
         latest = repository.request_attempt(attempt_id)
         return latest['result'] or result
+    poll_interval = 0.025
     while time.monotonic()-started < timeout:
         row=repository.request_attempt(attempt_id)
         if row['state'] in {'completed','failed','not_sent'} or row['state']=='unknown' and row.get('result'):
@@ -285,5 +287,6 @@ def durable_attempt(repository, key, owner, binding, voter, proposal, feedback, 
                     and (row['result'].get('response_status') == 'timeout' or row['result'].get('error_code') == 'GATEWAY_REQUEST_OUTCOME_UNKNOWN')):
                 return timeout_result()
             return row['result']
-        time.sleep(min(.025,max(.001,timeout-(time.monotonic()-started))))
+        time.sleep(min(poll_interval,max(.001,timeout-(time.monotonic()-started))))
+        poll_interval = min(0.15, poll_interval * 1.5)
     return timeout_result()

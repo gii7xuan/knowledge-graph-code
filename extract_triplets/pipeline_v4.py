@@ -262,9 +262,6 @@ def extract_source_scope(scope, *, index, ontology, llm_client, model, settings=
                 record.update(reason_code=failure.failure['reason_code'], http_status=failure.failure['http_status'])
                 if settings.get('fail_fast_model_errors'):
                     raise failure from None
-            if settings.get('fail_fast_model_errors') and not can_split and attempt + 1 == max_attempts:
-                raise ExtractionModelError('MODEL_CONNECTION_FAILED',
-                    '抽取模型连接重试失败。请检查模型服务地址和网络后重试。') from None
             attempts.append(record)
             # Contract failures get immediate repair; permanent HTTP errors stop.
             if not isinstance(exc, (ValueError, TypeError)) and not retryable_error(exc):
@@ -447,6 +444,7 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
                               'retried_count': sum(max(0, len(n['entry'].get('attempts', [])) - 1) for n in nodes.values() if not n['entry'].get('cached')),
                               'candidate_count': sum(n['entry'].get('valid_candidate_count', 0) for n in nodes.values()),
                               'malformed_count': sum(n['entry'].get('malformed_candidate_count', 0) for n in nodes.values()),
+                              'resumed_scopes': sum(n['entry'].get('cached', False) for n in nodes.values()),
                               "completed_chunks": total_work-len(active_chunks),
                               "total_chunks": total_work,
                               "failed_scopes": sum(n["entry"]["status"] in {"failed", "malformed_candidates", "not_requested_budget"} for n in nodes.values()),
@@ -519,6 +517,8 @@ def run_v4_extraction(args, bridge):
             extraction_config[key] = boolean(os.environ[variable])
     if 'KG_ENABLE_THINKING' in os.environ:
         extraction_config['request_extra_body'] = {**extraction_config.get('request_extra_body', {}), 'enable_thinking': boolean(os.environ['KG_ENABLE_THINKING'])}
+    elif 'enable_thinking' not in (extraction_config.get('request_extra_body') or {}):
+        extraction_config['request_extra_body'] = {**extraction_config.get('request_extra_body', {}), 'enable_thinking': False}
     if 'KG_EXTRACTION_FAIL_FAST_MODEL_ERRORS' in os.environ:
         extraction_config['fail_fast_model_errors'] = boolean(os.environ['KG_EXTRACTION_FAIL_FAST_MODEL_ERRORS'])
     if extraction_config.get('source_index_path'):
@@ -531,13 +531,19 @@ def run_v4_extraction(args, bridge):
         chunks = index['chunks']
     else:
         chunks = split_markdown_text(snapshot["canonical_text"], document_id=snapshot["document_id"],
-                                    chunk_size=int(extraction_config.get("chunk_size", 350)),
-                                    chunk_overlap=int(extraction_config.get("chunk_overlap", 80)), snapshot=snapshot)
+                                    chunk_size=int(extraction_config.get("chunk_size", 1000)),
+                                    chunk_overlap=int(extraction_config.get("chunk_overlap", 120)), snapshot=snapshot)
         index = build_document_index(chunks)
     release = bridge.ONTOLOGY_RELEASE
     run_id = "run_" + uuid4().hex
     run_id = os.environ.get("KG_RUN_ID") or run_id
     settings = {**extraction_config, "max_chunks": args.max_chunks}
+    if boolean(os.environ.get('KG_WORKBENCH_FULL_BOOK_EXTRACTION', 'false')):
+        attempts = max(1, int(settings.get('request_attempts', 2)))
+        split_depth = int(settings.get('max_split_depth', 2))
+        # Allow each root and its possible retry subscopes to run. Explicit
+        # budgets used by other extraction modes still take precedence.
+        settings.setdefault('max_model_calls', len(chunks) * attempts * (2 ** (split_depth + 1) - 1))
     options = performance_options(settings)
     settings.update(options)
     if settings.get('prompt_path'):
@@ -582,9 +588,15 @@ def run_v4_extraction(args, bridge):
             error.abort_source_dispatch = True
             raise error
     settings["on_attempt"] = observe
+    last_status_save = [0.0]
     def progress(detail):
         state["progress"] = detail
-        save_state()
+        now = time.monotonic()
+        done = detail.get("completed_chunks", 0)
+        total = detail.get("total_chunks", 0)
+        if done == 0 or (total and done >= total) or now - last_status_save[0] >= 2.0:
+            save_state()
+            last_status_save[0] = now
     settings["on_progress"] = progress
     try:
         result = extract_candidates(index, release.ontology, release.binding(), llm_client=bridge.client,

@@ -100,8 +100,10 @@ class CompactOntologyTests(unittest.TestCase):
         config = OntologyPipelineConfig(extraction_engine='mock', model='fixture')
         updates = []
         with patch.object(pipeline, 'JsonCheckpoint'), patch.object(pipeline, 'extract_candidates_from_chunk') as extract:
+            def unexpected_context(_):
+                self.fail('verified checkpoints must bypass per-chunk context construction')
             _, _, stats = pipeline.extract_with_llm(chunks, config=config, client=object(),
-                context_builder=SimpleNamespace(for_chunk=lambda _: {}), module_index={}, run_id='fixture',
+                context_builder=SimpleNamespace(for_chunk=unexpected_context), module_index={}, run_id='fixture',
                 verified_successes={'one': {'payload': payload, 'payload_hash': fingerprint(payload)}},
                 progress_callback=updates.append)
         extract.assert_not_called()

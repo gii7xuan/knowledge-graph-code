@@ -4,6 +4,7 @@ import os
 import random
 import re
 import sys
+import threading
 import time
 
 from pydantic import ValidationError
@@ -367,12 +368,25 @@ def _complete_json_text(llm_client, request_gate, *, stream_responses, thinking_
 
     def complete(**request):
         factory = getattr(llm_client, '__dict__', {}).get('_ontology_client_factory')
-        client = factory() if factory else llm_client
+        if not factory:
+            return consume(llm_client, request)
+        local_store = getattr(llm_client, '__dict__', {}).get('_ontology_thread_local')
+        if local_store is None:
+            local_store = threading.local()
+            llm_client._ontology_thread_local = local_store
+        client = getattr(local_store, 'client', None)
+        if client is None:
+            client = factory()
+            local_store.client = client
         try:
             return consume(client, request)
-        finally:
-            if factory:
+        except Exception:
+            local_store.client = None
+            try:
                 client.close()
+            except Exception:
+                pass
+            raise
 
     if use_stream:
         kwargs.update(stream=True, stream_options={'include_usage': True})
@@ -747,7 +761,7 @@ def extract_candidates_from_chunk(
     llm_client = llm_client or create_default_client()
     model = model or MODEL
     if request_gate is None:
-        options = performance_options({'max_workers': int(os.environ.get('ONTOLOGY_MAX_WORKERS', 2))}, prefix="ONTOLOGY")
+        options = performance_options({'max_workers': int(os.environ.get('ONTOLOGY_MAX_WORKERS', 6))}, prefix="ONTOLOGY")
         request_gate = RequestGate(options["max_workers"], options["rpm_limit"], options["tpm_limit"])
     if not model:
         raise ValueError("缺少 ONTOLOGY_MODEL，不能执行真实 LLM 本体抽取")
@@ -859,7 +873,7 @@ def extract_candidates_from_chunk(
                             fail_fast_model_errors=fail_fast_model_errors,
                         )
                 if split_pool is None:
-                    with SplitPool(int(os.environ.get('ONTOLOGY_MAX_WORKERS', 2))) as local_pool:
+                    with SplitPool(int(os.environ.get('ONTOLOGY_MAX_WORKERS', 6))) as local_pool:
                         part_results = local_pool.map(extract_part, parts)
                 else:
                     part_results = split_pool.map(extract_part, parts)
@@ -890,7 +904,7 @@ def extract_ontology_candidates(chunks, ontology_context=None, llm_client=None, 
     """Bounded chunk extraction, merged in input order."""
     settings = dict(settings or {})
     from llm_runtime import boolean
-    settings.setdefault('max_workers', int(os.environ.get('ONTOLOGY_MAX_WORKERS', 2)))
+    settings.setdefault('max_workers', int(os.environ.get('ONTOLOGY_MAX_WORKERS', 6)))
     stream_responses = boolean(settings.get('stream_responses', os.environ.get('ONTOLOGY_STREAM_RESPONSES', 'true')))
     thinking_mode = settings.get('thinking_mode', os.environ.get('ONTOLOGY_THINKING_MODE', 'disabled'))
     compact_output = boolean(settings.get('compact_output', os.environ.get('ONTOLOGY_COMPACT_OUTPUT', 'true')))

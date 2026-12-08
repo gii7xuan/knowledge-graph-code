@@ -60,7 +60,7 @@ class OntologyPipelineConfig:
     domain: str = ""
     ontology_name: str = ""
     module_rules: tuple = ()
-    ontology_max_workers: int = 2
+    ontology_max_workers: int = 6
     rpm_limit: int = 0
     tpm_limit: int = 0
     resume_from_checkpoint: bool = True
@@ -123,7 +123,7 @@ class OntologyPipelineConfig:
             "openai_base_url": env.get("OPENAI_BASE_URL", ""),
             "qwen_base_url": env.get("QWEN_BASE_URL") or legacy_defaults.get("base_url", ""),
             "max_chunks": max_chunks,
-            "ontology_max_workers": int_env("ONTOLOGY_MAX_WORKERS", 2),
+            "ontology_max_workers": int_env("ONTOLOGY_MAX_WORKERS", 6),
             "rpm_limit": int_env("KG_LLM_RPM_LIMIT", 0),
             "tpm_limit": int_env("KG_LLM_TPM_LIMIT", 0),
             "resume_from_checkpoint": boolean(env.get("KG_RESUME_FROM_CHECKPOINT", "true")),
