@@ -12,6 +12,7 @@ def explain_from_verified_records(
     reason_codes = list(route.get("reason_codes") or [])
     summaries = {
         "auto_accept": "原文证据、审核共识和已验证风险策略均满足自动接纳条件。",
+        "pending_ontology_alignment": "事实审核已通过，候选已保留，等待批次本体对齐。",
         "auto_reject": "候选存在确定结构错误，或满足已单独验证的拒绝策略。",
         "manual_review": "候选仍需人工核验；系统未把不确定性当作事实结论。",
     }

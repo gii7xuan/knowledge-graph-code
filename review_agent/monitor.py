@@ -85,7 +85,13 @@ class ReviewMonitor:
         return path
 
     def _registry(self):
-        data = obj(self.registry.read_text(encoding='utf-8-sig'))
+        try:
+            data = obj(self.registry.read_text(encoding='utf-8-sig'))
+        except FileNotFoundError:
+            data = {'default_source_id': 'prod_v3', 'sources': [
+                {'id': 'prod_v3', 'label': '当前生产审核库', 'kind': 'production',
+                 'database': 'runs/v3/review.sqlite3'},
+            ]}
         sources = data.get('sources', [])
         if len({s['id'] for s in sources}) != len(sources):
             raise ValueError('重复的监控数据源标识')
@@ -98,7 +104,10 @@ class ReviewMonitor:
              'available': self._path(s['database']).is_file()} for s in data['sources']]}
 
     def _source(self, ident):
-        source = next((s for s in self._registry()['sources'] if s['id'] == ident), None)
+        sources = self._registry()['sources']
+        source = next((s for s in sources if s['id'] == ident), None)
+        if not source and ident == 'production':
+            source = next((s for s in sources if s['id'] == 'prod_v3'), None)
         if not source:
             raise NotFoundError('未登记的监控数据源')
         return source
@@ -170,23 +179,25 @@ class ReviewMonitor:
 
     def _batches(self, c, source):
         runs = self._rows(c, 'runs', 'ORDER BY created_at DESC')
-        audits = self._rows(c, 'audit_runs', 'ORDER BY created_at DESC, rowid DESC')
-        by_candidate = {r['candidate_id']: r['run_id'] for r in self._rows(c, 'candidates')}
         groups = {}
-        for audit in audits:
-            run = by_candidate.get(audit['candidate_id'])
-            execution = obj(audit['context_json']).get('execution_id')
-            if run and execution:
-                groups.setdefault((run, execution), []).append(audit)
+        if runs and c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_runs'").fetchone():
+            for row in c.execute("""SELECT candidates.run_id,
+                       json_extract(audit_runs.context_json, '$.execution_id') AS execution_id,
+                       MAX(audit_runs.created_at) AS created_at, COUNT(*) AS audits_started
+                       FROM audit_runs JOIN candidates USING (candidate_id)
+                       WHERE json_extract(audit_runs.context_json, '$.execution_id') != ''
+                       GROUP BY candidates.run_id, execution_id
+                       ORDER BY created_at DESC, MAX(audit_runs.rowid) DESC"""):
+                groups.setdefault(row['run_id'], []).append(row)
         items = []
         for run in runs:
             manifest = obj(run['manifest_json'])
-            for (rid, execution), entries in groups.items():
-                if rid != run['run_id']:
-                    continue
+            rid = run['run_id']
+            for entry in groups.get(rid, []):
+                execution = entry['execution_id']
                 items.append({'id': digest([rid, execution])[:24], 'run_id': rid,
                               'execution_id': execution, 'scope': 'execution',
-                              'created_at': entries[0]['created_at'], 'audits_started': len(entries),
+                              'created_at': entry['created_at'], 'audits_started': entry['audits_started'],
                               'label': str(manifest.get('document_id') or rid) + ' · ' + execution[-8:]})
             items.append({'id': digest([run['run_id'], 'latest'])[:24], 'run_id': run['run_id'],
                           'execution_id': None, 'scope': 'latest',

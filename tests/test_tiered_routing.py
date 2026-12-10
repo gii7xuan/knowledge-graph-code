@@ -57,6 +57,21 @@ class TieredRoutingTests(unittest.TestCase):
         c=self.counts(1,0,2,repairs=['CONDITION_MISSING'])
         self.assertEqual(self.route(c,self.axes(source='unresolved'),p=.2)['decision'],'auto_revise')
 
+    def test_supported_unmapped_fact_defers_mapping_only_repair(self):
+        guard = {'status': 'unmapped', 'hard_failure': False}
+        axes = self.axes()
+        axes['mapping']['status'] = 'unmapped'
+        signals = classify_axes(axes, guard=guard)
+        for repairs, expected in (
+            (['ONTOLOGY_MAPPING_REPAIRABLE'], 'pending_ontology_alignment'),
+            (['ONTOLOGY_MAPPING_REPAIRABLE', 'QUALIFIER_INCOMPLETE'], 'auto_revise'),
+        ):
+            route = compute_proposed_route(guard=guard,
+                evidence={'items': [{'anchor_valid': True}], 'anchor_validation_complete': True},
+                consensus=self.counts(repairs=repairs), probability=None, admission_policy=self.policy(),
+                axes_signal=signals)
+            self.assertEqual(route['decision'], expected)
+
     def test_unresolved_source_without_target_cannot_reject_or_revise_on_soft_conflict(self):
         c=self.counts(2,0,1)
         policy=self.policy(accept_validated=True,reject_validated=True,high_threshold=.85,low_threshold=.35)

@@ -11,16 +11,28 @@ def reference_names(item):
         *(label.get('value') for label in item.get('labels', []) if isinstance(label, dict))) if value]
 
 
-def unique_class_id(classes, value):
+def class_name_index(classes):
+    matches = {}
+    for identity, item in classes.items():
+        for name in reference_names(item):
+            key = normalize_name(name)
+            if key:
+                matches.setdefault(key, set()).add(identity)
+    return {key: next(iter(ids)) for key, ids in matches.items() if len(ids) == 1}
+
+
+def unique_class_id(classes, value, *, name_index=None):
     if isinstance(value, str) and value in classes:
         return value
     key = normalize_name(value)
+    if name_index is not None:
+        return name_index.get(key)
     matches = {identity for identity, item in classes.items()
                if key and any(normalize_name(name) == key for name in reference_names(item))}
     return next(iter(matches)) if len(matches) == 1 else None
 
 
-def bind_metadata(candidate, ontology, *, extraction_hints=None):
+def bind_metadata(candidate, ontology, *, extraction_hints=None, registry=None, classes=None, name_index=None):
     """Bind legal extraction hints or unique names; neither is semantic approval.
 
     This returns a copy and must be called before persisting the revision. It does
@@ -28,7 +40,8 @@ def bind_metadata(candidate, ontology, *, extraction_hints=None):
     """
     result = deepcopy(candidate)
     triple = result['triple']
-    registry = RelationRegistry(ontology)
+    if registry is None:
+        registry = RelationRegistry(ontology)
     hints = extraction_hints or {}
     if not triple.get('relation_id'):
         hint = hints.get('relation_id_candidate')
@@ -42,7 +55,8 @@ def bind_metadata(candidate, ontology, *, extraction_hints=None):
             triple.update(relation_id=resolved['relation_id'],
                           relation_label=registry.properties[resolved['relation_id']].get('label'),
                           relation_mapping_source=source, mapping_status='pending_semantic_review')
-    classes = {str(item['id']): item for item in iter_classes(ontology)}
+    if classes is None:
+        classes = {str(item['id']): item for item in iter_classes(ontology)}
     for side in ('head', 'tail'):
         if side == 'tail' and triple.get('tail_kind', 'entity') != 'entity':
             triple['tail_type'] = None
@@ -54,7 +68,7 @@ def bind_metadata(candidate, ontology, *, extraction_hints=None):
         # A missing hint can use an exact class mention, but an ambiguous or
         # invalid explicit hint must not silently fall back to a different type.
         reference = supplied or triple.get(side)
-        identity = unique_class_id(classes, reference)
+        identity = unique_class_id(classes, reference, name_index=name_index)
         if identity:
             triple[field] = identity
             triple[field + '_source'] = 'extraction_type_hint' if supplied else 'unique_class_name'

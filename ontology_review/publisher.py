@@ -213,9 +213,18 @@ class OntologyPublisher:
                 candidate_id, revision = subscription["candidate_id"], subscription["revision"]
                 row = connection.execute("SELECT * FROM candidates WHERE candidate_id=?", (candidate_id,)).fetchone()
                 if (not row or row["current_revision"] != revision or row["row_version"] != subscription["expected_row_version"]
-                        or (not historical and (row['human_status']!='pending' or row['pending_extension_id']!=extension_id))
+                        or (not historical and (row['human_status'] not in {'pending', 'confirmed'} or row['pending_extension_id']!=extension_id))
                         or (historical and (row['human_status']!=subscription['human_status'] or row['pending_extension_id']))):
                     skipped.append({"candidate_id": candidate_id, "reason": "candidate_changed"}); continue
+                if not historical and task.get('change_kind') == 'batch_alignment':
+                    gaps = connection.execute('SELECT gap_key FROM ontology_gap_registry WHERE extension_id=? AND candidate_id=? AND revision=?',
+                        (extension_id, candidate_id, revision)).fetchall()
+                    if gaps and {g[0] for g in gaps} <= set(task.get('open_gaps', {})):
+                        connection.execute("UPDATE ontology_gap_registry SET status='retained_open' WHERE extension_id=? AND candidate_id=? AND revision=?", (extension_id, candidate_id, revision))
+                        connection.execute("UPDATE ontology_extension_subscriptions SET status='retained_open' WHERE extension_id=? AND candidate_id=? AND revision=?", (extension_id, candidate_id, revision))
+                        connection.execute("UPDATE candidates SET pending_extension_id=NULL,workflow_state='pending_ontology_alignment',row_version=row_version+1 WHERE candidate_id=?", (candidate_id,))
+                        skipped.append({'candidate_id': candidate_id, 'reason': 'retained_open'})
+                        continue
                 case_id = self.repository._ensure_case(connection, candidate_id, self.config.get('case_budget'))
                 try: self.repository._charge_cases(connection, [case_id], {"rebinds": 1}, "ontology_rebind:" + extension_id + ":" + candidate_id, "ontology_extension", extension_id)
                 except Exception as exc:
@@ -246,11 +255,30 @@ class OntologyPublisher:
                 updated["fact_key"] = fact_key_for(updated)
                 connection.execute("INSERT INTO candidate_revisions(candidate_id,revision,document_id,document_version,ontology_version,source_chunk_id,section_id,fact_key,candidate_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
                     (candidate_id, revision + 1, updated["document_id"], updated["document_version"], updated["ontology_version"], updated.get("source_chunk_id"), updated.get("section_id"), updated["fact_key"], canonical_json(updated), now))
+                fact_decision = connection.execute(
+                    "SELECT audit_id,decision_json FROM decisions WHERE decision_id=? AND active=1 AND final_decision='human_confirm'",
+                    (row["latest_decision_id"],)).fetchone()
+                if fact_decision:
+                    from review_agent.ontology_alignment import fact_ontology_check, record_gaps
+                    decision = json.loads(fact_decision["decision_json"])
+                    bundle = self.repository.admission_bundle(decision["human_bundle_id"])
+                    gaps = record_gaps(connection, updated, fact_decision["audit_id"],
+                        {"guard": fact_ontology_check(updated, release.ontology), "evidence_bundle": bundle["evidence_bundle"]},
+                        human_bundle=bundle)
+                    connection.execute("""UPDATE candidates SET current_revision=?,row_version=row_version+1,
+                        human_status='confirmed',workflow_state=?,pending_extension_id=NULL,updated_at=? WHERE candidate_id=?""",
+                        (revision+1, "pending_ontology_alignment" if gaps else "human_reviewed", now, candidate_id))
+                    if not historical:
+                        connection.execute("UPDATE ontology_gap_registry SET status='rebound' WHERE extension_id=? AND candidate_id=? AND revision=?", (extension_id, candidate_id, revision))
+                        connection.execute("UPDATE ontology_extension_subscriptions SET status='rebound' WHERE extension_id=? AND candidate_id=? AND revision=?", (extension_id, candidate_id, revision))
+                    rebound.append({"candidate_id": candidate_id, "revision": revision + 1, "human_fact_preserved": True})
+                    continue
                 connection.execute("UPDATE candidates SET current_revision=?,row_version=row_version+1,latest_decision_id=NULL,human_status='pending',workflow_state='reaudit_required',pending_extension_id=NULL,updated_at=? WHERE candidate_id=?", (revision + 1, now, candidate_id))
                 connection.execute("UPDATE decisions SET active=0 WHERE candidate_id=? AND active=1", (candidate_id,))
                 if self.repository.has_graph_history(connection, candidate_id):
                     self.repository.mark_graph_dirty(connection, candidate_id, "ontology_rebind_withdraws_old_contribution")
                 if not historical:
+                    connection.execute("UPDATE ontology_gap_registry SET status='rebound' WHERE extension_id=? AND candidate_id=? AND revision=?", (extension_id, candidate_id, revision))
                     connection.execute("UPDATE ontology_extension_subscriptions SET status='rebound' WHERE extension_id=? AND candidate_id=? AND revision=?", (extension_id, candidate_id, revision))
                 job_id = "job_" + uuid4().hex
                 payload = {"run_id": updated["run_id"], "candidate_ids": [candidate_id], "mode": self.config.get("mode", "shadow"), "force": False, "ontology_rebind": extension_id}

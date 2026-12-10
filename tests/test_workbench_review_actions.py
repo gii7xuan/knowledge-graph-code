@@ -5,6 +5,7 @@ import threading
 import time
 import unittest
 import urllib.request
+from urllib.error import HTTPError
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -77,10 +78,88 @@ class WorkbenchReviewActions(unittest.TestCase):
         _,detail=self.request('/api/triplets/candidates/'+self.c['candidate_id']+'?include_review=1')
         self.assertEqual(detail['candidate']['human_status'],'accepted')
         self.assertEqual(detail['latest_decision']['decision'],'human_accept')
+        _,queue=self.request('/api/triplets/items?run_id=run&compact=1&decision_filter=human_accept')
+        self.assertEqual(queue['total'],1)
+        self.assertEqual(queue['items'][0]['candidate_id'],self.c['candidate_id'])
         with self.f.repo.connect() as conn:
             outbox=conn.execute("SELECT operation,status FROM import_outbox WHERE candidate_id=?",
                 (self.c['candidate_id'],)).fetchall()
         self.assertEqual([(r['operation'],r['status']) for r in outbox],[('upsert','pending')])
+
+    def test_http_review_buckets_agree_with_summary_counts(self):
+        for n,route in enumerate(('auto_revise','auto_reject','manual_review'),1):
+            candidate=self.f.candidate(n)
+            cid=candidate['candidate_id']
+            audit=self.f.repo.start_audit(cid,1,{'mode':'active'})
+            self.f.repo.commit_audit_if_current(cid,1,audit,{'decision':route})
+        _,summary=self.request('/api/triplets/summary?run_id=run')
+        for key,count in summary['routes'].items():
+            _,result=self.request('/api/triplets/items?run_id=run&compact=1&decision_filter='+key)
+            self.assertEqual(result['total'],count,key)
+        self.assertEqual(summary['routes']['auto_revise'],1)
+        self.assertEqual(summary['routes']['rejected'],1)
+
+    def test_http_mapping_picker_searches_the_candidates_bound_release(self):
+        cid=self.c['candidate_id']
+        base=f'/api/triplets/candidates/{cid}/mapping-options'
+        _,relations=self.request(base+'?field=relation&revision=1&q=linked')
+        self.assertEqual(relations['ontology_release_id'],self.c['ontology_release_id'])
+        self.assertEqual([r['id'] for r in relations['items']],['R'])
+        self.assertEqual(relations['items'][0]['label'],'connects')
+        self.assertEqual(relations['items'][0]['head'],['device'])
+        self.assertIn('connection',relations['items'][0]['definition'])
+        _,types=self.request(base+'?field=tail&revision=1&relation_id=R&q=device')
+        self.assertEqual([(r['label'],r['compatibility']) for r in types['items']],[('device','pass')])
+        with self.assertRaises(HTTPError) as stale:
+            self.request(base+'?field=head&revision=2')
+        self.assertEqual(stale.exception.code,409)
+
+    def test_http_resume_keeps_the_screening_checkpoint_and_skips_a_second_screen(self):
+        cid=self.c['candidate_id']
+        prior=self.f.repo.create_job('audit',{'run_id':'run','mode':'shadow','candidate_ids':[cid]})
+        lease=self.f.repo.claim_job('fixture',job_id=prior['job_id'])
+        self.f.repo.complete_job(prior['job_id'],{'phase':'candidate_review','execution_id':'previous_execution',
+            'screening':{'settled':1},'pause_reason':{'reason_code':'OPERATOR_MODE_SWITCH_DRAINED',
+                'in_flight_audits':0,'in_flight_requests':0}},paused=True,owner='fixture',lease_token=lease['lease_token'])
+        payload={'run_id':'run','candidate_ids':[cid],'resume_after_screening_job_id':prior['job_id']}
+        _,resumed=self.request('/api/triplets/audit-jobs',payload)
+        self.assertEqual(resumed['payload']['resumed_screening_execution_id'],'previous_execution')
+        self.service.config.update(batch_review={'enabled':True},prefilter={'enabled':True})
+        with patch('review_agent.batch.run_review_batch',return_value={}) as worker:
+            self.service.execute_audit_job(resumed['payload'])
+        config=worker.call_args.args[2]
+        self.assertFalse(config['batch_review']['enabled'])
+        self.assertFalse(config['prefilter']['enabled'])
+        self.assertEqual(config['_resumed_screening']['job_id'],prior['job_id'])
+
+    def test_http_confirm_saves_fact_for_unmapped_candidate_without_admitting_it(self):
+        cid=self.f.candidate(1,surface_relation='wired to')['candidate_id']
+        request=self.f.request(cid)
+        request['decision']=request.pop('action')
+        _,bundle=self.request('/api/triplets/candidates/'+cid+'/human-bundles',
+            {**request,'spans':[{'start':0,'end':13,'role':'support','note':'The original source confirms the connection.'}]})
+        path='/api/triplets/decision'
+        with self.assertRaises(HTTPError) as blocked:
+            self.request(path,{**request,'human_bundle_id':bundle['bundle_id']})
+        self.assertEqual(blocked.exception.code,422)
+        payload={**request,'decision':'confirm','reason_code':'HUMAN_FACT_CONFIRMED','human_bundle_id':bundle['bundle_id']}
+        _,saved=self.request(path,payload)
+        _,retry=self.request(path,payload)
+        self.assertEqual(saved['event']['event_id'],retry['event']['event_id'])
+        self.assertEqual(saved['event']['labels']['source_support'],'supported')
+        self.assertIsNone(saved['event']['labels']['valid_for_kg'])
+        _,detail=self.request('/api/triplets/candidates/'+cid+'?include_review=1')
+        self.assertEqual(detail['latest_decision']['decision'],'human_confirm')
+        self.assertEqual(detail['candidate']['human_status'],'confirmed')
+        self.assertEqual(detail['candidate']['workflow_state'],'pending_ontology_alignment')
+        self.assertEqual(detail['candidate']['import_status'],'not_queued')
+        _,queue=self.request('/api/triplets/items?run_id=run&compact=1&decision_filter=human_confirm')
+        self.assertEqual([item['candidate_id'] for item in queue['items']],[cid])
+        _,alignment=self.request('/api/triplets/items?run_id=run&compact=1&decision_filter=pending_ontology_alignment')
+        self.assertEqual([item['candidate_id'] for item in alignment['items']],[cid])
+        with self.f.repo.connect() as conn:
+            self.assertIsNone(conn.execute("SELECT 1 FROM import_outbox WHERE candidate_id=?",(cid,)).fetchone())
+            self.assertTrue(conn.execute("SELECT 1 FROM ontology_gap_registry WHERE candidate_id=? AND status='pending'",(cid,)).fetchone())
 
     def test_http_batch_runs_real_spawned_worker_and_persists_three_local_model_votes(self):
         from tests.test_review_planner import valid_response

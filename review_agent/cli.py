@@ -21,7 +21,7 @@ from review_agent.orchestrator import ReviewOrchestrator
 from review_agent.repository import ReviewRepository, MIGRATION_VERSION
 from review_agent.service import ReviewService, load_config
 from review_agent.response_contract import CHECK_NAMES
-from review_agent.model_settings import validator_settings
+from review_agent.model_settings import DEFAULT_VALIDATOR_TIMEOUT, validator_settings
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,7 +65,7 @@ def _document_index(document_id: str, text: str) -> Dict[str, Any]:
 def _configured_validators(config: Dict[str, Any]) -> List[Dict[str, Any]]:
     validators = []
     for slot in config.get("validators") or []:
-        default_timeout=float((config.get('budget') or {}).get('per_call_timeout_seconds',45))
+        default_timeout=float((config.get('budget') or {}).get('per_call_timeout_seconds',DEFAULT_VALIDATOR_TIMEOUT))
         settings = validator_settings({'request_timeout_seconds':default_timeout,**slot})
         if settings['request_timeout_seconds']<=0 or settings['http_timeout_seconds']<=0 or settings['max_output_tokens']<1:
             raise ValueError('validator timing and output limits must be positive')

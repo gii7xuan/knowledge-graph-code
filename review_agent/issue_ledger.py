@@ -61,6 +61,15 @@ class IssueLedger:
         if counters:
             self.open('counterevidence','先前版本的反证需要在当前表达下重新核验',True,evidence_ids=counters)
 
+    def refresh_ontology_gap(self, guard):
+        if guard.get('status') not in {'pass', 'unmapped'}:
+            return
+        for issue in self.unresolved():
+            if issue['code'] == 'ontology_gap' and issue.get('critical'):
+                issue['critical'] = False
+                self.event(issue, 'reclassified', rule='current_ontology_check',
+                           guard_status=guard['status'])
+
     def inherit_reviewed_revision_evidence(self, repository):
         """Carry the exact applied draft's verified evidence into its fresh review."""
         split=self.state.candidate.get('split_origin') or {}

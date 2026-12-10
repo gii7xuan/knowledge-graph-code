@@ -1,12 +1,22 @@
-export const buckets = { auto_accept: '自动通过', auto_revise: '自动修订', manual_review: '待人工复核', rejected: '已拒绝' };
+export const buckets = { auto_accept: '自动通过', auto_revise: '自动修订', manual_review: '待人工复核',
+  human_confirm: '人工已通过（事实）', human_accept: '人工已通过', rejected: '已拒绝' };
 export const ontologyLabels = { published: '已发布', building: '构建中', unbuilt: '未构建' };
 export const tripleFor = item => item?.triple || item?.candidate?.triple || item || {};
 export const relationFor = item => { const t = tripleFor(item); return t.relation_label || t.surface_relation || t.relation || t.relation_id || '—'; };
 export const decisionFor = item => item?.latest_decision?.final_decision || item?.latest_decision?.decision || item?.decision
-  || ({ accepted: 'human_accept', rejected: 'human_reject' }[item?.human_status]) || item?.workflow_state || '待审核';
+  || ({ accepted: 'human_accept', confirmed: 'human_confirm', rejected: 'human_reject' }[item?.human_status]) || item?.workflow_state || '待审核';
 export const decisionLabel = item => ({ ...buckets, human_accept: '人工已通过', human_reject: '人工已拒绝',
   human_modify: '人工已修订', human_defer: '已暂缓', auto_reject: '自动拒绝',
-  ready_for_review: '待审核', review_completed: '审核完成' }[decisionFor(item)] || decisionFor(item));
+  ready_for_review: '待审核', review_completed: '审核完成',
+  pending_ontology_alignment: '待本体对齐' }[decisionFor(item)] || decisionFor(item));
+export function voteSummary(item) {
+  const tally = item.vote_tally;
+  if (decisionFor(item) === 'pending_ontology_alignment') return '事实已通过';
+  if (tally?.total > 0) return `${tally.accept ?? tally.passed ?? 0}/${tally.total} 通过`;
+  if (item.latest_decision?.screening_verdict) return '批量初审';
+  if (item.audit_status === 'running') return '投票进行中';
+  return item.audit_status ? '未产生投票' : '待投票';
+}
 export function percent(done, total) { return total > 0 ? Math.min(100, Math.max(0, Number(done || 0) / total * 100)) : 0; }
 export function duration(seconds) {
   if (seconds == null || !Number.isFinite(Number(seconds))) return '—';

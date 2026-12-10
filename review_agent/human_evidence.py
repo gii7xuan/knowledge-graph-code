@@ -28,6 +28,7 @@ def source_span(index, start, end):
 
 def create_human_bundle(repository, request):
     candidate = repository.get_candidate(str(request.get("candidate_id") or ""))
+    fact_only = request.get("fact_only") is True
     if candidate["revision"] != request.get("revision") or candidate["row_version"] != request.get("expected_row_version"):
         raise ConflictError("candidate revision/row_version changed before manual evidence selection")
     try: release, document = load_admission_artifacts(repository, candidate)
@@ -50,7 +51,7 @@ def create_human_bundle(repository, request):
         items = [catalog[e] for e in dict.fromkeys(ids)]
         material_counters = {e for vote in votes for e in vote.get("counter_evidence_ids", [])}
         if material_counters - set(ids): raise UnprocessableEntityError("material counterevidence must remain in the manual bundle")
-        if any(i.get("requires_revision") and i.get("status", "open") != "resolved" for i in audit["context"].get("issue_history", [])):
+        if not fact_only and any(i.get("requires_revision") and i.get("status", "open") != "resolved" for i in audit["context"].get("issue_history", [])):
             raise UnprocessableEntityError("candidate expression issues require a new revision before acceptance")
         binding = {k: selection.get(k) for k in ("audit_id", "selected_round_id", "selected_proposal_digest", "selected_evidence_hash", "committee_version")}
         assessments = request.get("evidence_assessments") or []
@@ -78,7 +79,7 @@ def create_human_bundle(repository, request):
         # counter from an earlier audit of this same revision.
         prior = repository.previous_revision_audit(candidate["candidate_id"], candidate["revision"], "")
         if prior:
-            if any(i.get("requires_revision") and i.get("status", "open") != "resolved" for i in prior["context"].get("issue_history", [])):
+            if not fact_only and any(i.get("requires_revision") and i.get("status", "open") != "resolved" for i in prior["context"].get("issue_history", [])):
                 raise UnprocessableEntityError("candidate expression issues require a new revision before acceptance")
             material_counters = {e for v in prior["votes"] if v.get("response_status") == "ok" for e in v.get("counter_evidence_ids", [])}
             prior_items = {e["evidence_id"]: e for p in prior["rounds"] for e in p["evidence_bundle"]["items"]}
@@ -115,6 +116,8 @@ def create_human_bundle(repository, request):
         "document_version": candidate["document_version"], "source_index_hash": candidate.get("source_index_hash"),
         "evidence_bundle": verified, "assessments": assessments, "proposal_binding": binding,
         "reviewer": request.get("reviewer", "local_operator")}
+    if fact_only:
+        bundle["fact_confirmation_only"] = True
     bundle["bundle_hash"] = sha256_json({k: v for k, v in bundle.items() if k not in {"bundle_id", "bundle_hash"}})
     repository.save_admission_bundle(bundle, expected_row_version=candidate["row_version"])
     return bundle

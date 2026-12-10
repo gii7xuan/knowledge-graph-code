@@ -248,6 +248,14 @@ def resolve_review_state(base_proposal, original_votes, focused_results, issue_l
             if dispute['check']=='knowledge_scope' and equivalent:dispute['status']='policy_equivalent'
             elif dispute['check']=='knowledge_scope' and not confirmed and dispute.get('status')=='policy_weighted_resolved':
                 dispute['status']='open'
+    if (base_proposal.get('ontology_check', {}).get('status') == 'unmapped'
+            and same_source and same_candidate and same_release and not formal_changed
+            and 'mapping' not in affected
+            and not any(a['check'] == 'mapping' for a in accepted)
+            and not any(axes['mapping']['status'] == 'conflict' for axes in axes_by_seat.values())):
+        # An unchanged schema gap is outside the mapping quorum. Preserve it
+        # while retaining the separately evaluated source and expression axes.
+        dimensions['mapping'].update(status='unmapped', observed_result='unmapped', judgment_complete=False)
     excluded=scope_enabled and dimensions['scope']['status']=='exclude' and dimensions['scope'].get('judgment_complete')
     if excluded:
         # Formal main-graph mapping is irrelevant to a confirmed, source-grounded exclusion.

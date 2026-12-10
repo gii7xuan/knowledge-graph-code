@@ -46,6 +46,10 @@ class FeedbackService:
             submitted["valid_for_kg"] = expected
             if expected == 0 and reason == 'SOURCE_CONTRADICTS':
                 submitted.setdefault("source_support", "contradicted")
+        elif action == "confirm":
+            if submitted.get("valid_for_kg") is not None or submitted.get("source_support") not in {None, "supported"}:
+                raise ValidationError("fact confirmation requires source support without an admission label")
+            submitted.update(valid_for_kg=None, source_support="supported")
         elif action == "defer":
             if submitted.get("valid_for_kg") is not None:
                 raise ValidationError("defer must not create a truth label")

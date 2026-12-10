@@ -1,8 +1,19 @@
 """SQLite transactions for automatic revision handoff and shadow observations."""
 import json
 import time
+from contextlib import nullcontext
 from uuid import uuid4
 from .contracts import canonical_json, sha256_json
+
+
+# Keep workbench totals and filters on the same definition of a result.
+REVIEW_BUCKET = """CASE
+    WHEN c.human_status='rejected' OR d.final_decision IN ('reject','auto_reject','rejected','human_reject') THEN 'rejected'
+    WHEN c.human_status='accepted' OR d.final_decision='human_accept' THEN 'human_accept'
+    WHEN d.final_decision='human_confirm' THEN 'human_confirm'
+    WHEN d.final_decision IN ('auto_accept','auto_revise','manual_review') THEN d.final_decision
+    END"""
+REVIEW_BUCKETS = ('auto_accept', 'auto_revise', 'manual_review', 'human_confirm', 'human_accept', 'rejected')
 
 
 def initialize_auto_review(c):
@@ -27,8 +38,15 @@ class AutoReviewRepository:
     def _decision_filter(clauses, values, selected):
         if not selected or selected == 'all':
             return
-        routes = {'manual_review':'manual_review','auto_accept_direct':'auto_accept',
-                  'auto_accept_revised':'auto_accept','auto_reject':'auto_reject'}
+        if selected == 'pending_ontology_alignment':
+            clauses.append("c.workflow_state='pending_ontology_alignment'")
+            return
+        if selected in REVIEW_BUCKETS:
+            clauses.append("(SELECT " + REVIEW_BUCKET + " FROM (SELECT 1) "
+                           "LEFT JOIN decisions d ON d.decision_id=c.latest_decision_id AND d.active=1)=?")
+            values.append(selected)
+            return
+        routes = {'auto_accept_direct':'auto_accept', 'auto_accept_revised':'auto_accept', 'auto_reject':'auto_reject'}
         if selected not in routes:
             from .repository import ValidationError
             raise ValidationError('unknown review decision filter')
@@ -38,9 +56,24 @@ class AutoReviewRepository:
             clause += " AND COALESCE(json_extract(d.decision_json,'$.auto_revised'),0)=" + ('1' if selected.endswith('revised') else '0')
         clauses.append(clause + ')')
 
-    def commit_shadow_audit_observation(self, candidate_id, revision, audit_id, result):
+    def review_bucket_counts(self, run_ids):
+        counts = dict.fromkeys(('total', *REVIEW_BUCKETS), 0)
+        if not run_ids:
+            return counts
+        with self.connect() as connection:
+            for row in connection.execute(
+                "SELECT " + REVIEW_BUCKET + " AS bucket, COUNT(*) AS n FROM candidates c "
+                "LEFT JOIN decisions d ON d.decision_id=c.latest_decision_id AND d.active=1 "
+                "WHERE c.run_id IN (" + ','.join('?' for _ in run_ids) + ") GROUP BY bucket", run_ids
+            ):
+                counts['total'] += row['n']
+                if row['bucket']:
+                    counts[row['bucket']] = row['n']
+        return counts
+
+    def commit_shadow_audit_observation(self, candidate_id, revision, audit_id, result, *, _connection=None):
         from .repository import utc_now, ConflictError
-        with self.transaction(immediate=True) as c:
+        with (self.transaction(immediate=True) if _connection is None else nullcontext(_connection)) as c:
             audit = c.execute('SELECT candidate_id,revision,mode FROM audit_runs WHERE audit_id=?', (audit_id,)).fetchone()
             if not audit or audit['mode'] != 'shadow' or audit['candidate_id'] != candidate_id or audit['revision'] != revision:
                 raise ConflictError('shadow observation must bind an exact shadow audit')

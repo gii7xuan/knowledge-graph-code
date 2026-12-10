@@ -5,12 +5,48 @@
     "chunk_overlap": 120
   },
   "mode": "active",
+  "ontology_guard": {
+    "require_explicit_mapping": false,
+    "require_relation_definition": false
+  },
+  "ontology_alignment": {
+    "enabled": true,
+    "max_clusters_per_task": 8
+  },
   "validator_contract_version": "validator_response_v8",
   "validator_prompt_version": "triple_validator_v8_compact_v7",
   "request_pool": {
     "enabled": true,
-    "max_workers": 12,
-    "max_requests_per_worker": 128
+    "max_workers": 16,
+    "max_requests_per_worker": 128,
+    "max_in_flight_per_host": {"default": 16, "43.143.151.41:3000": 4},
+    "max_in_flight_per_slot": {"judge_c": 12}
+  },
+  "prefilter": {
+    "enabled": true,
+    "deduplicate_canonical": true,
+    "drop_self_loops": true,
+    "max_entity_chars": 80
+  },
+  "batch_review": {
+    "enabled": true,
+    "group_by": "source_chunk_id",
+    "max_candidates_per_batch": 10,
+    "max_evidence_chars_per_batch": 3000,
+    "contract_version": "validator_batch_v1",
+    "fallback_split_on_partial_failure": true,
+    "fallback_validation_rounds": 1
+  },
+  "cascade_routing": {
+    "enabled": true,
+    "tier1_slot": "judge_c",
+    "tier2_slot": "judge_a",
+    "tier3_slot": "judge_b",
+    "fast_accept_min_confidence": 0.85,
+    "fast_reject_min_confidence": 0.85,
+    "audit_sample_rate": 0.05,
+    "audit_min_agreement": 0.95,
+    "high_risk_relation_ids": []
   },
   "response_correction": {
     "max_corrections_per_seat": 1,
@@ -126,9 +162,9 @@
   },
   "case_budget": {
     "llm_calls": 96,
-    "tokens": 240000,
+    "tokens": 1000000,
     "tool_calls": 64,
-    "extension_requests": 1,
+    "extension_requests": 2,
     "rebinds": 2
   },
   "validators": [
@@ -166,21 +202,24 @@
     "required_votes": 2,
     "minimum_distinct_families": 2,
     "weighted_quorum_enabled": false,
-    "max_rounds": 2
+    "max_rounds": 1
   },
   "budget": {
     "max_planner_steps": 6,
-    "max_validation_rounds": 2,
+    "max_validation_rounds": 1,
     "max_tool_calls": 8,
-    "max_llm_calls_per_candidate": 24,
-    "max_total_tokens": 64000,
+    "max_llm_calls_per_candidate": 12,
+    "max_total_tokens": 128000,
     "max_evidence_items": 5,
     "max_evidence_chars": 3000,
-    "per_call_timeout_seconds": 90,
-    "total_timeout_seconds": 360,
+    "per_call_timeout_seconds": 120,
+    "total_timeout_seconds": 300,
     "max_retries_per_request": 1,
     "max_parallel_validators": 3,
-    "max_parallel_candidates": 4
+    "max_parallel_candidates": 2,
+    "max_parallel_batches": 8,
+    "batch_per_call_timeout_seconds": 120,
+    "batch_total_timeout_seconds": 300
   },
   "calibration": {
     "enabled": true,
@@ -201,9 +240,9 @@
     "knowledge_value_min_score": 0.6,
     "knowledge_value_reject_max_score": 0.35,
     "random_audit_fraction": 0.05,
-    "direct_apply_auto_revision": false,
+    "direct_apply_auto_revision": true,
     "recheck_soft_abstention_enabled": false,
-    "targeted_revision_before_scope_resolution": false
+    "targeted_revision_before_scope_resolution": true
   },
   "memory": {
     "enabled": true,

@@ -226,6 +226,9 @@ class FourAxisIntegrationTests(unittest.TestCase):
             c['fact_key_state']='canonical'
         c['fact_key']=fact_key_for(c);f.repo.add_candidate(c)
         def respond(payload):
+            if 'review_request' in payload:
+                from review_agent.input_delivery import unpack
+                payload = {**unpack(payload), 'fixture_voter_id': payload['fixture_voter_id']}
             eid=next(e['evidence_id'] for e in payload['evidence'] if source_quote in e['quote'])
             dims={n:{'status':'pass','evidence_ids':[eid],'note':'MOCK independently verified evidence','issue_code':None} for n in v7.CHECK_NAMES}
             dims['triple_support']['status']='supported';dims['knowledge_scope']['status']=scope

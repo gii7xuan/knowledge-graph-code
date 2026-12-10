@@ -51,6 +51,7 @@ const labels = {
   failed: '处理失败', timeout: '等待超时', paused: '已暂停', superseded: '已有新版本',
   tool_running: '工具执行中', planning: '规划中', ready: '准备中', validating: '独立审核中',
   manual_review: '待人工审核', revision_required: '需修订', schema_unresolved: '本体问题待处理',
+  pending_ontology_alignment: '事实审核通过 · 待本体对齐',
   mapping_review: '待核验正式映射', scope_review: '待确认知识范围', excluded_by_scope: '按范围排除',
   semantic_revision_required: '需要语义修订', normalization_required: '待无损规范化',
   evidence_insufficient: '证据不足 · 待补证', expression_review: '待核验表达', review_incomplete: '审核未完成',

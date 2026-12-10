@@ -193,19 +193,7 @@ class BookCatalog:
         return result
 
     def review_counts(self, run_ids):
-        counts = dict.fromkeys(('total', 'auto_accept', 'auto_revise', 'manual_review', 'rejected'), 0)
-        if not run_ids:
-            return counts
-        with self.service.repository.connect() as connection:
-            rows = connection.execute('SELECT c.human_status, d.final_decision, COUNT(*) AS n FROM candidates c LEFT JOIN decisions d ON c.latest_decision_id=d.decision_id WHERE c.run_id IN (' + ','.join('?' for _ in run_ids) + ') GROUP BY c.human_status,d.final_decision', run_ids).fetchall()
-        for row in rows:
-            counts['total'] += row['n']
-            key = row['final_decision']
-            if row['human_status'] == 'rejected' or key in {'reject', 'auto_reject', 'rejected'}:
-                key = 'rejected'
-            if key in counts and key != 'total':
-                counts[key] += row['n']
-        return counts
+        return self.service.repository.review_bucket_counts(run_ids)
 
     def list_books(self, active_path=None):
         runs, books = self.runs(), []

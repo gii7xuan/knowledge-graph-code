@@ -155,6 +155,7 @@ def _execute_candidate_payload(payload, cache=None):
                      "execution_id": payload["execution_id"], "execution_version": "bounded_batch_v1",
                      "request_cache_namespace": payload.get("request_cache_namespace", "default"),
                      "job_id": payload.get("job_id"),
+                     **({"batch_screening": payload["batch_screening"]} if payload.get("batch_screening") else {}),
                      **({'experiment_id': payload['experiment_id']} if payload.get('experiment_id') else {}),
                      "execution_deadline_epoch": payload["deadline_epoch"]})
         status = repository.get_audit(payload["candidate_id"], payload["audit_id"])["status"]
@@ -216,13 +217,20 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
                      limit=None, status_file=None, on_progress=None, should_cancel=None,
                      _worker_target=None, job_id=None, job_binding=None):
     """Resume healthy completed revisions, bound concurrency, pause globally on 402."""
-    repository.get_run(run_id)
+    manifest = repository.get_run(run_id)
     from .cli import _configured_validators
     from .recovery_service import seed_service_pauses
     from .request_execution import service_key
     configured=_configured_validators(config)
     from .reliability_store import freeze_batch_reliability
     config=freeze_batch_reliability(repository,config,configured)
+    from .batch_review import policy_hash as screening_hash, run_screening, settings as screening_settings
+    screening = (screening_settings(config) if _worker_target is None
+                 and (candidate_ids is None or len(candidate_ids) > 1) else None)
+    if screening and screening["batch"].get("enabled"):
+        config["budget"] = {**(config.get("budget") or {}),
+                            "max_validation_rounds": (config.get("batch_review") or {}).get("fallback_validation_rounds", 1)}
+    screening_policy_hash = screening_hash(screening, config, configured) if screening else None
     seed_service_pauses(repository,configured)
     paused=[v['model_id'] for v in configured if repository.service_pause(service_key(v))]
     if paused:
@@ -254,11 +262,16 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
             if on_progress and time.monotonic() - last_report >= 1:
                 on_progress(preparing(index))
                 last_report = time.monotonic()
-            if candidate.get("workflow_state") in {"awaiting_ontology_review", "awaiting_ontology_release"}:
+            if (candidate.get("human_status") == "confirmed" or candidate.get("workflow_state") in
+                    {"pending_ontology_alignment", "awaiting_ontology_review", "awaiting_ontology_release"}):
+                skipped += 1
+                continue
+            candidate_id, revision = candidate["candidate_id"], candidate["revision"]
+            if screening and (not force or job_id) and repository.has_batch_screening(connection,
+                    candidate_id, revision, screening_policy_hash, config.get("mode", "shadow"), job_id=job_id if force else None):
                 skipped += 1
                 continue
             if not force:
-                candidate_id, revision = candidate["candidate_id"], candidate["revision"]
                 if repository.has_healthy_audit(candidate_id, revision, versions, members, connection=connection):
                     skipped += 1
                     continue
@@ -295,6 +308,9 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
              "paused": False, "cancelled": False, "results": [], "review_versions": versions,
              "progress_write_failures": 0, "progress_file_stale": False}
     state['contract_upgrade_deferred']=upgrade_deferred
+    resumed_screening = config.get("_resumed_screening")
+    if resumed_screening:
+        state.update(phase="candidate_review", resumed_screening=resumed_screening)
     ctx = multiprocessing.get_context("spawn")
     use_persistent_pool = _worker_target is None
     idle_slots = []
@@ -335,7 +351,8 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
         progress = {k: v for k, v in state.items() if k != "results"}
         progress.update(active=[{"pid": w["process"].pid,
             "audit_id": w["payload"]["audit_id"], "candidate_id": w["payload"]["candidate_id"]} for w in active.values()],
-            remaining=len(pending) - index + len(active))
+            remaining=max(0, state["selected"] - state["completed"] - state["failed"]
+                          - state["interrupted"] - state["revised"]))
         if progress == last_progress and time.monotonic() - last_published < 5:
             return
         progress["updated_at_epoch"] = time.time()
@@ -404,12 +421,39 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
     publish()
     try:
         pool_config=config.get('request_pool') or {}
-        if pending and _worker_target is None and pool_config.get('enabled',False):
+        if pending and _worker_target is None and (pool_config.get('enabled',False)
+                or (screening and screening["batch"].get("enabled"))):
             from .request_pool import RequestPool
             request_pool=RequestPool(
                 max_workers=int(pool_config.get('max_workers',parallel*max(1,len(members)))),
-                max_requests_per_worker=int(pool_config.get('max_requests_per_worker',128)))
-        while index < len(pending) or active:
+                max_requests_per_worker=int(pool_config.get('max_requests_per_worker',128)),
+                max_in_flight_per_host=pool_config.get('max_in_flight_per_host'),
+                max_in_flight_per_slot=pool_config.get('max_in_flight_per_slot'))
+        if screening and pending:
+            state["phase"] = "batch_screening"
+            publish()
+            request_repository = ReviewRepository(repository.database_path, busy_timeout_ms=repository.busy_timeout_ms)
+            if request_pool is not None:
+                request_repository.request_pool_endpoint = request_pool.endpoint
+
+            def screened(outcome, totals):
+                if outcome:
+                    state["results"].append(outcome)
+                    key = "completed" if outcome["status"] == "screened" else "interrupted"
+                    state[key] += 1
+                state["screening"] = dict(totals)
+                if time.monotonic() - last_published >= 1:
+                    publish()
+
+            pending, totals = run_screening(repository, request_repository, manifest, config, screening,
+                configured, pending, execution_id=execution_id, job_binding=job_binding, force=force,
+                cancelled=should_cancel or (lambda: False), on_result=screened)
+            state["screening"] = totals
+            if totals["paused"]:
+                state.update(status="paused", paused=True, pause_reason={"reason_code": "BATCH_REVIEW_SERVICE_PAUSED"})
+            state["phase"] = "candidate_review"
+            publish()
+        while not state["paused"] and (index < len(pending) or active):
             if should_cancel and should_cancel():
                 state.update(status="cancelled", cancelled=True)
                 break
@@ -417,7 +461,9 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
             while index < len(pending) and len(active) < parallel:
                 candidate = pending[index]
                 index += 1
-                if repository.get_candidate(candidate["candidate_id"]).get("workflow_state") in {"awaiting_ontology_review", "awaiting_ontology_release"}:
+                current = repository.get_candidate(candidate["candidate_id"])
+                if (current.get("human_status") == "confirmed" or current.get("workflow_state") in
+                        {"pending_ontology_alignment", "awaiting_ontology_review", "awaiting_ontology_release"}):
                     state["skipped"] += 1
                     state["selected"] -= 1
                     continue
@@ -442,6 +488,10 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
                     payload['recheck_baseline_row_version']=candidate['row_version']
                     payload['recheck_dispatched_at']=utc_now()
                 payload["request_cache_namespace"] = execution_id if force else "default"
+                if candidate.get("_batch_screening"):
+                    payload["batch_screening"] = candidate["_batch_screening"]
+                elif resumed_screening:
+                    payload["batch_screening"] = {"resumed_from": resumed_screening}
                 if not force and (config.get("planner") or {}).get("strategy") == "llm_react":
                     resume = repository.resumable_agent_audit(candidate["candidate_id"], candidate["revision"], versions, members)
                     if resume:
@@ -527,4 +577,8 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
             publish()
         finally:
             if request_pool is not None:request_pool.close()
+    if state['status'] == 'completed':
+        from .ontology_alignment import dispatch_alignment
+        state['ontology_alignment_tasks'] = dispatch_alignment(repository, run_id, config)
+        publish()
     return state

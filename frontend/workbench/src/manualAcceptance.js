@@ -6,6 +6,22 @@ const splitIds = value => [...new Set(String(value || '').split(/[,，\s]+/).fil
 const tripleFor = item => item.triple || item;
 export const requiresScopeReview = item => Object.keys(tripleFor(item).semantic_context || {}).length > 0;
 
+export function graphPrerequisites(item) {
+  const t = tripleFor(item);
+  const missing = [];
+  if (!t.relation_id) missing.push('正式本体关系');
+  if (!t.head_type || ((t.tail_kind ?? 'entity') === 'entity' && !t.tail_type)) missing.push('实体类型');
+  if (item.contract_version !== 'extraction_candidate_v4' || item.fact_key_state !== 'canonical' || item.expression_complete === false) {
+    missing.push('候选身份或限定条件校验');
+  }
+  if (['schema_unresolved', 'mapping_review', 'pending_ontology_alignment', 'awaiting_ontology_review', 'awaiting_ontology_release',
+    'revision_required', 'semantic_revision_required', 'normalization_required', 'superseded_by_split', 'scope_review',
+    'evidence_insufficient', 'expression_review', 'source_review', 'review_incomplete', 'excluded_by_scope'].includes(item.workflow_state)) {
+    missing.push('当前审核状态的准入复核');
+  }
+  return missing;
+}
+
 function stable(value) {
   if (Array.isArray(value)) return value.map(stable);
   if (value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map(key => [key, stable(value[key])]));
@@ -35,7 +51,7 @@ function hasUnsavedChanges(item, draft) {
   return Boolean(triple.semantic_context && !draft.semantic_context_json && 'semantic_context_json' in draft);
 }
 
-export function prepareAcceptance(item, draft) {
+export function prepareAcceptance(item, draft, { factOnly = false } = {}) {
   const issues = [];
   const add = (field, message) => issues.push({ field, message });
   const audit = item.audit_summary;
@@ -43,7 +59,7 @@ export function prepareAcceptance(item, draft) {
     .flatMap(vote => vote.counter_evidence_ids || []));
   let bundleRequest;
   if (hasUnsavedChanges(item, draft)) add('candidate', '您修改了候选内容，请先“保存修改并复审”，再通过新版本。');
-  if (audit?.issue_history?.some(issue => issue.requires_revision && issue.status !== 'resolved')) {
+  if (!factOnly && audit?.issue_history?.some(issue => issue.requires_revision && issue.status !== 'resolved')) {
     add('candidate', '当前候选仍有必须修订的问题，请先“保存修改并复审”。');
   }
   if (draft.evidence_mode === 'proposal') {
@@ -83,16 +99,22 @@ export function prepareAcceptance(item, draft) {
     if (!spans.length || spans.length > 24) add('spans', '请提供1至24段规范原文引文。');
     if (materialCounters.size) add('mode', '当前审核包含模型反证，请使用原审核提案的证据保留并处理反证；审核未结束时请先完成原审核或修订。');
     spans.forEach((span, index) => {
-      if (!String(span.quote || '').trim()) add('quote:' + index, '请填写第' + (index + 1) + '段完整原文引文，或移除空白条目。');
-      if (!Number.isInteger(span.occurrence) || span.occurrence < 1) add('occurrence:' + index, '引文出现次数必须是从1开始的整数。');
+      const anchored = Number.isInteger(span.start) && Number.isInteger(span.end) && span.start >= 0 && span.end > span.start;
+      if (!anchored && !String(span.quote || '').trim()) add('quote:' + index, '请填写第' + (index + 1) + '段完整原文引文，或移除空白条目。');
+      if (!anchored && span.occurrence != null && (!Number.isInteger(span.occurrence) || span.occurrence < 1)) add('occurrence:' + index, '引文出现次数必须是从1开始的整数。');
       if (!roles.has(span.role)) add('span-role:' + index, '请选择第' + (index + 1) + '段引文的判断角色。');
       if (span.role === 'counter') add('span-role:' + index, '存在未解决的反驳引文，请先处理分歧、修订或暂缓。');
       if (!String(span.note || '').trim()) add('span-note:' + index, '请填写第' + (index + 1) + '段引文的判断依据。');
     });
     if (spans.length && !spans.some(span => span.role === 'support')) add('spans', '至少需要一段明确标为“支持”的原文引文。');
-    bundleRequest = { spans: spans.map(span => ({ ...span, note: String(span.note || '').trim() })) };
+    bundleRequest = { spans: spans.map(span => {
+      const source = Number.isInteger(span.start) && Number.isInteger(span.end)
+        ? { start: span.start, end: span.end }
+        : { quote: span.quote, ...(span.occurrence == null ? {} : { occurrence: span.occurrence }) };
+      return { ...source, role: span.role, note: String(span.note || '').trim() };
+    }) };
   }
-  if (requiresScopeReview(item)) {
+  if (!factOnly && requiresScopeReview(item)) {
     if (!draft.annotation?.knowledge_scope || draft.annotation.knowledge_scope === 'unresolved') add('scope', '请确认这条知识的收录范围。');
     if (draft.annotation?.expression_status !== 'faithful') add('expression', '通过前需确认表述“完整忠实”；需要修订时请先保存修改并复审。');
     if (!String(draft.annotation_note || '').trim()) add('scope-note', '请填写知识范围与表述完整性的原文判断依据。');
@@ -121,7 +143,13 @@ export function acceptanceErrorMessage(error) {
     ['SOURCE_SEMANTIC_SUPPORT_MISSING', '缺少人工确认的支持证据，请至少选择一条支持证据并填写依据。'],
     ['FAITHFUL_EXPRESSION_CONFIRMATION_REQUIRED', '请确认候选表述完整忠实；不完整时请先修订。'],
     ['KNOWLEDGE_SCOPE_CONFIRMATION_REQUIRED', '请确认知识范围并填写判断依据。'],
-    ['EXCLUDED_BY_SCOPE', '该知识范围不在当前收录范围内，请核对收录意见。']
+    ['EXCLUDED_BY_SCOPE', '该知识范围不在当前收录范围内，请核对收录意见。'],
+    ['fact confirmation requires verified supporting evidence', '请选择可核验的支持引文，并处理尚未解决的反证。'],
+    ['CANDIDATE_IDENTITY_PROVISIONAL', '候选身份或限定条件尚未核验。可先确认事实，或修订后复审再入库。'],
+    ['CANDIDATE_WORKFLOW_NOT_ADMITTED', '候选仍处于本体、映射或修订复核流程。可先保存人工事实确认。'],
+    ['STANDARD_RELATION_ID_REQUIRED', '请在编辑中按名称和定义选择本体关系，保存新版本并复审。'],
+    ['STANDARD_ENDPOINT_TYPE_REQUIRED', '请在编辑中选择与原文相符的实体类型，保存新版本并复审。'],
+    ['ONTOLOGY_GUARD_NOT_PASS', '关系的本体约束仍需处理。可先保存人工事实确认。']
   ];
   return messages.find(([key]) => text.includes(key))?.[1] || text;
 }

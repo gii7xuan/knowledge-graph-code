@@ -70,11 +70,44 @@ test('a different candidate revision or audit is never silently rebound to displ
   assert.equal(withReviewAudit(stale, audit).audit_summary.audit_id, 'audit');
 });
 
+test('fact confirmation sends an exact source span and retries with the same decision key', async () => {
+  const { item } = fixture();
+  const calls = [];
+  let submissions = 0;
+  await submitReviewDecision(item, null, 'confirm', { evidence_mode: 'source',
+    spans: [{ start: 12, end: 25, quote: 'A connects B.', role: 'support', note: '原文支持' }] }, null,
+  async (path, payload) => {
+    calls.push({ path, payload });
+    if (path.endsWith('human-bundles')) return { bundle_id: 'human_bundle' };
+    if (++submissions === 1) throw new TypeError('connection lost');
+    return { ok: true, event: { action: 'confirm' } };
+  });
+  assert.deepEqual(calls[0].payload.spans, [{ start: 12, end: 25, role: 'support', note: '原文支持' }]);
+  assert.deepEqual(calls[1].payload, calls[2].payload);
+  assert.equal(calls[1].payload.annotation.valid_for_kg, null);
+  assert.equal(calls[1].payload.decision, 'confirm');
+});
+
 test('saved human decisions display the real backend decision field', () => {
   const item = { latest_decision: { decision: 'human_accept' }, workflow_state: 'review_completed' };
   assert.equal(decisionFor(item), 'human_accept');
   assert.equal(decisionLabel(item), '人工已通过');
   assert.equal(decisionLabel({ latest_decision: { decision: 'human_reject' } }), '人工已拒绝');
+  assert.equal(decisionLabel({ latest_decision: { decision: 'human_confirm' } }), '人工已通过（事实）');
+});
+
+test('human fact approval can proceed despite a model revision request', async () => {
+  const { item, audit, draft } = fixture();
+  const flagged = { ...audit, context: { issue_history: [{ requires_revision: true, status: 'open' }] } };
+  const calls = [];
+  const request = async (path, payload) => {
+    calls.push(payload);
+    return path.endsWith('human-bundles') ? { bundle_id: 'fact_bundle' } : { ok: true };
+  };
+  await assert.rejects(submitReviewDecision(item, flagged, 'accept', draft, null, request), /必须修订/);
+  await submitReviewDecision(item, flagged, 'confirm', draft, null, request);
+  assert.equal(calls[0].fact_only, true);
+  assert.equal(calls[1].decision, 'confirm');
 });
 
 test('a successful HTML fallback is an API error instead of a pretend successful mutation', async () => {

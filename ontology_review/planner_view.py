@@ -73,6 +73,7 @@ def planner_view(runtime,state,budget):
     return {'task_type':'ontology_extension','task_id':state['task']['extension_id'],'audit_id':state['audit_id'],
         'object_revision':state['task']['delta_revision'],'base':{k:state['task'][k] for k in ('base_release_id','base_ontology_version','base_profile_hash')},
         'request':{k:state['task'].get(k) for k in ('description','change_kind','proposed_changes')},
+        'retained_open_gaps': state.get('open_gaps', {}),
         'trigger_endpoints':endpoints,'class_index':schema_index,'class_index_complete':len(classes)<=64,
         'schema_identity_index':[[v['id'],v.get('label'),v['schema_kind']] for v in items.values()],
         'schema_identity_index_complete':True,

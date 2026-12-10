@@ -58,7 +58,8 @@ class TieredIntegrationTests(unittest.TestCase):
         self.assertEqual(row['axes_signal'],result['axes_signal'])
         self.assertEqual(row['guard'],result['guard'])
         self.assertEqual(row['consensus'],result['consensus'])
-        self.assertEqual(row['review_versions']['routing_version'],'tiered_routing_v4')
+        from review_agent.tiered_routing import VERSION
+        self.assertEqual(row['review_versions']['routing_version'], VERSION)
         self.assertEqual(row['audit_snapshot_status'],'bound')
 
     def test_shadow_on_admitted_candidate_does_not_retract(self):

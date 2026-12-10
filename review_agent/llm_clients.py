@@ -146,7 +146,7 @@ class OpenAICompatibleClient:
             ],
             response_format=output_format,
             temperature=float(kwargs.get("temperature", 0.0)),
-            **({'extra_body':{'thinking':{'type':self.thinking_mode}}} if self.thinking_mode else {}),
+            **({'extra_body':{'thinking':{'type':self.thinking_mode},'chat_template_kwargs':{'enable_thinking':self.thinking_mode=='enabled'}}} if self.thinking_mode else {}),
             **({'stream':True,'stream_options':{'include_usage':True}} if self.stream_responses else {}),
             **({'timeout':float(kwargs['timeout_seconds'])} if kwargs.get('timeout_seconds') else {}),
             **({"max_tokens": int(kwargs["max_tokens"])} if kwargs.get("max_tokens") else {}),

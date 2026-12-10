@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import threading
+import logging
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, Optional
 from uuid import uuid4
 
 from .repository import ReviewRepository
-from .repository import ConflictError
+from .repository import ConflictError, sqlite_busy
 import time
 
 
@@ -82,12 +84,16 @@ class JobRunner:
             while not stopped.wait(min(10,self.lease_seconds/3)):
                 try: self.repository.heartbeat_job(job['job_id'],self.repository.get_job(job['job_id'])['progress'],self.lease_seconds,**fence)
                 except ConflictError: return
+                except sqlite3.OperationalError as exc:
+                    if not sqlite_busy(exc):
+                        raise
         pulse=threading.Thread(target=heartbeat,daemon=True,name='review-job-heartbeat')
         pulse.start()
         try:
             result = self.handler({**job["payload"], "_job_id": job["job_id"], "_job_type": job["job_type"],
                                    '_job_owner':self.owner,'_job_lease_token':job['lease_token']})
         except Exception as exc:
+            logging.getLogger(__name__).exception("Audit worker failed for %s", job["job_id"])
             latest = self.repository.get_job(job["job_id"])
             try: self.repository.complete_job(
                 job["job_id"], {"error": str(exc), "cancelled": bool(latest.get("cancel_requested"))},

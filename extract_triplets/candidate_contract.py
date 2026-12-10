@@ -1,8 +1,13 @@
 """Source-level candidate v4, preserving incomplete and unmapped semantics."""
 
 from copy import deepcopy
+from functools import partial
 from document.snapshot import json_hash
+from ontologyBuild.ontology_adapter import class_reference_index, iter_classes
+from schema.candidate_metadata import bind_metadata, class_name_index
 from schema.entity_registry import local_entity_id
+from schema.fact_identity import relation_semantic_hash
+from schema.relation_registry import RelationRegistry
 from review_agent.contracts import candidate_id_for
 
 CONTRACT_VERSION = "extraction_candidate_v4"
@@ -98,7 +103,22 @@ def quote_anchors(quotes, scope, index):
     return anchors, issues
 
 
-def normalize_candidate(raw, *, index, scope, ontology, release_binding, run_id, ordinal, prompt_hash, require_semantic_context=False, qualifier_wire_policy=None):
+class CandidateNormalizationContext:
+    """Reusable lookups for the extraction run's frozen ontology."""
+
+    def __init__(self, ontology):
+        registry = RelationRegistry(ontology)
+        items = list(iter_classes(ontology))
+        classes = {item['id']: item for item in items}
+        class_ids = {str(item['id']): item for item in items}
+        self.bind_metadata = partial(bind_metadata, ontology=ontology, registry=registry,
+                                     classes=class_ids, name_index=class_name_index(class_ids))
+        self.relation_semantic_hash = partial(relation_semantic_hash, ontology, registry=registry,
+                                             classes=classes, references=class_reference_index(ontology))
+
+
+def normalize_candidate(raw, *, index, scope, ontology, release_binding, run_id, ordinal, prompt_hash,
+                        require_semantic_context=False, qualifier_wire_policy=None, normalization_context=None):
     if not isinstance(raw,dict): raise ValueError('candidate must be an object')
     raw=deepcopy(raw)
     wire_trace=None
@@ -135,8 +155,8 @@ def normalize_candidate(raw, *, index, scope, ontology, release_binding, run_id,
     if raw.get('semantic_context') is not None:
         from .semantic_context import attach_context
         triple['semantic_context'] = attach_context(raw['semantic_context'],anchors,scope)
-    from schema.candidate_metadata import bind_metadata
-    triple = bind_metadata({'triple': triple}, ontology, extraction_hints=raw)['triple']
+    bind = normalization_context.bind_metadata if normalization_context else partial(bind_metadata, ontology=ontology)
+    triple = bind({'triple': triple}, extraction_hints=raw)['triple']
     candidate = {"schema_version": CONTRACT_VERSION, "contract_version": CONTRACT_VERSION,
                  "candidate_id": identity, "revision": 1, "run_id": run_id, "source_ordinal": ordinal,
                  "document_id": index["document_id"], "document_version": index["document_version"],
@@ -156,9 +176,9 @@ def normalize_candidate(raw, *, index, scope, ontology, release_binding, run_id,
             and qualifiers["polarity"] in {"positive", "negative"}):
         candidate["fact_key_state"] = "canonical"
     from review_agent.contracts import fact_key_for
-    from schema.fact_identity import relation_semantic_hash
     candidate["fact_identity_version"] = "fact_identity_v3" if triple.get('semantic_context') else "fact_identity_v2"
-    candidate["triple"]["relation_semantic_hash"] = relation_semantic_hash(ontology, triple.get('relation_id'))
+    semantic_hash = normalization_context.relation_semantic_hash if normalization_context else partial(relation_semantic_hash, ontology)
+    candidate["triple"]["relation_semantic_hash"] = semantic_hash(triple.get('relation_id'))
     candidate["fact_key"] = fact_key_for(candidate)
     if wire_trace is not None:candidate['extraction_format_normalization']=wire_trace
     return candidate

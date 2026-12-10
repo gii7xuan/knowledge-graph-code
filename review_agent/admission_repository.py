@@ -39,18 +39,34 @@ class AdmissionRepository:
             raise UnprocessableEntityError("evidence bundle content hash mismatch")
         return bundle
 
-    def prepare_human_admission(self, request):
+    def prepare_human_admission(self, request, *, fact_only=False):
         from .human_evidence import create_human_bundle
         from .repository import ConflictError, UnprocessableEntityError
         candidate = self.get_candidate(request["candidate_id"])
         if candidate["revision"] != request["revision"] or candidate["row_version"] != request["expected_row_version"]:
             raise ConflictError("candidate revision/row_version changed")
-        bundle = self.admission_bundle(request["human_bundle_id"]) if request.get("human_bundle_id") else create_human_bundle(self, request)
+        bundle = (self.admission_bundle(request["human_bundle_id"]) if request.get("human_bundle_id")
+                  else create_human_bundle(self, {**request, "fact_only": fact_only}))
         if (bundle["kind"] != "human" or bundle["candidate_id"] != candidate["candidate_id"] or bundle["revision"] != candidate["revision"]
                 or bundle["input_row_version"] != candidate["row_version"] or bundle["candidate_hash"] != sha256_json(self.get_revision(candidate["candidate_id"], candidate["revision"]))):
             raise UnprocessableEntityError("manual evidence bundle is foreign or stale")
         try: release, document = load_admission_artifacts(self, candidate)
         except (ValueError, KeyError, OSError) as exc: raise UnprocessableEntityError(str(exc)) from exc
+        if fact_only:
+            from evidence.units import can_support
+            from evidence.verification import verify_evidence_bundle
+            verified = verify_evidence_bundle(bundle["evidence_bundle"], document, candidate)
+            items = {item["evidence_id"]: item for item in verified["items"]}
+            assessments = bundle["assessments"]
+            supports = [a for a in assessments if a.get("role") == "support"]
+            if (verified.get("rejected_items") or set(items) != {a["evidence_id"] for a in assessments}
+                    or not supports or any(not can_support(items[a["evidence_id"]]) for a in supports)
+                    or any(a.get("role") == "counter" for a in assessments)):
+                raise UnprocessableEntityError("fact confirmation requires verified supporting evidence and resolved counterevidence")
+            from .ontology_alignment import fact_ontology_check
+            return {"bundle": bundle, "guard": fact_ontology_check(candidate, release.ontology)}
+        if bundle.get("fact_confirmation_only"):
+            raise UnprocessableEntityError("graph admission requires its own verified evidence bundle")
         decision = {"candidate_id": candidate["candidate_id"], "revision": candidate["revision"], "decision": "human_accept",
                     "source": "human_confirmed", "human_bundle_id": bundle["bundle_id"]}
         result = validate_admission(candidate, decision, release, document, bundle["evidence_bundle"], bundle["assessments"], "human")

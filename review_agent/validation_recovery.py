@@ -71,7 +71,7 @@ def recover_validation(runtime):
         return {'status':'budget_exhausted','error':'no remaining call budget for failed seats'}
     runtime.checkpoint('recovering_validation')
     votes=judge_independently(voters,proposal,max_retries=retries,
-        per_call_timeout_seconds=float(budget.config.get('per_call_timeout_seconds',45)),
+        per_call_timeout_seconds=float(budget.config.get('per_call_timeout_seconds',120)),
         repository=runtime.repository,deadline_epoch=budget.deadline_epoch)
     budget.refund_calls(reserved-sum(model_request_count(v) for v in votes))
     merged={v['voter_id']:copy.deepcopy(v) for v in validation['votes']}

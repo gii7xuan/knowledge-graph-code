@@ -8,6 +8,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_VALIDATOR_TIMEOUT = 120.0
 
 
 def validator_settings(slot, *, root=ROOT):
@@ -46,6 +47,7 @@ def validator_settings(slot, *, root=ROOT):
         raise ValueError(f"{slot['id']}: invalid thinking_mode")
     if not isinstance(slot.get('stream_responses',False),bool):
         raise ValueError(f"{slot['id']}: stream_responses must be boolean")
+    request_timeout = float(slot.get('request_timeout_seconds', DEFAULT_VALIDATOR_TIMEOUT))
     return {
         "id": slot["id"],
         "model": env("model") or str(slot.get("model") or "").strip(),
@@ -54,8 +56,8 @@ def validator_settings(slot, *, root=ROOT):
         "api_key": key or str(connection.get("api_key") or "").strip(),
         "base_url": base_url,
         "verify_ssl": verify_ssl,
-        'request_timeout_seconds':float(slot.get('request_timeout_seconds',45)),
-        'http_timeout_seconds':float(slot.get('http_timeout_seconds',slot.get('request_timeout_seconds',45))),
+        'request_timeout_seconds': request_timeout,
+        'http_timeout_seconds': float(slot.get('http_timeout_seconds', request_timeout)),
         'max_output_tokens':int(slot.get('max_output_tokens',4096)),
         'thinking_mode':slot.get('thinking_mode'),
         'stream_responses':bool(slot.get('stream_responses',False)),

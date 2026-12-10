@@ -158,7 +158,6 @@ class OntologyGuard:
                     if value:
                         alias_targets.setdefault(normalize_name(value), set()).add(relation_id)
         self.alias_to_relation = {alias: next(iter(ids)) for alias, ids in alias_targets.items() if len(ids) == 1}
-        self.ambiguous_relation_aliases = {alias for alias, ids in alias_targets.items() if len(ids) > 1}
         self.parents: Dict[str, Set[str]] = {}
         for item in self.classes.values():
             values = item.get("parents") or ([item.get("parent")] if item.get("parent") else [])
@@ -171,11 +170,14 @@ class OntologyGuard:
                 if resolved:
                     self.parents.setdefault(resolved, set()).add(item["id"])
 
-    def resolve_relation(self, value: Any) -> Optional[str]:
+    def lookup_relation(self, value: Any) -> Dict[str, Any]:
         from schema.relation_registry import RelationRegistry
         if not hasattr(self, "registry"):
             self.registry = RelationRegistry(self.ontology)
-        return self.registry.resolve(value)["relation_id"]
+        return self.registry.resolve(value)
+
+    def resolve_relation(self, value: Any) -> Optional[str]:
+        return self.lookup_relation(value)["relation_id"]
 
     def is_subclass_or_same(self, class_ref: Any, allowed_ref: Any) -> Optional[bool]:
         class_id = self.class_index.get(normalize_name(class_ref))
@@ -282,25 +284,37 @@ class OntologyGuard:
         triple = candidate.get("triple") if isinstance(candidate.get("triple"), Mapping) else candidate
         requested_relation_id = triple.get("relation_id")
         surface = triple.get("surface_relation") or triple.get("relation")
-        if getattr(self,'require_explicit_mapping',False) and requested_relation_id not in self.relations:
-            from schema.relation_registry import RelationRegistry
-            recalled = RelationRegistry(self.ontology).resolve(surface or '')
+        require_definition = getattr(self, 'require_relation_definition', False)
+        recalled = self.lookup_relation(surface or requested_relation_id or '') if requested_relation_id not in self.relations else {}
+        if getattr(self,'require_explicit_mapping',False) and recalled:
             return {'status':'unknown','relation_known':bool(recalled.get('relation_id') or recalled.get('matched_ids')),
                 'relation_id':None,'mapping_status':'ambiguous' if recalled['status']=='ambiguous' else 'unassigned',
                 'mapping_candidates':sorted(set(recalled.get('matched_ids',[]))|({recalled['relation_id']} if recalled.get('relation_id') else set())),
                 'reason_codes':['FORMAL_MAPPING_UNASSIGNED'],'domain_status':'unknown','range_status':'unknown',
                 'type_unknown':True,'hard_failure':False,'ontology_version':self.snapshot.ontology_version}
-        relation_id = (
-            str(requested_relation_id) if requested_relation_id in self.relations
-            else self.resolve_relation(requested_relation_id or surface)
-        )
+        relation_id = recalled.get('relation_id') if recalled else requested_relation_id
         if not relation_id:
-            ambiguous = normalize_name(requested_relation_id or surface) in self.ambiguous_relation_aliases
+            ambiguous = recalled['status'] == 'ambiguous'
+            relation_value = surface or requested_relation_id
+            elements = [{"kind": "relation", "value": relation_value}] if relation_value else []
+            elements.extend({'kind': field, 'value': value} for field in ('head_type', 'tail_type')
+                if (value := triple.get(field) or candidate.get(field)) and str(value).lower() != 'unknown'
+                and normalize_name(value) not in self.class_index
+                and not (field == 'tail_type' and triple.get('tail_kind') == 'literal'))
+            profile_blocked = bool((self.ontology.get('application_profile') or {}).get('auto_review_blocked'))
+            status = "unknown" if ambiguous or profile_blocked or not relation_value else "unmapped"
+            reasons = ["RELATION_MAPPING_AMBIGUOUS" if ambiguous else "SCHEMA_GAP"]
+            if profile_blocked:
+                reasons.append("UNSUPPORTED_APPLICATION_PROFILE")
             return {
-                "status": "unknown", "relation_known": False, "relation_id": None,
+                "status": status,
+                "mapping_status": "ambiguous" if ambiguous else "unmapped" if status == "unmapped" else "unassigned",
+                "unmapped_elements": elements if status == "unmapped" else [],
+                "mapping_candidates": recalled.get('matched_ids', []),
+                "relation_known": False, "relation_id": None,
                 "domain_status": "unknown", "range_status": "unknown", "type_unknown": True,
                 "mapping_ambiguous": ambiguous, "hard_failure": False,
-                "reason_codes": ["RELATION_MAPPING_AMBIGUOUS" if ambiguous else "SCHEMA_GAP"],
+                "reason_codes": reasons,
                 "constraint_semantics": self.snapshot.constraint_semantics,
             }
         relation = self.relations[relation_id]
@@ -330,11 +344,22 @@ class OntologyGuard:
             reason_codes.append("ENTITY_TYPE_UNKNOWN")
         hard_failure = kind_failure or "fail" in {domain_status, range_status}
         status = "fail" if hard_failure else ("unknown" if type_unknown else "pass")
+        unmapped = [{"kind": side, "value": value} for side, value in
+                    (("head_type", head_type), ("tail_type", tail_type))
+                    if value and str(value).lower() != "unknown"
+                    and normalize_name(value) not in self.class_index
+                    and not (side == "tail_type" and relation["kind"] == "datatype_property")]
+        if getattr(self, 'batch_alignment', False) and unmapped and not hard_failure:
+            status = 'unmapped'
         structural_status = status
         definition_missing = not (relation.get('definition') or relation.get('description') or relation.get('definitions'))
-        if getattr(self,'require_relation_definition',False) and definition_missing:
-            reason_codes.append('RELATION_DEFINITION_UNAVAILABLE')
-            if status != 'fail': status = 'unknown'
+        if definition_missing:
+            if require_definition:
+                reason_codes.append('RELATION_DEFINITION_UNAVAILABLE')
+                if status != 'fail':
+                    status = 'unknown'
+            else:
+                reason_codes.append('RELATION_DEFINITION_MISSING_WARNING')
         profile = self.ontology.get("application_profile") or {}
         if (profile.get("auto_review_blocked") or relation.get("auto_review_blocked")
                 or relation_id in profile.get("blocked_relation_ids", [])):
@@ -343,10 +368,11 @@ class OntologyGuard:
                 status = "unknown"
         return {
             "status": status, "relation_known": True, "relation_id": relation_id,
-            **({'structural_status':structural_status,'definition_available':not definition_missing}
-               if getattr(self,'require_relation_definition',False) else {}),
-            'mapping_status':'constraint_conflict' if hard_failure else 'matched' if requested_relation_id==relation_id
-                and not (getattr(self,'require_relation_definition',False) and status!='pass') else 'unassigned',
+            'unmapped_elements': unmapped,
+            'structural_status': structural_status, 'definition_available': not definition_missing,
+            'require_relation_definition': require_definition,
+            'mapping_status':'constraint_conflict' if hard_failure else 'unmapped' if status=='unmapped' else 'matched' if (requested_relation_id==relation_id or getattr(self,'batch_alignment',False))
+                and not (require_definition and status!='pass') else 'unassigned',
             'requested_head_type':head_type,'requested_tail_type':tail_type,
             'allowed_domain':relation.get('domain',[]),'allowed_range':relation.get('range',[]),
             'hierarchy_paths':{'head':{str(x):self.hierarchy_path(head_type,x) for x in relation.get('domain',[])},

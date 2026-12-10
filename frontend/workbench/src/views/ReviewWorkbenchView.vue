@@ -17,6 +17,7 @@ const items = ref([]), selectedId = ref(''), detail = ref(null), audit = ref(nul
 const { toast } = useToast(); let sequence = 0, detailSequence = 0, clock;
 const actionError = ref(''), pausedModels = ref([]);
 const decisionError = ref(''), decisionMessage = ref('');
+const factConfirmationEnabled = ref(false);
 let jobGeneration = 0;
 const runOptions = computed(() => runs.value.filter(r => !book.value || r.book_id === book.value || books.value.find(b => b.book_id === book.value)?.markdown_path === (r.markdown_path || r.metadata?.markdown_path)));
 const activeJobId = computed(() => job.value?.job_id || job.value?.id);
@@ -44,10 +45,10 @@ async function select(id, quiet = false) {
   if (results[0].status === 'rejected') { detailError.value = results[0].reason.message; return; }
   const d = results[0].value;
   const candidate = { ...items.value.find(i => i.candidate_id === id), ...(d.candidate || d), latest_decision: d.latest_decision };
-  if (results[1].status === 'fulfilled') audit.value = results[1].value;
-  else if (results[1].reason.status !== 404) detailError.value = results[1].reason.message;
+  audit.value = results[1].status === 'fulfilled' ? results[1].value : null;
+  if (results[1].status === 'rejected' && results[1].reason.status !== 404) detailError.value = results[1].reason.message;
   detail.value = withReviewAudit(candidate, audit.value);
-  if (results[2].status === 'fulfilled') history.value = results[2].value;
+  history.value = results[2].status === 'fulfilled' ? results[2].value : null;
 }
 const poll = usePolling(async () => {
   if (!runId.value && !activeJobId.value) return false;
@@ -75,6 +76,10 @@ const poll = usePolling(async () => {
   }
 }, 2000);
 onMounted(() => { clock = setInterval(() => { if (job.value?.running || job.value?.status === 'running') elapsed.value++; }, 1000); load(); Promise.allSettled([api('/api/books'), api('/api/triplets/runs?page_size=100')]).then(data => { if (data[0].status === 'fulfilled') books.value = data[0].value.books || []; if (data[1].status === 'fulfilled') runs.value = data[1].value.items || []; }); });
+onMounted(async () => {
+  try { factConfirmationEnabled.value = (await api('/api/triplets/config-status')).manual_fact_confirmation_enabled === true; }
+  catch { factConfirmationEnabled.value = false; }
+});
 onUnmounted(() => { clearInterval(clock); sequence++; detailSequence++; });
 watch(() => [props.query?.book, props.query?.run_id], ([b, r]) => { book.value = b || ''; runId.value = r || ''; });
 watch([book, runId, filter], () => { detailSequence++; page.value = 1; selectedId.value = ''; detail.value = null; items.value = []; load(); });
@@ -121,21 +126,70 @@ async function decide(decision, draft = {}, modifications = null) {
   if (!detail.value || busy.value) return;
   const item = detail.value; busy.value = true; decisionError.value = ''; decisionMessage.value = '';
   try {
-    await submitReviewDecision(item, audit.value, decision, draft, modifications);
+    const saved = await submitReviewDecision(item, audit.value, decision, draft, modifications);
     editing.value = false;
-    decisionMessage.value = decision === 'modify' ? '新版本已保存，请完成复审后通过' : decision === 'accept' ? '人工通过已保存，已加入入库队列' : '人工决策已保存';
+    decisionMessage.value = {
+      modify: '新版本已保存，请完成复审后通过',
+      accept: saved.candidate?.import_status === 'pending' ? '人工通过已保存，已加入入库队列' : '人工通过已保存',
+      confirm: ['pending_ontology_alignment', 'awaiting_ontology_review', 'awaiting_ontology_release'].includes(saved.candidate?.workflow_state)
+        ? '事实已通过，本体问题已登记' : '事实已通过',
+      reject: '人工驳回已保存',
+    }[decision] || '人工决策已保存';
     if (decision === 'modify') {
       try { const task = await post('/api/triplets/candidates/' + encodeURIComponent(item.candidate_id) + '/reaudit', {}); if (runId.value === item.run_id) job.value = task; await poll.refresh(); }
       catch (e) { decisionError.value = '新版本已保存，但复审启动失败：' + e.message; }
     }
-    toast(decisionMessage.value); await load(); emit('changed');
-  } catch (e) { decisionError.value = acceptanceErrorMessage(e); toast(decisionError.value, 'error'); }
+    toast(decisionMessage.value);
+    page.value = 1;
+    await load();
+    emit('changed');
+  } catch (e) {
+    decisionError.value = acceptanceErrorMessage(e);
+    toast(decisionError.value, 'error');
+    if (e.status === 409 && selectedId.value === item.candidate_id) await select(item.candidate_id, true);
+  }
   finally { busy.value = false; }
 }
 async function reaudit() { if (busy.value) return; busy.value = true; decisionError.value = ''; try { const task = await post(`/api/triplets/candidates/${encodeURIComponent(selectedId.value)}/reaudit`, {}); if (runId.value === detail.value?.run_id) job.value = task; toast('已提交重新审核：' + task.job_id); await poll.refresh(); } catch (e) { decisionError.value = e.message; toast(e.message, 'error'); } finally { busy.value = false; } }
 </script>
 <template>
-  <div class="wb-page review-workbench"><div class="page-heading"><div><p class="eyebrow">HUMAN + MODEL COMMITTEE</p><h1>三元组审核</h1><p>以原文为依据，让每一次入库都有据可查。</p></div><button :disabled="loading" @click="load()">刷新候选</button></div><div v-if="error" class="alert error" role="alert">{{ error }}</div>
-    <div class="review-layout"><ReviewCandidateQueue :items="items" :selected="selectedId" :books="books" :runs="runOptions" :book="book" :run-id="runId" :filter="filter" :total="total" :loading="loading" :page="page" @select="select" @book="book = $event; runId = ''" @run="runId = $event" @filter="filter = $event" @more="page++; load(true)" /><div class="review-main"><ReviewProgressBar :job="job" :counts="job?.counts || counts" :run-id="runId" :elapsed="elapsed" :busy="busy" @start="action('start')" @rerun="action('rerun')" @cancel="action('cancel')" @resume="action('resume')" @check="action('check')" :action-error="actionError" :paused-models="pausedModels" @filter="filter = $event" /><p v-if="progressError" class="alert warning">{{ progressError }} <button @click="poll.refresh">重试</button></p><p v-if="detailError" class="alert error" role="alert">{{ detailError }}</p><ReviewCandidateDetail v-if="detail" :item="detail" :audit="audit" :history="history" :busy="busy" :action-error="decisionError" :saved-message="decisionMessage" @decision="decide" @edit="editing = true" @reaudit="reaudit" @navigate="emit('navigate', $event)" /><section v-else class="panel empty-state"><h3>{{ selectedId ? '正在加载候选详情…' : '选择一条候选开始审核' }}</h3><p>审核进度始终保留在上方，候选详情将在此处显示。</p></section></div></div><EditTripleModal v-if="editing && detail" :item="detail" :busy="busy" :error="decisionError" @close="editing = false" @save="decide('modify', {}, $event)" />
+  <div class="wb-page review-workbench">
+    <div class="review-top">
+      <div class="page-heading">
+        <h1>三元组审核</h1>
+        <button :disabled="loading" @click="load()">刷新候选</button>
+      </div>
+      <ReviewProgressBar
+        :job="job" :counts="counts" :result-buckets-enabled="factConfirmationEnabled" :run-id="runId"
+        :elapsed="elapsed" :busy="busy" :action-error="actionError" :paused-models="pausedModels"
+        @start="action('start')" @rerun="action('rerun')" @cancel="action('cancel')" @resume="action('resume')"
+        @check="action('check')" @filter="filter = $event"
+      />
+    </div>
+    <div class="review-layout">
+      <ReviewCandidateQueue
+        :items="items" :selected="selectedId" :books="books" :runs="runOptions" :book="book" :run-id="runId"
+        :filter="filter" :result-buckets-enabled="factConfirmationEnabled" :total="total" :loading="loading" :page="page"
+        @select="select" @book="book = $event; runId = ''" @run="runId = $event"
+        @filter="filter = $event" @more="page++; load(true)"
+      />
+      <section class="review-main" aria-label="审核详情">
+        <p v-if="error" class="alert error" role="alert">{{ error }}</p>
+        <p v-if="progressError" class="alert warning">{{ progressError }} <button @click="poll.refresh">重试</button></p>
+        <p v-if="detailError" class="alert error" role="alert">{{ detailError }}</p>
+        <ReviewCandidateDetail
+          v-if="detail" :item="detail" :audit="audit" :history="history" :busy="busy"
+          :action-error="decisionError" :saved-message="decisionMessage"
+          @decision="decide" @edit="editing = true" @reaudit="reaudit" @navigate="emit('navigate', $event)"
+        />
+        <section v-else class="panel empty-state">
+          <h3>{{ selectedId ? '正在加载候选详情…' : '选择一条候选开始审核' }}</h3>
+        </section>
+      </section>
+    </div>
+    <EditTripleModal
+      v-if="editing && detail" :item="detail" :busy="busy" :error="decisionError"
+      @close="editing = false" @save="decide('modify', {}, $event)"
+    />
   </div>
 </template>

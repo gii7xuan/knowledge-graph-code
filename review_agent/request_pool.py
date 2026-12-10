@@ -4,7 +4,7 @@ Only authenticated loopback JSON IPC is used. Credentials stay in memory and
 anonymous worker pipes; pool handles must never enter proposals or audit rows.
 Losing a dispatch acknowledgement is an unknown outcome, never a fallback send.
 """
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 import hmac
 import json
 import os
@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.parse import urlsplit
 
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 POOL_SUPPORTED_TASK_TYPES = frozenset({
@@ -33,7 +34,18 @@ POOL_SUPPORTED_TASK_TYPES = frozenset({
     'ontology_coverage_assessment_v1',
     'ontology_definition_audit_v1',
     'planner_action',
+    'candidate_batch_review_v1',
 })
+
+_capacity = threading.Condition()
+_in_flight = Counter()
+
+
+def _limits(values):
+    result = {str(key).lower(): limit for key, limit in (values or {}).items()}
+    if any(type(limit) is not int or limit < 1 for limit in result.values()):
+        raise ValueError('request concurrency limits must be positive integers')
+    return result
 
 
 def _receive(connection):
@@ -121,13 +133,16 @@ class _Worker:
 
 
 class RequestPool:
-    def __init__(self, max_workers=6, max_requests_per_worker=128):
+    def __init__(self, max_workers=6, max_requests_per_worker=128, *,
+                 max_in_flight_per_host=None, max_in_flight_per_slot=None):
         if not 1<=int(max_workers)<=32:raise ValueError('request pool size must be 1..32')
         if int(max_requests_per_worker)<1:raise ValueError('worker recycle limit must be positive')
         self._lock=threading.Lock()
         self._jobs={}
         self._retired=OrderedDict()
         self._closed=False
+        self._host_limits = _limits(max_in_flight_per_host)
+        self._slot_limits = _limits(max_in_flight_per_slot)
         self._available=queue.Queue()
         for _ in range(int(max_workers)):
             self._available.put(_Worker(int(max_requests_per_worker)))
@@ -211,7 +226,20 @@ class RequestPool:
     def _run(self,descriptor,attempt,job):
         worker=None
         clean=False
+        acquired = []
         try:
+            host = urlsplit(descriptor['client']['base_url']).netloc.rsplit('@', 1)[-1].lower()
+            slot = str(descriptor['voter']['id']).lower()
+            rules = [(('host', host), self._host_limits.get(host, self._host_limits.get('default'))),
+                     (('slot', host, slot), self._slot_limits.get(slot, self._slot_limits.get('default')))]
+            rules = [(key, limit) for key, limit in rules if limit is not None]
+            with _capacity:
+                while rules and not job['stop'].is_set() and time.time() < attempt['deadline_at']:
+                    if all(_in_flight[key] < limit for key, limit in rules):
+                        acquired = [key for key, _ in rules]
+                        _in_flight.update(acquired)
+                        break
+                    _capacity.wait(.05)
             while not job['stop'].is_set() and time.time()<attempt['deadline_at']:
                 try:
                     worker=self._available.get(timeout=min(.05,max(.001,attempt['deadline_at']-time.time())))
@@ -252,6 +280,12 @@ class RequestPool:
                                      error_code='REQUEST_TIMEOUT_RETRYABLE' if stopped else 'HARD_REQUEST_TIMEOUT')
             except Exception:pass  # Settlement failure remains fenced in SQLite.
         finally:
+            with _capacity:
+                for key in acquired:
+                    _in_flight[key] -= 1
+                    if not _in_flight[key]:
+                        del _in_flight[key]
+                _capacity.notify_all()
             with job['lock']:
                 with self._lock:
                     if worker is not None and (self._closed or worker.requests>=worker.max_requests):

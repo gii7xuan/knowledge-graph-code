@@ -259,6 +259,17 @@ class OntologyTools:
     def run_ontology_validation(self): return self.runtime.run_validation()
     def recover_ontology_validation(self): return self.runtime.recover_validation()
 
+    def retain_open_candidates(self, gap_key, reason):
+        from review_agent.planner_contracts import ActionError
+        task = self.state['task']
+        gaps = (task.get('proposed_changes') or {}).get('gaps', [])
+        if task.get('change_kind') != 'batch_alignment' or not self.state.get('full_schema_searched'):
+            raise ActionError('open retention requires a batch task and a complete schema search')
+        if gap_key not in {g['gap_key'] for g in gaps}:
+            raise ActionError('unknown batch gap')
+        self.state.setdefault('open_gaps', {})[gap_key] = reason
+        return {'status': 'retained_open', 'gap_key': gap_key, 'candidate_facts_preserved': True}
+
     def finish_extension_review(self, stop_reason):
         self.state["stop_reason"] = stop_reason
         return {"status": "finish_requested", "final_decision_by": "server_policy"}

@@ -52,7 +52,8 @@ class OntologyReviewRuntime:
         for subscription in state["task"]["subscriptions"]:
             if subscription["status"] != "active": continue
             candidate = self.repository.get_candidate(subscription["candidate_id"])
-            if candidate["revision"] != subscription["revision"] or candidate["row_version"] != subscription["expected_row_version"] or candidate["human_status"] != "pending":
+            if (candidate["revision"] != subscription["revision"] or candidate["row_version"] != subscription["expected_row_version"]
+                    or candidate["human_status"] not in {"pending", "confirmed"}):
                 raise AgentStopped("ontology_trigger_candidate_changed")
         if self.budget.exhausted(): raise AgentStopped("case_or_task_budget_exhausted")
 
@@ -81,6 +82,8 @@ class OntologyReviewRuntime:
 
     def available_tools(self):
         tools=copy.deepcopy(TOOLS)
+        if self.state['task'].get('change_kind') != 'batch_alignment' or not self.state.get('full_schema_searched'):
+            tools.pop('retain_open_candidates', None)
         if self.state.get('full_schema_searched') and 'existing_schema' in self.state['checks']:
             tools.pop('search_existing_schema',None)
         if not self.state.get('full_schema_searched'): tools.pop('propose_schema_delta',None)
@@ -204,7 +207,12 @@ class OntologyReviewRuntime:
         revised = not prior or prior != {"delta_hash": (state.get("delta") or {}).get("delta_hash"), "evidence_hash": sha256_json(state["evidence"])}
         recommendation = result if result in {"approve", "reject"} and not state["critical_issues"] and revised else "needs_human"
         task_status = "approved" if recommendation == "approve" and self.config.get("mode") == "active" and state["delta"]["risk_category"] == "additive" else "rejected" if recommendation == "reject" and self.config.get("mode") == "active" else "needs_human"
+        open_gaps = state.get('open_gaps', {})
+        all_gaps = {g['gap_key'] for g in (state['task'].get('proposed_changes') or {}).get('gaps', [])}
+        if all_gaps and all_gaps == set(open_gaps) and not state.get('delta') and not state['critical_issues']:
+            recommendation, task_status = 'retain_open', 'retained_open'
         return {"task_type": "ontology_extension", "extension_id": state["task"]["extension_id"], "audit_id": state["audit_id"],
+            'open_gaps': open_gaps,
             "delta_revision": state["task"]["delta_revision"], "recommendation": recommendation, "task_status": task_status,
             "selected_round_id": current["round_id"] if current else None,
             "selected_proposal_digest": current["proposal_digest"] if current else None,

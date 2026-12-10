@@ -42,7 +42,7 @@ const annotationFields = {
   knowledge_scope: { label: '知识范围', options: { general: '一般知识', conditional: '条件性知识', local_definition: '局部符号约定', example: '示例', derivation: '推导步骤', unresolved: '待确认' } },
   admission_preference: { label: '收录意见', options: { include: '收录', revise: '修订后再审', exclude: '排除', unresolved: '未决定' } }
 };
-const workflowLabels = { source_review: '原文支持分歧 · 待复核', semantic_revision_required: '需要语义修订', normalization_required: '待无损规范化', evidence_insufficient: '证据不足 · 待补证', expression_review: '待核验表达', review_incomplete: '审核未完成', ready_for_review: '待审核', manual_review: '待人工审核', revision_required: '需修改候选', schema_unresolved: '本体问题待处理', awaiting_ontology_review: '等待本体审核', awaiting_ontology_release: '等待本体发布', reaudit_required: '需按新版本重审', review_completed: '审核完成', human_reviewed: '人工已处理', mapping_review: '待核验正式映射', excluded_by_scope: '按知识范围排除', scope_review: '待确认知识范围' };
+const workflowLabels = { pending_ontology_alignment: '事实审核通过 · 待本体对齐', source_review: '原文支持分歧 · 待复核', semantic_revision_required: '需要语义修订', normalization_required: '待无损规范化', evidence_insufficient: '证据不足 · 待补证', expression_review: '待核验表达', review_incomplete: '审核未完成', ready_for_review: '待审核', manual_review: '待人工审核', revision_required: '需修改候选', schema_unresolved: '本体问题待处理', awaiting_ontology_review: '等待本体审核', awaiting_ontology_release: '等待本体发布', reaudit_required: '需按新版本重审', review_completed: '审核完成', human_reviewed: '人工已处理', mapping_review: '待核验正式映射', excluded_by_scope: '按知识范围排除', scope_review: '待确认知识范围' };
 async function showExtension(id) {
   try { extensionDetails[id] = await api('/api/ontology/extensions/' + encodeURIComponent(id)); }
   catch (cause) { error.value = cause.message; }

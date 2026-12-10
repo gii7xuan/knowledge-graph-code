@@ -4,6 +4,10 @@ from copy import deepcopy
 
 def normalize_config(source):
     config = deepcopy(source)
+    guard = config.get('ontology_guard') or {}
+    for flag in ('require_explicit_mapping', 'require_relation_definition'):
+        if flag in guard and not isinstance(guard[flag], bool):
+            raise ValueError('ontology_guard.' + flag + ' must be boolean')
     routing = config.setdefault("routing", {})
     for key in ('direct_apply_auto_revision','recheck_soft_abstention_enabled','targeted_revision_before_scope_resolution'):
         if key in routing and not isinstance(routing[key],bool):raise ValueError(key+' must be boolean')

@@ -31,13 +31,17 @@ def literal_identity(triple):
             "language": str(triple.get("language") or "").lower() or None}
 
 
-def relation_semantic_hash(ontology, relation_id):
+def relation_semantic_hash(ontology, relation_id, *, registry=None, classes=None, references=None):
     from .relation_registry import RelationRegistry
     from ontologyBuild.ontology_adapter import iter_classes, class_reference_index, normalize_name
-    relation = RelationRegistry(ontology).properties.get(relation_id)
+    if registry is None:
+        registry = RelationRegistry(ontology)
+    relation = registry.properties.get(relation_id)
     if not relation: return None
-    classes = {c["id"]: c for c in iter_classes(ontology)}
-    references = class_reference_index(ontology)
+    if classes is None:
+        classes = {c["id"]: c for c in iter_classes(ontology)}
+    if references is None:
+        references = class_reference_index(ontology)
     closure, pending = {}, [*relation.get("domain", []), *relation.get("range", [])]
     while pending:
         reference = pending.pop()

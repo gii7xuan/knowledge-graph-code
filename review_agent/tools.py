@@ -198,7 +198,10 @@ class AgentTools:
             self.state.ontology_lookup['retrieved_context_hash']=sha256_json(selected)
         elif self.runtime.orchestrator.config.get('validator_contract_version')in {'validator_response_v5','validator_response_v5_1','validator_response_v5_2','validator_response_v6','validator_response_v6_1','validator_response_v6_2'}:
             self.state.ontology_lookup['full_reference_catalog'] = registry.reference_catalog()
-        if self.state.guard.get("status") != "pass":
+        if self.state.guard.get("status") in {"pass", "unmapped"}:
+            from .issue_ledger import IssueLedger
+            IssueLedger(self.state).refresh_ontology_gap(self.state.guard)
+        else:
             self.runtime.issue("ontology_gap", "冻结本体检查未通过", critical=True)
         if self.state.context.get('resolution_snapshots_enabled'):
             from .definition_tasks import sync
@@ -325,7 +328,7 @@ class AgentTools:
         try:
             votes = judge_independently(voters, proposal,
                 max_workers=int(budget.config.get("max_parallel_validators", 4)), max_retries=retries,
-                per_call_timeout_seconds=min(float(budget.config.get("per_call_timeout_seconds", 45)), budget.remaining_seconds()),
+                per_call_timeout_seconds=min(float(budget.config.get("per_call_timeout_seconds", 120)), budget.remaining_seconds()),
                 on_vote=record_vote, repository=runtime.repository,deadline_epoch=budget.deadline_epoch)
         except AuditPaused:
             for vote in returned:

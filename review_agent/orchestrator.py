@@ -104,8 +104,11 @@ class ReviewOrchestrator:
         self.risk_policy = risk_policy or RiskPolicy()
         from .configuration import normalize_config
         self.config = normalize_config(dict(config or {}))
-        self.ontology_guard.require_explicit_mapping = self.config.get('validator_contract_version')in {'validator_response_v5','validator_response_v5_1','validator_response_v5_2','validator_response_v6','validator_response_v6_1','validator_response_v6_2','validator_response_v6_3','validator_response_v7','validator_response_v8'}
-        self.ontology_guard.require_relation_definition = self.config.get('validator_contract_version') in {'validator_response_v5_1','validator_response_v5_2','validator_response_v6','validator_response_v6_1','validator_response_v6_2','validator_response_v6_3','validator_response_v7','validator_response_v8'}
+        guard_config = self.config.get('ontology_guard') or {}
+        self.ontology_guard.require_explicit_mapping = guard_config.get('require_explicit_mapping', False)
+        self.ontology_guard.require_relation_definition = guard_config.get('require_relation_definition', False)
+        self.ontology_guard.batch_alignment = (self.config.get('ontology_alignment') or {}).get(
+            'enabled', self.config.get('validator_contract_version') == 'validator_response_v8')
         self.planner_client = planner_client
         self.should_cancel = should_cancel
         consensus_config = dict(self.config.get("consensus") or {})
@@ -139,9 +142,9 @@ class ReviewOrchestrator:
         if 'auto_routing_enabled' in (self.config.get('routing') or {}):
             from .tiered_routing import merge_admission_policy
             return merge_admission_policy(self.risk_policy.policy, self.config['routing'],
-                calibrator=self.calibrator, committee=self.committee, mode=self.config.get('mode','shadow'),
+                calibrator=self.calibrator, committee=self.committee, mode=self.config.get('mode','active'),
                 scope_policy=self.config.get('scope_policy') or DEFAULT_POLICY)
-        return {"mode": self.config.get("mode", "shadow"), "policy_version": self.risk_policy.version,
+        return {"mode": self.config.get("mode", "active"), "policy_version": self.risk_policy.version,
                 "policy_ready": self.risk_policy.ready, "calibrator_ready": bool(getattr(self.calibrator, "ready", False)),
                 "accept_threshold": self.risk_policy.policy.get("accept_threshold"),
                 "auto_accept_enabled": bool((self.config.get("routing") or {}).get("auto_accept_enabled") and self.risk_policy.policy.get("auto_accept_enabled")),
@@ -275,7 +278,7 @@ class ReviewOrchestrator:
     ) -> Dict[str, Any]:
         planner_config = dict(self.config.get("planner") or {})
         context = {
-            "mode": self.config.get("mode", "shadow"),
+            "mode": self.config.get("mode", "active"),
             "feature_schema_version": FEATURE_SCHEMA_VERSION,
             "planner_strategy": planner_config.get("strategy", "deterministic"),
             "orchestrator_kind": "bounded_state_machine",
@@ -358,6 +361,7 @@ class ReviewOrchestrator:
         lifecycle = AgentState(candidate=dict(candidate), context=context, audit_id=audit_id)
         ledger = IssueLedger(lifecycle)
         ledger.inherit(self.repository)
+        ledger.refresh_ontology_gap(guard)
         if lifecycle.archive:
             bundle = bounded_evidence_bundle(verify_evidence_bundle(make_evidence_bundle(
                 [*lifecycle.archive, *bundle["items"]], bundle.get("searched_levels", [])), document_snapshot, candidate),
@@ -395,7 +399,7 @@ class ReviewOrchestrator:
                         repository=self.repository,
                         deadline_epoch=budget.shared.deadline_epoch,
                         per_call_timeout_seconds=min(
-                            float(budget_config.get("per_call_timeout_seconds", 45)),
+                            float(budget_config.get("per_call_timeout_seconds", 120)),
                             max(.001, budget.total_timeout_seconds - (time.monotonic() - budget.started_at))),
                     )
                 except AuditPaused as exc:
@@ -635,7 +639,7 @@ class ReviewOrchestrator:
             axes = consensus.get('review_axes') or {}
             axes_route = route_axes(axes, complete=independently_reviewed, tiered=True, guard=guard)
             if context.get('pending_extension_id'):
-                axes_route['axes_global_blocking'].append('ONTOLOGY_DEFINITION_MISSING')
+                axes_route['axes_global_blocking'].append('ONTOLOGY_EXTENSION_PENDING')
             value_signal = self._evaluate_knowledge_value(candidate, bundle, consensus, context, usage)
             scope_signal = {'excluded': axes_route['axes_definitive_reject']}
             route = self.risk_policy.compute_proposed_route(guard=guard, evidence=bundle, consensus=consensus,
@@ -764,6 +768,9 @@ class ReviewOrchestrator:
                 result.update(decision='manual_review', workflow_state=result['workflow_state'] if continuation else axes_route['workflow_state'])
                 result['admission_consensus'] = {'result': 'unresolved'}
                 result['reason_codes'] = sorted(set(result['reason_codes']) | set(a.upper() for a in axes_route['pending_actions']))
+        if route['decision'] == 'pending_ontology_alignment':
+            result.update(decision='pending_ontology_alignment', workflow_state='pending_ontology_alignment',
+                pending_actions=['ontology_alignment'], unmapped_elements=guard.get('unmapped_elements', []))
         if selected and selected.get('response_contract_version') in {'validator_response_v7','validator_response_v8'}:
             from .review_observability import outcome
             if context.get('resolution_snapshots_enabled'):
@@ -786,6 +793,10 @@ class ReviewOrchestrator:
                     result['required_human_action']=None
                     result['review_outcome']['required_human_action']=None
                     result['pending_agent_actions']=['ontology_extension_review','publish_reviewed_ontology','impact_reaudit']
+        if result['decision'] == 'pending_ontology_alignment':
+            result.update(required_human_action=None, pending_agent_actions=['ontology_alignment'])
+            if result.get('review_outcome'):
+                result['review_outcome']['required_human_action'] = None
         if tiered and context.get('mode')=='shadow':
             result['shadow_decision'] = result['decision']
             result['committed'] = self.repository.commit_shadow_audit_observation(candidate_id,revision,audit_id,result)

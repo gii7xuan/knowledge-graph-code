@@ -6,7 +6,7 @@ rule buckets are ordinal evidence assessments, never invented probabilities.
 from copy import deepcopy
 import math
 
-VERSION = 'tiered_routing_v8'
+VERSION = 'tiered_routing_v9'
 REPAIRABLE_REASONS = frozenset({
     'CONDITION_MISSING', 'QUALIFIER_MISMATCH', 'DIRECTION_MISMATCH',
     'EXPRESSION_REVISION_NEEDED', 'QUALIFIER_INCOMPLETE',
@@ -113,6 +113,11 @@ def merge_admission_policy(policy, routing, *, calibrator=None, committee=None, 
     return snapshot
 
 
+def _required_definition_missing(guard):
+    return guard.get('require_relation_definition') and (
+        guard.get('definition_available') is False or guard.get('ontology_definition_missing'))
+
+
 def classify_axes(axes, *, complete=True, guard=None):
     guard = guard or {}
     statuses = {k: (axes.get(k) or {}).get('status') for k in ('source', 'expression', 'mapping', 'scope')}
@@ -122,13 +127,13 @@ def classify_axes(axes, *, complete=True, guard=None):
     mapping_repair = 'ONTOLOGY_MAPPING_REPAIRABLE' in preparation.get('repairable_reason_codes', [])
     endpoint_repair = ('PROPOSITION_ENDPOINT_REQUIRES_REVISION' in preparation.get('repairable_reason_codes', [])
                        and any(not row.get('missing_information') for row in preparation.get('relation_candidates', []))
-                       and not guard.get('ontology_definition_missing'))
+                       and not _required_definition_missing(guard))
     if endpoint_repair and source != 'contradicted':
         repairs.append('PROPOSITION_ENDPOINT_REQUIRES_REVISION')
         actions.append('semantic_revision_required')
     allowed = {'source': {'supported', 'contradicted', 'insufficient', 'unresolved'},
                'expression': {'standard', 'semantic_revision', 'lossless_normalization', 'unresolved'},
-               'mapping': {'valid', 'conflict', 'unassigned', 'context_incomplete'},
+               'mapping': {'valid', 'unmapped', 'conflict', 'unassigned', 'context_incomplete'},
                'scope': {'include', 'exclude', 'unclear'}}
     if any(v not in allowed[k] for k, v in statuses.items()):
         global_blocks.append('UNKNOWN_AXIS_STATE')
@@ -146,19 +151,25 @@ def classify_axes(axes, *, complete=True, guard=None):
         # A missing expression judgment alone is not an evidence-bound patch
         # target. Explicit raw repair reason codes remain available to routing.
         actions.append('expression_review')
-    if mapping != 'valid' and scope != 'exclude':
+    unmapped = mapping == 'unmapped' and guard.get('status') == 'unmapped'
+    if unmapped:
+        actions.append('ontology_alignment')
+    elif mapping != 'valid' and scope != 'exclude':
         if endpoint_repair:
             pass  # Endpoint decomposition is reviewed before a new mapping.
-        elif mapping_repair or guard.get('relation_known') and not guard.get('type_unknown') and not guard.get('ontology_definition_missing'):
+        elif mapping_repair or (guard.get('relation_known') and not guard.get('type_unknown')
+                                and not _required_definition_missing(guard)):
             repairs.append('ONTOLOGY_MAPPING_REPAIRABLE')
         else:
-            global_blocks.append('ONTOLOGY_DEFINITION_MISSING')
+            global_blocks.append('ONTOLOGY_MAPPING_UNRESOLVED')
         actions.append('mapping_review')
     return {'axes_global_blocking': sorted(set(global_blocks)), 'axes_admission_blocking': admission,
             'axes_repairable': sorted(set(repairs)), 'axes_definitive_reject': scope == 'exclude',
             'axes_contradicted': source == 'contradicted',
             'endpoint_revision_required': endpoint_repair,
             'mapping_material_repairable': mapping_repair,
+            'ready_for_alignment': complete and source == 'supported' and expression == 'standard'
+                and scope == 'include' and unmapped,
             'ready_for_admission': all(statuses[k] == v for k, v in
                 zip(('source', 'expression', 'mapping', 'scope'), ('supported', 'standard', 'valid', 'include')))
                 and complete, 'pending_actions': sorted(set(actions + [x.lower() for x in global_blocks])),
@@ -181,8 +192,11 @@ def routing_global_blockers(guard, evidence, consensus, axes, gaps=None):
     if consensus.get('responded_votes', 0) < min(2, int(consensus.get('required_votes') or 3)):
         blockers.append('INSUFFICIENT_RESPONSES')
     blockers.extend(axes.get('axes_global_blocking') or [])
-    if (guard.get('type_unknown') and not (axes.get('endpoint_revision_required') or axes.get('mapping_material_repairable'))) or guard.get('ontology_definition_missing'):
+    if _required_definition_missing(guard):
         blockers.append('ONTOLOGY_DEFINITION_MISSING')
+    elif ((guard.get('hard_failure') or guard.get('type_unknown')) and guard.get('status') != 'unmapped'
+          and not (axes.get('endpoint_revision_required') or axes.get('mapping_material_repairable'))):
+        blockers.append('ONTOLOGY_STRUCTURE_CONFLICT' if guard.get('hard_failure') else 'ONTOLOGY_MAPPING_UNRESOLVED')
     return blockers
 
 
@@ -201,7 +215,7 @@ def compute_proposed_route(*, guard, evidence, consensus, probability, gaps=None
     def result(decision, reasons=(), *, basis=None, tier=None):
         return {'decision': decision, 'reason_codes': list(dict.fromkeys(reasons)),
                 'admission_basis': basis, 'route_tier': tier or
-                {'auto_accept': 'high', 'auto_revise': 'medium_revised', 'auto_reject': 'low', 'manual_review': 'uncertain'}[decision],
+                {'auto_accept': 'high', 'auto_revise': 'medium_revised', 'auto_reject': 'low', 'manual_review': 'uncertain', 'pending_ontology_alignment': 'alignment'}[decision],
                 'repair_targets': targets, 'auto_revision_count': count}
 
     def branch(branch, decision, reasons=(), **kwargs):
@@ -233,6 +247,11 @@ def compute_proposed_route(*, guard, evidence, consensus, probability, gaps=None
     kv = knowledge_value_signal(knowledge_value, p)
     if scope.get('excluded') or axes.get('axes_definitive_reject') or kv['status'] == 'low':
         return branch('reject', 'auto_reject', ['LOW_KNOWLEDGE_VALUE' if kv['status'] == 'low' else 'EXCLUDED_KNOWLEDGE_SCOPE'])
+    if (guard.get('status') == 'unmapped' and not guard.get('hard_failure')
+            and axes.get('ready_for_alignment') and c.get('independent_review_completed')
+            and not gaps.get('critical_issues_unresolved')
+            and set(targets) <= {'ONTOLOGY_MAPPING_REPAIRABLE'}):
+        return result('pending_ontology_alignment', ['ONTOLOGY_ALIGNMENT_PENDING'])
     calibrated = status == 'ok' and finite_probability(value)
     accept_valid = calibrated and p.get('accept_validated')
     reject_valid = calibrated and p.get('reject_validated')
@@ -265,3 +284,16 @@ def compute_proposed_route(*, guard, evidence, consensus, probability, gaps=None
         return branch('revise', 'auto_revise', ['MEDIUM_CONFIDENCE_REVISION'])
     return result('manual_review', ['AUTO_REVISE_UNRESOLVED' if count >= maximum else
                   'SOURCE_OR_EVIDENCE_UNRESOLVED' if admission_blocked else 'POLICY_THRESHOLD_NOT_MET'])
+def batch_screening_verdict(row, policy):
+    """Return a settleable direction from one evidence-bound compact response."""
+    if not row or not row.get("evidence_quote") or row.get("suggested_fix"):
+        return None
+    if (row["verdict"] == "valid" and row["confidence"] >= policy["fast_accept_min_confidence"]
+            and (row["source_status"], row["expression_status"], row["mapping_status"], row["scope_status"])
+            == ("supported", "standard", "valid", "include")):
+        return "valid"
+    if (row["verdict"] == "invalid" and row["confidence"] >= policy["fast_reject_min_confidence"]
+            and row["mapping_status"] == "valid" and row["expression_status"] == "standard"
+            and (row["source_status"] == "contradicted" or row["scope_status"] == "exclude")):
+        return "invalid"
+    return None

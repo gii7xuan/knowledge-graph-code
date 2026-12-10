@@ -18,7 +18,7 @@ from document.snapshot import read_snapshot, json_hash
 from document.hierarchy_index import split_markdown_text, build_document_index
 from document.index_integrity import validate_document_index
 from schema.subontology_retriever import SubOntologyRetriever
-from .candidate_contract import RESPONSE_SCHEMA, normalize_candidate
+from .candidate_contract import RESPONSE_SCHEMA, CandidateNormalizationContext, normalize_candidate
 from llm_runtime import (CallBudget, JsonCheckpoint, RequestGate, fingerprint,
                          performance_options, retryable_error, retry_delay, atomic_write_json, boolean,
                          error_chain, ModelServiceError as ExtractionModelError, model_service_error)
@@ -70,21 +70,27 @@ def completion_response(client, *, stream_responses=True, **request):
     if not stream:
         return client.chat.completions.create(**request)
     response = client.chat.completions.create(**request, stream=True, stream_options={'include_usage': True})
-    parts, finish, usage, model, identity = [], None, None, None, None
+    parts, finish, usage, model, identity, reasoning_chars = [], None, None, None, None, 0
     try:
         for piece in response:
             usage = getattr(piece, 'usage', None) or usage
             model = getattr(piece, 'model', None) or model
             identity = getattr(piece, 'id', None) or identity
             for choice in getattr(piece, 'choices', []) or []:
-                content = getattr(getattr(choice, 'delta', None), 'content', None)
+                delta = getattr(choice, 'delta', None)
+                content = getattr(delta, 'content', None)
                 if content:
                     parts.append(content)
+                for rfield in ('reasoning_content', 'reasoning', 'analysis'):
+                    rc = getattr(delta, rfield, None)
+                    if isinstance(rc, str):
+                        reasoning_chars += len(rc)
                 finish = getattr(choice, 'finish_reason', None) or finish
         if finish is None:
             raise ConnectionError('extraction stream ended without a terminal completion')
         return SimpleNamespace(choices=[SimpleNamespace(finish_reason=finish,
-            message=SimpleNamespace(content=''.join(parts)))], usage=usage, model=model, id=identity)
+            message=SimpleNamespace(content=''.join(parts)))], usage=usage, model=model, id=identity,
+            reasoning_chars=reasoning_chars)
     finally:
         response.close()
 
@@ -96,7 +102,7 @@ def audit_record(event, record, *, full_payload=False):
         'status', 'coverage_status', 'finish_reason', 'usage', 'latency_ms', 'error_type', 'error',
         'response_id', 'reused_from_checkpoint', 'not_sent', 'generation_settings', 'thinking_mode', 'failure_phase',
         'http_status', 'reason_code'}
-    fields.add('triplet_count')
+    fields.update({'triplet_count', 'reasoning_chars'})
     result = {'event': event, **{k: v for k, v in record.items() if k in fields}}
     if record.get('raw_response') is not None:
         result['raw_response_hash'] = json_hash(record['raw_response'])
@@ -122,6 +128,87 @@ def connection_failure(error):
         'PoolTimeout', 'RemoteProtocolError', 'ReadError', 'WriteError'} for cause in error_chain(error))
 
 
+def compact_subontology_for_prompt(sub_schema):
+    """Strip full-ontology bloat (application_profile, unfiltered synonyms, evidence) before sending to LLM."""
+    if not isinstance(sub_schema, dict):
+        return sub_schema
+    class_ids = set()
+    classes = []
+    for item in sub_schema.get("class_list") or []:
+        if not isinstance(item, dict):
+            classes.append(item)
+            continue
+        cid = item.get("id")
+        if cid:
+            class_ids.add(cid)
+        entry = {"id": cid, "label": item.get("label") or cid}
+        desc = str(item.get("description") or item.get("definition") or "").strip()
+        if desc:
+            entry["description"] = desc[:120]
+        if item.get("parent"):
+            entry["parent"] = item["parent"]
+        classes.append(entry)
+
+    relations = []
+    rel_ids = set()
+    for item in sub_schema.get("object_property_list") or []:
+        if not isinstance(item, dict):
+            relations.append(item)
+            continue
+        rid = item.get("id")
+        if rid:
+            rel_ids.add(rid)
+        entry = {"id": rid, "label": item.get("label") or rid}
+        desc = str(item.get("description") or item.get("definition") or "").strip()
+        if desc:
+            entry["description"] = desc[:120]
+        if item.get("domain"):
+            entry["domain"] = item["domain"]
+        if item.get("range"):
+            entry["range"] = item["range"]
+        relations.append(entry)
+
+    datatypes = []
+    for item in (sub_schema.get("datatype_property_list") or [])[:12]:
+        if not isinstance(item, dict):
+            datatypes.append(item)
+            continue
+        entry = {
+            "id": item.get("id") or item.get("name") or item.get("label"),
+            "label": item.get("label") or item.get("name") or item.get("id"),
+        }
+        if item.get("domain"):
+            entry["domain"] = item["domain"]
+        if item.get("datatype"):
+            entry["datatype"] = item["datatype"]
+        desc = str(item.get("description") or item.get("definition") or "").strip()
+        if desc:
+            entry["description"] = desc[:100]
+        datatypes.append(entry)
+
+    allowed = class_ids | rel_ids
+    raw_synonyms = sub_schema.get("synonym_mapping") or {}
+    synonyms = {}
+    if isinstance(raw_synonyms, dict) and allowed:
+        for k, v in raw_synonyms.items():
+            if len(synonyms) >= 40:
+                break
+            if k in allowed or (isinstance(v, str) and v in allowed) or (isinstance(v, list) and any(x in allowed for x in v)):
+                synonyms[k] = v
+
+    compact = {
+        "class_list": classes,
+        "object_property_list": relations,
+    }
+    if datatypes:
+        compact["datatype_property_list"] = datatypes
+    if sub_schema.get("class_hierarchy"):
+        compact["class_hierarchy"] = sub_schema["class_hierarchy"][:32]
+    if synonyms:
+        compact["synonym_mapping"] = synonyms
+    return compact
+
+
 def extract_source_scope(scope, *, index, ontology, llm_client, model, settings=None):
     settings = settings or {}
     template, prompt_hash = settings.get("_prompt") or prompt_template()
@@ -135,17 +222,24 @@ def extract_source_scope(scope, *, index, ontology, llm_client, model, settings=
     if sub_schema is None:
         retriever = settings.get("_retriever") or SubOntologyRetriever(ontology)
         sub_schema = retriever.retrieve(chunk["breadcrumb_path"], text[scope["context_start"]:scope["context_end"]])
+    core_text = text[scope["core_start"]:scope["core_end"]]
+    pad = int(settings.get("max_context_pad_chars", 300))
+    ctx_start = max(scope["context_start"], scope["core_start"] - pad)
+    ctx_end = min(scope["context_end"], scope["core_end"] + pad)
+    context_text = text[ctx_start:ctx_end]
+    prompt_subontology = compact_subontology_for_prompt(sub_schema)
     source = {"document_id": index["document_id"], "document_version": index["document_version"],
               "section": chunk["breadcrumb_path"], "scope": scope,
-              "core_text": text[scope["core_start"]:scope["core_end"]],
-              "context_text": text[scope["context_start"]:scope["context_end"]],
+              "core_text": core_text,
+              **({"context_text": context_text} if context_text != core_text else {}),
               "domain": settings.get("domain") or ontology.get("domain") or "default",
               "ontology_release": {key: (settings.get("release_binding") or {}).get(key)
-                                   for key in ("ontology_release_id", "ontology_version", "profile_hash")}, "subontology": sub_schema,
+                                   for key in ("ontology_release_id", "ontology_version", "profile_hash")},
+              "subontology": prompt_subontology,
               "filter_policy": settings.get("filter_policy") or {}}
     if full_schema:
         source['output_schema'] = RESPONSE_SCHEMA
-    user_prompt = json.dumps(source, ensure_ascii=False)
+    user_prompt = json.dumps(source, ensure_ascii=False, separators=(",", ":"))
     checkpoint = settings.get("_checkpoint")
     generation = {"temperature": 0.0, "max_tokens": int(settings.get("max_tokens", 8192))}
     extra_body = settings.get('request_extra_body') or {}
@@ -178,7 +272,8 @@ def extract_source_scope(scope, *, index, ontology, llm_client, model, settings=
                         continue
                     normalize_candidate(raw, index=index, scope=scope, ontology=ontology,
                         release_binding=settings.get('release_binding') or {}, run_id='checkpoint_validation',
-                        ordinal=0, prompt_hash=cached['prompt_hash'], require_semantic_context=True)
+                        ordinal=0, prompt_hash=cached['prompt_hash'], require_semantic_context=True,
+                        normalization_context=settings.get('_normalization_context'))
                     usable = True
                     break
                 except (ValueError, TypeError, KeyError):
@@ -224,13 +319,26 @@ def extract_source_scope(scope, *, index, ontology, llm_client, model, settings=
                 content = content.split('</think>', 1)[1].strip()
                 record['reasoning_prefix_removed'] = True
             usage = getattr(response, "usage", None)
-            record["usage"] = {name: getattr(usage, name, None) for name in ("prompt_tokens", "completion_tokens", "total_tokens")}
+            reasoning_tokens = getattr(getattr(usage, "completion_tokens_details", None), "reasoning_tokens", None)
+            record["usage"] = {
+                **{name: getattr(usage, name, None) for name in ("prompt_tokens", "completion_tokens", "total_tokens")},
+                **({"reasoning_tokens": reasoning_tokens} if reasoning_tokens is not None else {}),
+            }
+            if getattr(response, "reasoning_chars", 0):
+                record["reasoning_chars"] = response.reasoning_chars
             try:
                 payload = json.loads(content)
             except (ValueError, TypeError):
                 if record["finish_reason"] == "length":
                     record["status"] = "truncated"
-                    outcome = {"triplets": [], "coverage_status": "truncated", "attempts": [*attempts, record], "prompt_hash": prompt_hash}
+                    empty_visible = not (isinstance(content, str) and content.strip())
+                    outcome = {
+                        "triplets": [],
+                        "coverage_status": "truncated",
+                        "attempts": [*attempts, record],
+                        "prompt_hash": prompt_hash,
+                        "can_split": not empty_visible,
+                    }
                     break
                 raise
             if not isinstance(payload, dict) or not isinstance(payload.get("triplets"), list):
@@ -303,6 +411,8 @@ def bisect_source_scope(index, scope):
 def extract_candidates(index, ontology, release_binding, *, llm_client, model, run_id, settings=None):
     validate_document_index(index)
     settings = {**(settings or {}), "release_binding": release_binding}
+    normalization_context = CandidateNormalizationContext(ontology)
+    settings['_normalization_context'] = normalization_context
     options = performance_options(settings)
     budget = CallBudget(settings.get("max_model_calls", 64))
     settings.update(_call_budget=budget, _prompt=settings.get('_prompt') or prompt_template(), _retriever=SubOntologyRetriever(ontology))
@@ -336,18 +446,31 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
             work.append((chunk, expected))
     total_work = len(work)
     retained = {}
+    retained_overlap_nodes = []
     if settings.get('retained_successes_path'):
         receipt = json.loads(Path(settings['retained_successes_path']).read_text(encoding='utf-8'))
         if (receipt['source_index_hash'] != index['index_content_hash'] or
                 any(receipt[key] != release_binding[key] for key in ('ontology_release_id', 'ontology_version', 'profile_hash'))):
             raise ValueError('retained extraction results have a different source or ontology binding')
         work_keys = {json_hash(scope) for _, scope in work}
-        for item in receipt['entries']:
+        extra_entries = receipt.get('overlapping_entries') or []
+        covering_scopes = [item['scope'] for item in receipt['entries']]
+        for position, item in enumerate([*receipt['entries'], *extra_entries]):
+            scope = item['scope']
+            overlap_only = position >= len(covering_scopes)
+            key = json_hash(scope)
+            allowed = key in work_keys and key not in retained
+            if overlap_only:
+                chunk = index['by_chunk_id'].get(scope['source_chunk_id'])
+                start, end = scope['core_start'], scope['core_end']
+                allowed = chunk is not None and start < end and any(
+                    parent['source_chunk_id'] == scope['source_chunk_id']
+                    and parent['core_start'] <= start < end <= parent['core_end']
+                    for parent in covering_scopes) and source_scope(index, chunk, start, end) == scope
             path = Path(item['checkpoint_file'])
             stored = json.loads(path.read_text(encoding='utf-8'))
             payload = stored['payload']
-            key = json_hash(item['scope'])
-            if (key not in work_keys or key in retained or stored['key'] != path.stem
+            if (not allowed or stored['key'] != path.stem
                     or stored['payload_hash'] != fingerprint(payload)
                     or stored['payload_hash'] != item['payload_hash']
                     or payload.get('coverage_status') != 'complete_for_supplied_scope'
@@ -355,8 +478,16 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
                     or payload['attempts'][-1].get('scope') != item['scope']
                     or payload['attempts'][-1].get('finish_reason') != 'stop'):
                 raise ValueError('retained extraction checkpoint failed integrity checks')
-            retained[key] = {**payload, 'cached': True, 'retained_from_run_id': receipt['source_run_id'],
+            response = {**payload, 'cached': True, 'retained_from_run_id': item.get('source_run_id') or receipt['source_run_id'],
                 'attempts': [{**a, 'reused_from_checkpoint': True} for a in payload['attempts']]}
+            if overlap_only:
+                # Preserve its candidates without counting the same source text twice.
+                retained_overlap_nodes.append({'scope': scope, 'response': response, 'entry': {
+                    'scope': scope, 'status': 'retained_overlap', 'cached': True,
+                    'attempts': response['attempts'], 'retained_from_run_id': response['retained_from_run_id'],
+                }})
+            else:
+                retained[key] = response
     pre_split = {json_hash(scope) for scope in settings.get('pre_split_scopes', [])}
     if pre_split and (retry_scopes is None or not pre_split <= {json_hash(s) for _, s in work}):
         raise ValueError('pre-split scopes must be explicitly requested recovery scopes')
@@ -415,7 +546,8 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
                         if errors:
                             raise ValueError('; '.join(map(str, errors[:6])))
                         normalize_candidate(raw, index=index, scope=scope, ontology=ontology, release_binding=release_binding,
-                                            run_id=run_id, ordinal=0, prompt_hash=response["prompt_hash"], require_semantic_context=True)
+                                            run_id=run_id, ordinal=0, prompt_hash=response["prompt_hash"], require_semantic_context=True,
+                                            normalization_context=normalization_context)
                         valid_count += 1
                     except (ValueError, TypeError, KeyError):
                         malformed_count += 1
@@ -456,10 +588,10 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
         if "children" in node:
             node["complete"] = all(nodes[child]["complete"] for child in node["children"])
             node["entry"]["recovered_by_subscopes"] = node["complete"]
-    for path in sorted(nodes):
-        node = nodes[path]
+    for node in [*(nodes[path] for path in sorted(nodes)), *retained_overlap_nodes]:
         scope, entry = node["scope"], node["entry"]
-        ledger.append(entry)
+        if entry['status'] != 'retained_overlap':
+            ledger.append(entry)
         response = node.get("response")
         for raw in response["triplets"] if response else []:
             try:
@@ -468,7 +600,8 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
                 if errors:
                     raise ValueError('; '.join(map(str, errors[:6])))
                 candidate = normalize_candidate(raw, index=index, scope=scope, ontology=ontology, release_binding=release_binding,
-                    run_id=run_id, ordinal=len(candidates), prompt_hash=response["prompt_hash"], require_semantic_context=True)
+                    run_id=run_id, ordinal=len(candidates), prompt_hash=response["prompt_hash"], require_semantic_context=True,
+                    normalization_context=normalization_context)
             except (ValueError, TypeError, KeyError) as exc:
                 rejected_outputs.append({"scope": scope, "raw": raw, "error": str(exc)})
                 continue
@@ -499,6 +632,8 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
         result.update(recovery_of_run_id=settings.get('recovery_of_run_id'),
                       requested_retry_scope_count=total_work,
                       original_document_chunk_count=len(index['chunks']))
+    if retained_overlap_nodes:
+        result['retained_overlaps'] = [node['entry'] for node in retained_overlap_nodes]
     from evaluation.candidate_intake import intake_summary
     result["intake_metrics"] = intake_summary(candidates, result)
     return result
@@ -515,12 +650,34 @@ def run_v4_extraction(args, bridge):
     for variable, key in (('EXTRACTION_STREAM', 'stream_responses'), ('EXTRACTION_PARTIAL_KEEP', 'partial_keep')):
         if variable in os.environ:
             extraction_config[key] = boolean(os.environ[variable])
-    if 'KG_ENABLE_THINKING' in os.environ:
-        extraction_config['request_extra_body'] = {**extraction_config.get('request_extra_body', {}), 'enable_thinking': boolean(os.environ['KG_ENABLE_THINKING'])}
-    elif 'enable_thinking' not in (extraction_config.get('request_extra_body') or {}):
-        extraction_config['request_extra_body'] = {**extraction_config.get('request_extra_body', {}), 'enable_thinking': False}
+    enable_thinking = boolean(os.environ['KG_ENABLE_THINKING']) if 'KG_ENABLE_THINKING' in os.environ else False
+    extra_body = dict(extraction_config.get('request_extra_body') or {})
+    if 'KG_ENABLE_THINKING' in os.environ or 'chat_template_kwargs' not in extra_body:
+        ctk = dict(extra_body.get('chat_template_kwargs') or {})
+        ctk['enable_thinking'] = enable_thinking
+        extra_body['chat_template_kwargs'] = ctk
+    if 'KG_ENABLE_THINKING' in os.environ or 'enable_thinking' not in extra_body:
+        extra_body['enable_thinking'] = enable_thinking
+    extraction_config['request_extra_body'] = extra_body
+    extraction_config.setdefault('thinking_mode', 'enabled' if enable_thinking else 'disabled')
     if 'KG_EXTRACTION_FAIL_FAST_MODEL_ERRORS' in os.environ:
         extraction_config['fail_fast_model_errors'] = boolean(os.environ['KG_EXTRACTION_FAIL_FAST_MODEL_ERRORS'])
+    resume_id = os.environ.get('KG_EXTRACTION_RESUME_RUN_ID')
+    if resume_id:
+        if not resume_id.startswith('run_') or not resume_id.replace('_', '').isalnum() or args.max_chunks is not None:
+            raise ValueError('invalid workbench extraction continuation')
+        prior = Path(bridge.project_root) / 'runs' / 'v3' / f'{resume_id}.pending'
+        receipt_path = prior / 'resume_plan.json'
+        receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
+        previous = json.loads((prior / 'status.json').read_text(encoding='utf-8-sig'))
+        keys = ('source_index_hash', 'ontology_release_id', 'ontology_version', 'profile_hash', 'book_id')
+        if (previous.get('status') not in {'stopped', 'incomplete'} or receipt['source_run_id'] != resume_id
+                or receipt['book_id'] != os.environ.get('KG_BOOK_ID') or receipt['model'] != bridge.MODEL
+                or any(receipt[key] != previous.get(key) for key in keys)):
+            raise ValueError('workbench continuation does not match the stopped or incomplete run')
+        extraction_config.update(source_index_path=str(prior / 'source_index.json'),
+            source_index_hash=receipt['source_index_hash'], retry_scopes=receipt['retry_scopes'],
+            retained_successes_path=str(receipt_path), recovery_of_run_id=resume_id)
     if extraction_config.get('source_index_path'):
         from document.hierarchy_index import load_document_index
         index = load_document_index(extraction_config['source_index_path'],
@@ -543,7 +700,8 @@ def run_v4_extraction(args, bridge):
         split_depth = int(settings.get('max_split_depth', 2))
         # Allow each root and its possible retry subscopes to run. Explicit
         # budgets used by other extraction modes still take precedence.
-        settings.setdefault('max_model_calls', len(chunks) * attempts * (2 ** (split_depth + 1) - 1))
+        settings.setdefault('max_model_calls', len(settings.get('retry_scopes') or chunks)
+                            * attempts * (2 ** (split_depth + 1) - 1))
     options = performance_options(settings)
     settings.update(options)
     if settings.get('prompt_path'):
@@ -567,6 +725,9 @@ def run_v4_extraction(args, bridge):
     state = {"run_id": run_id, "status": "running", "source_index_hash": index["index_content_hash"],
              'book_id': os.environ.get('KG_BOOK_ID') or None, 'markdown_path': str(bridge.MARKDOWN_FILE_PATH),
              "performance": options, **release.binding()}
+    if resume_id:
+        state['recovery_of_run_id'] = resume_id
+        state['retained_checkpoint_count'] = len(receipt['entries']) + len(receipt.get('overlapping_entries') or [])
     def save_state():
         atomic_write_json(pending / "status.json", state)
     save_state()

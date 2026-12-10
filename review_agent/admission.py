@@ -45,7 +45,7 @@ def validate_admission(candidate, decision, ontology_release, source_snapshot, e
     if decision.get("active") is False: reasons.append("DECISION_NOT_CURRENT")
     for key, release_key in (("ontology_release_id", "release_id"), ("ontology_version", "ontology_version"), ("profile_hash", "profile_hash")):
         if not candidate.get(key) or candidate.get(key) != ontology_release.manifest.get(release_key): reasons.append("ONTOLOGY_RELEASE_BINDING_MISMATCH")
-    blocked_states={"awaiting_ontology_review", "awaiting_ontology_release", "schema_unresolved", "revision_required",'excluded_by_scope','mapping_review','scope_review','superseded_by_split',
+    blocked_states={"pending_ontology_alignment", "awaiting_ontology_review", "awaiting_ontology_release", "schema_unresolved", "revision_required",'excluded_by_scope','mapping_review','scope_review','superseded_by_split',
                     'semantic_revision_required','normalization_required','evidence_insufficient','expression_review','review_incomplete','source_review'}
     if (decision.get('scope_policy_decision') or {}).get('excluded_from_main_graph'):
         reasons.append('EXCLUDED_BY_SCOPE')
@@ -177,17 +177,25 @@ def validate_admission(candidate, decision, ontology_release, source_snapshot, e
     return AdmissionResult(not reasons, sorted(set(reasons)), verified, assessments, guard, fact_key)
 
 
-def load_admission_artifacts(repository, candidate):
-    manifest = repository.get_run(candidate["run_id"])
+def candidate_release_path(candidate, manifest):
     path = (candidate.get('ontology_release_path') or manifest.get('ontology_release_path')
             or candidate.get("ontology_path") or manifest.get("ontology_path"))
     if not path: raise ValueError("ontology release path missing")
     path = Path(path)
     if not path.is_absolute(): path = ROOT / path
-    release = load_release(path.parent if path.is_file() else path)
+    return path.parent if path.is_file() else path
+
+
+def verify_candidate_release(candidate, release):
     for candidate_key,release_key in (('ontology_release_id','release_id'),('ontology_version','ontology_version'),('profile_hash','profile_hash')):
         if (candidate.get('contract_version')=='extraction_candidate_v4' or candidate.get(candidate_key)) and candidate.get(candidate_key)!=release.manifest.get(release_key):
             raise ValueError('ontology release binding mismatch: '+candidate_key)
+
+
+def load_admission_artifacts(repository, candidate):
+    manifest = repository.get_run(candidate["run_id"])
+    release = load_release(candidate_release_path(candidate, manifest))
+    verify_candidate_release(candidate, release)
     document = load_document_index(manifest["document_path"], candidate.get("source_index_hash"), require_verified=True)
     return release, document
 

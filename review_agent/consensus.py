@@ -319,6 +319,22 @@ def aggregate_votes(
             if any(d['status'] in {'open', 'human_review'} for d in result_payload['dispute_report']['disputes']):
                 result_payload['result'] = 'unresolved'
                 result_payload['admission_consensus'] = {'result': 'unresolved'}
+    axes = result_payload.get('review_axes') or {}
+    if (proposal is not None and (proposal.get('ontology_check') or {}).get('status') == 'unmapped'
+            and axes.get('mapping', {}).get('status') != 'conflict'
+            and not any((v.get('review_axes') or {}).get('mapping', {}).get('status') == 'conflict' for v in eligible)):
+        axes.setdefault('mapping', {})['status'] = 'unmapped'
+    if (proposal is not None and (proposal.get('ontology_check') or {}).get('status') == 'unmapped'
+            and len(result_payload.get('eligible_voter_ids', [])) >= committee.required_votes
+            and result_payload.get('distinct_family_count', 0) >= committee.minimum_distinct_families
+            and axes.get('source', {}).get('status') == 'supported'
+            and axes.get('expression', {}).get('status') == 'standard'
+            and axes.get('scope', {}).get('status') == 'include'
+            and axes.get('mapping', {}).get('status') == 'unmapped'
+            and not unresolved_counterevidence and not unresolved_support_conflict):
+        # An unresolved mapping verdict does not erase completed fact opinions.
+        result_payload['independent_review_completed'] = True
+        result_payload['fact_review_completed'] = True
     return result_payload
 
 

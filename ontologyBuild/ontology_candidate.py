@@ -393,7 +393,10 @@ def _complete_json_text(llm_client, request_gate, *, stream_responses, thinking_
     if thinking_mode not in {'enabled', 'disabled', 'unset'}:
         raise ValueError('unsupported ontology thinking mode')
     if thinking_mode != 'unset' and not is_mock:
-        kwargs['extra_body'] = {'thinking': {'type': thinking_mode}}
+        kwargs['extra_body'] = {
+            'thinking': {'type': thinking_mode},
+            'chat_template_kwargs': {'enable_thinking': thinking_mode == 'enabled'},
+        }
     response = request_gate.call(complete, **kwargs)
     if response.finish_reason in {'length', 'max_tokens', 'incomplete'}:
         raise OutputTruncatedError('ontology output truncated: finish_reason=' + response.finish_reason)

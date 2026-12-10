@@ -493,6 +493,16 @@ def start_triplet_extraction(payload):
     if book_release_path:
         release_path = ontology.safe_root_path(book_release_path, ROOT)
     release = select_release(release_path, root=ROOT / "runs" / "ontology_releases")
+    resume_id = str(payload.get('resume_from_run_id') or '')
+    if resume_id:
+        if not book_source or not performance['resume_from_checkpoint'] or not re.fullmatch(r'run_[a-zA-Z0-9_]+', resume_id):
+            raise ValueError('请选择书籍及有效的断点任务编号')
+        prior = ROOT / 'runs' / 'v3' / f'{resume_id}.pending'
+        previous = json.loads((prior / 'status.json').read_text(encoding='utf-8-sig'))
+        if (previous.get('status') not in {'stopped', 'incomplete'} or previous.get('book_id') != payload['book_id']
+                or previous.get('ontology_release_id') != release.binding()['ontology_release_id']
+                or not (prior / 'resume_plan.json').is_file()):
+            raise ValueError('续跑必须使用同一本书和本体的已停止或未完成任务及已核验断点')
     run_id = "run_" + now_stamp() + "_" + uuid4().hex[:8]
     outputs = {
         "accepted": ROOT / "triplets" / f"{output_stem}.json",
@@ -518,6 +528,7 @@ def start_triplet_extraction(payload):
             'KG_ENABLE_THINKING': str(options['enable_thinking']).lower(),
             'KG_BOOK_ID': str(payload.get('book_id') or ''),
             'KG_WORKBENCH_FULL_BOOK_EXTRACTION': str(bool(book_source)).lower(),
+            'KG_EXTRACTION_RESUME_RUN_ID': resume_id,
             "TRIPLET_MARKDOWN_FILE": str(markdown_path),
             "TRIPLET_OUTPUT_JSON": str(outputs["accepted"]),
             "TRIPLET_REJECTED_JSON": str(outputs["rejected"]),
@@ -970,6 +981,12 @@ class WorkbenchHandler(triplets.ReviewHandler, ontology.OntologyBuildHandler):
             elif re.fullmatch(r"/api/triplets/candidates/[^/]+/revision-history", path):
                 from review_agent.revision_loop import history
                 with get_default_service().repository.connect() as connection:self.send_json(history(connection,path.split('/')[-2]))
+            elif re.fullmatch(r"/api/triplets/candidates/[^/]+/mapping-options", path):
+                from review_agent.mapping_picker import options
+                self.send_json(options(get_default_service().repository, unquote(path.split("/")[-2]),
+                    revision=int(query.get("revision", ["0"])[0]), field=query.get("field", ["relation"])[0],
+                    query=query.get("q", [""])[0], relation_id=query.get("relation_id", [None])[0],
+                    selected_id=query.get("selected_id", [None])[0]))
             elif re.fullmatch(r"/api/triplets/splits/[^/]+", path):
                 from review_agent.revision_service import RevisionService
                 self.send_json(RevisionService(get_default_service().repository).split(path.rsplit('/',1)[-1]))

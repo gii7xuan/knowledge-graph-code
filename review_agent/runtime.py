@@ -192,7 +192,7 @@ class AgentRuntime:
             quotes=candidate.get('evidence_quotes') or [])
         if experience:examples['annotated_experience']=experience
         ctx = {**supplied, **versions, "audit_id": audit_id,
-            "mode": self.orchestrator.config.get("mode", "shadow"), "feature_schema_version": FEATURE_SCHEMA_VERSION,
+            "mode": self.orchestrator.config.get("mode", "active"), "feature_schema_version": FEATURE_SCHEMA_VERSION,
             "configured_strategy": "llm_react", "executed_strategy": "llm_react",
             "orchestrator_kind": "bounded_agent_runtime", "agent_versions": versions,
             "committee_members": self.orchestrator.committee_members(),

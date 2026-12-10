@@ -337,6 +337,7 @@ def recover_auto_reviews(repository, *, stale_seconds=300, max_attempts=3):
                 job = repository.enqueue_job_in_transaction(c, 'auto_revise', {'task_id': row['task_id'], 'mode': 'active','parent_audit_id':row['parent_audit_id']})
                 c.execute('UPDATE auto_revision_tasks SET attempts=attempts+1,updated_epoch=? WHERE task_id=?', (time.time(), row['task_id']))
                 repaired.append(job)
+    with repository.connect() as c:
         audits = c.execute("SELECT audit_id,candidate_id,status,context_json FROM audit_runs WHERE mode='active' AND status IN ('running','failed','paused','timeout') AND julianday(created_at)<julianday(?)",
             (datetime.fromtimestamp(time.time()-stale_seconds, timezone.utc).isoformat().replace('+00:00','Z'),)).fetchall()
         dispatch_failures=c.execute("""SELECT t.candidate_id,t.applied_revision,j.job_id,j.created_at,j.payload_json

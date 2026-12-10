@@ -125,7 +125,8 @@ def _inspect(guard, candidate, bundle, context):
         prop = registry.properties.get(identity, {})
         missing = []
         if identity not in context_ids: missing.append('definition_not_retrieved')
-        if not definitions(prop): missing.append('definition_missing_in_bound_release')
+        if not definitions(prop) and not getattr(guard, 'batch_alignment', False):
+            missing.append('definition_missing_in_bound_release')
         if 'domain' not in prop or prop.get('property_kind') == 'object' and 'range' not in prop:
             missing.append('type_constraints_not_declared')
         if prop.get('property_kind') == 'data' and not (prop.get('datatype') or prop.get('range_datatype') or prop.get('datatypes')):

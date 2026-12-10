@@ -121,6 +121,50 @@ class RequestPoolTests(unittest.TestCase):
         self.release.set()
         self.assertEqual(self.judge('replacement')['response_status'],'ok')
 
+    def test_host_limit_is_shared_across_batch_request_pools(self):
+        self.pool.close()
+        limits = {'127.0.0.1:' + str(self.server.server_port): 1}
+        self.pool = RequestPool(max_workers=2, max_in_flight_per_host=limits)
+        other_pool = RequestPool(max_workers=2, max_in_flight_per_host=limits)
+        self.addCleanup(self.pool.close)
+        self.addCleanup(other_pool.close)
+        self.repo.request_pool_endpoint = self.pool.endpoint
+        other_repo = ReviewRepository(self.repo.database_path)
+        other_repo.request_pool_endpoint = other_pool.endpoint
+        self.delay['host-blocker'] = 10
+        self.entered['host-blocker'] = threading.Event()
+        self.entered['host-queued'] = threading.Event()
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            blocking = executor.submit(self.judge, 'host-blocker')
+            try:
+                self.assertTrue(self.entered['host-blocker'].wait(8))
+                queued = executor.submit(judge_validator, self.voter, self.proposal('host-queued'),
+                                         repository=other_repo, per_call_timeout_seconds=12)
+                self.assertFalse(self.entered['host-queued'].wait(.4))
+            finally:
+                self.release.set()
+            self.assertEqual(blocking.result(timeout=8)['response_status'], 'ok')
+            self.assertEqual(queued.result(timeout=10)['response_status'], 'ok')
+
+    def test_grouped_review_dispatches_in_the_persistent_pool(self):
+        from review_agent import batch_protocol
+        from review_agent.request_execution import judge_typed
+        from tests.test_batch_screening import vote
+        self.raw = {"results": [vote("candidate_1")]}
+        payload = {"sources": [{"source_id": "s1", "text": "A relates B."}],
+                   "candidates": [{"candidate_id": "candidate_1", "source_id": "s1"}]}
+        voter = {**self.voter, "model_identity": "local-model", "max_output_tokens": 800}
+        proposal = {"batch_id": "test_batch", "input": payload,
+                    "output_transport": resolve_profile(voter, {}, batch_protocol.RESPONSE_SCHEMA)}
+        binding = {"batch_id": "test_batch", "voter_id": voter["id"],
+                   **{k: voter[k] for k in ("model_id", "model_identity", "model_family")}}
+        result = judge_typed(voter, proposal, self.repo, task_type=batch_protocol.TASK_TYPE,
+            binding=binding, invoke=lambda _: self.fail("provider must run in the pool"),
+            validate_cached=lambda _: [], prompt_hash=batch_protocol.PROMPT_HASH, timeout=12)
+        self.assertEqual(result["response_status"], "ok", result)
+        self.assertEqual(result["usable_results"], {"candidate_1": vote("candidate_1")})
+        self.assertEqual(result["transport_metrics"]["request_execution_mode"], "persistent_pool_v1")
+
     def test_lost_dispatch_receipt_never_falls_back_to_second_send(self):
         self.pool.close();self.pool=RequestPool(max_workers=1)
         self.addCleanup(self.pool.close);self.repo.request_pool_endpoint=self.pool.endpoint

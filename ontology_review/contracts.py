@@ -5,7 +5,7 @@ from review_agent.planner_contracts import ActionError
 
 TASK_TYPE = "ontology_extension"
 CONTRACT_VERSION = "ontology_review_response_v2"
-PLANNER_VERSION = "ontology_extension_planner_v4"
+PLANNER_VERSION = "ontology_extension_planner_v5"
 PROMPT_VERSION = "ontology_extension_validator_v3_modeling_context_v1"
 LEGACY_PROMPT_VERSION = "ontology_extension_validator_v2_constraint_scope_v1"
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,6 +15,7 @@ CHECKS = ("necessity", "reuse", "definition", "hierarchy_direction", "constraint
 EVIDENCE_SCOPES = {"definition", "classification", "scope_rule", "mixed", "instance_only", "unknown"}
 KINDS = {"add_class", "add_object_property", "add_data_property", "add_alias", "revise_definition", "revise_constraint", "merge_terms"}
 TOOLS = {
+    "retain_open_candidates": {"gap_key": "batch gap key", "reason": "why no core ontology change is needed"},
     "search_existing_schema": {"query": "string <=600"},
     "retrieve_definition_evidence": {"query": "string <=600", "scope": "current_chunk/same_section/parent_section/other_section", "limit": "integer 1..6"},
     "inspect_schema_neighborhood": {"schema_id": "existing formal ID"},

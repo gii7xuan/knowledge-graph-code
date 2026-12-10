@@ -75,6 +75,36 @@ class SpeedupTests(unittest.TestCase):
         self.assertNotIn('stream', client.calls[0])
         self.assertEqual(response.choices[0].finish_reason, 'stop')
 
+    def test_continuation_keeps_overlapping_candidates_without_dispatching_coverage_twice(self):
+        source = 'A relates B. C relates D.'
+        index = self.index(source)
+        chunk = index['chunks'][0]
+        root = source_scope(index, chunk)
+        overlap = source_scope(index, chunk, source.index('C'), chunk['core_end'])
+        checkpoint = JsonCheckpoint(self.root / 'resume_cache')
+
+        def saved(key, scope, triplet):
+            checkpoint.put(key, {'coverage_status': 'complete_for_supplied_scope', 'prompt_hash': 'fixture',
+                'attempts': [{'scope': scope, 'finish_reason': 'stop'}], 'triplets': [triplet]})
+            path = checkpoint.directory / f'{key}.json'
+            record = json.loads(path.read_text(encoding='utf-8'))
+            return {'scope': scope, 'checkpoint_file': str(path), 'payload_hash': record['payload_hash']}
+
+        main = saved('root', root, valid())
+        extra = saved('overlap', overlap, valid('C', 'D', 'C relates D.'))
+        binding = dict.fromkeys(('ontology_release_id', 'ontology_version', 'profile_hash'), 'fixture')
+        receipt = self.root / 'resume.json'
+        receipt.write_text(json.dumps({**binding, 'source_index_hash': index['index_content_hash'],
+            'source_run_id': 'previous', 'entries': [main], 'overlapping_entries': [extra]}), encoding='utf-8')
+        client = Client(lambda _: self.fail('retained scope must not send a model request'))
+        result = extract_candidates(index, ONTOLOGY, binding, llm_client=client, model='fixture', run_id='fixture',
+            settings={'retry_scopes': [root], 'retained_successes_path': receipt})
+        self.assertEqual(result['status'], 'completed_for_selected_policy')
+        self.assertEqual(result['source_scope_count'], 1)
+        self.assertEqual(len(result['retained_overlaps']), 1)
+        self.assertEqual(len(result['candidates']), 2)
+        self.assertFalse(client.calls)
+
     def test_workbench_certificate_failure_stops_before_retrying_other_scopes(self):
         def fail(_):
             try:

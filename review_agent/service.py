@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import threading
 from collections import Counter
 from pathlib import Path
@@ -18,7 +19,7 @@ from .llm_clients import OpenAICompatibleClient
 from .memory import ReviewMemory
 from .ontology_guard import OntologyGuard, load_snapshot
 from .orchestrator import ReviewOrchestrator
-from .repository import ConflictError, NotFoundError, ReviewRepository, ValidationError
+from .repository import ConflictError, NotFoundError, ReviewRepository, ValidationError, sqlite_busy
 from .model_settings import validator_settings, configured_planner, create_planner_client
 from .scope_policy import DEFAULT_POLICY, validate_policy
 from .semantic_clarification import pending as clarification_pending
@@ -189,6 +190,9 @@ class ReviewService:
             "calibrator_ready": calibrator_ready,
             "policy_ready": policy_ready,
             "auto_accept_enabled": bool((self.config.get("routing") or {}).get("auto_accept_enabled", False)),
+            "batch_review_enabled": bool((self.config.get("batch_review") or {}).get("enabled")),
+            "batch_review_contract": (self.config.get("batch_review") or {}).get("contract_version"),
+            "manual_fact_confirmation_enabled": True,
         }
 
     def runs(self, page: int = 1, page_size: int = 20) -> Dict[str, Any]:
@@ -235,7 +239,9 @@ class ReviewService:
                 triple = item.get('triple') or item
                 rows.append({**{key: item.get(key) for key in ('candidate_id', 'run_id', 'revision', 'row_version', 'workflow_state', 'human_status', 'import_status')},
                     'triple': {key: triple.get(key) for key in ('head', 'relation', 'relation_id', 'relation_label', 'surface_relation', 'tail', 'value')},
-                    'latest_decision': {key: decision.get(key) for key in ('final_decision', 'decision', 'workflow_state')} if decision else None,
+                    'latest_decision': {key: decision.get(key) for key in (
+                        'final_decision', 'decision', 'workflow_state', 'screening_verdict')} if decision else None,
+                    'audit_status': audit['status'] if audit and audit['revision'] == item['revision'] else None,
                     'vote_tally': tally})
         return {'items': rows, 'total': total, 'page': page, 'page_size': page_size}
 
@@ -300,6 +306,8 @@ class ReviewService:
                                   "audit_id": audit["audit_id"], "status": audit["status"],
                                   'review_completion_status':audit['context'].get('review_completion_status','legacy_unclassified'),
                                   'independent_review_completed':bool(audit['context'].get('independent_review_completed',False)),
+                                  'review_tier': audit['context'].get('review_tier'),
+                                  'screening_verdict': audit['context'].get('screening_verdict'),
                                   "calibrated_probability": audit["calibrated_probability"],
                                   "calibration_status": audit["calibration_status"],
                                   "rounds": len(audit["rounds"]), "votes": displayed_votes,
@@ -572,6 +580,30 @@ class ReviewService:
                 raise ValidationError("candidate does not belong to the requested run")
         requested_mode = payload.get("mode") or self.config.get("mode", "shadow")
         payload = {**dict(payload), "mode": requested_mode, "force": bool(payload.get("force", False))}
+        payload.pop("resumed_screening_execution_id", None)
+        if prior_id := payload.get("resume_after_screening_job_id"):
+            prior = self.repository.get_job(str(prior_id))
+            prior_args, progress = prior["payload"], prior["progress"]
+            paused = progress.get("pause_reason") or {}
+            resumed = progress.get("resumed_screening") or {}
+            screened = bool(progress.get("screening")) or (
+                bool(prior_args.get("resumed_screening_execution_id"))
+                and resumed.get("job_id") == prior_args.get("resume_after_screening_job_id")
+                and resumed.get("execution_id") == prior_args["resumed_screening_execution_id"])
+            selected = set(payload.get("candidate_ids") or ())
+            if (prior["job_type"] != "audit" or prior["status"] not in {"paused", "cancelled"}
+                    or prior_args.get("run_id") != run_id or prior_args.get("mode") != requested_mode
+                    or progress.get("phase") != "candidate_review" or not screened
+                    or paused.get("reason_code") != "OPERATOR_MODE_SWITCH_DRAINED"
+                    or paused.get("in_flight_audits") != 0 or paused.get("in_flight_requests") != 0
+                    or not progress.get("execution_id") or not selected
+                    or not selected <= set(prior_args.get("candidate_ids") or ())):
+                raise ValidationError("resume requires an explicitly selected subset of a drained, screened audit batch")
+            payload["resumed_screening_execution_id"] = progress["execution_id"]
+        parallel = payload.get("max_parallel_candidates")
+        configured_parallel = int((self.config.get("budget") or {}).get("max_parallel_candidates", 2))
+        if parallel is not None and (type(parallel) is not int or not 1 <= parallel <= configured_parallel):
+            raise ValidationError(f"max_parallel_candidates must be between 1 and {configured_parallel}")
         if requested_mode == "active":
             status = self.config_status()
             missing = [
@@ -611,17 +643,40 @@ class ReviewService:
         job_id = payload.get("_job_id")
         fence={'owner':payload.get('_job_owner'),'lease_token':payload.get('_job_lease_token')}
         effective_config = {**self.config, "mode": payload.get("mode") or self.config.get("mode", "shadow")}
+        if (parallel := payload.get("max_parallel_candidates")) is not None:
+            effective_config['budget'] = {**(self.config.get('budget') or {}), 'max_parallel_candidates': parallel}
+        if payload.get("resumed_screening_execution_id"):
+            effective_config.update(prefilter={"enabled": False},
+                batch_review={"enabled": False},
+                _resumed_screening={"job_id": payload["resume_after_screening_job_id"],
+                                    "execution_id": payload["resumed_screening_execution_id"]})
+            effective_config["budget"] = {**(effective_config.get("budget") or {}),
+                "max_validation_rounds": (self.config.get("batch_review") or {}).get("fallback_validation_rounds", 1)}
         if payload.get('auto_recheck'):
             ids = payload.get('candidate_ids') or []
             if len(ids)!=1 or self.repository.get_candidate(ids[0])['revision']!=payload.get('target_revision'):
                 return {'status':'superseded','completed':0}
             effective_config['planner'] = {**effective_config.get('planner',{}),'enabled':False,'strategy':'deterministic'}
+
+        def publish_progress(progress):
+            try:
+                self.repository.heartbeat_job(str(job_id), progress, **fence)
+            except sqlite3.OperationalError as exc:
+                if not sqlite_busy(exc):
+                    raise
+                logging.getLogger(__name__).warning("Review progress could not acquire the SQLite writer for %s", job_id)
+
+        def cancel_requested():
+            with self.repository.connect() as connection:
+                row = connection.execute("SELECT cancel_requested FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                return row is None or bool(row[0])
+
         return run_review_batch(self.repository, str(payload.get("run_id") or ""), effective_config,
             job_id=job_id,job_binding={'job_id':job_id,**fence} if job_id else None,
             candidate_ids=payload.get("candidate_ids"), force=bool(payload.get("force", False)),
             limit=payload.get("limit"), status_file=payload.get("status_file"),
-            on_progress=(lambda progress: self.repository.heartbeat_job(str(job_id), progress,**fence)) if job_id else None,
-            should_cancel=(lambda: bool(self.repository.get_job(str(job_id)).get("cancel_requested"))) if job_id else None)
+            on_progress=publish_progress if job_id else None,
+            should_cancel=cancel_requested if job_id else None)
 
     def create_planner_client(self):
         return create_planner_client(self.config)
@@ -632,7 +687,7 @@ class ReviewService:
         running = job['status'] in {'queued', 'running'}
         seconds = elapsed(job['created_at'], None if running else job['updated_at'])
         progress = job.get('progress') or {}
-        done = progress.get('completed', 0) + progress.get('skipped', 0) + progress.get('failed', 0)
+        done = sum(progress.get(key, 0) for key in ('completed', 'skipped', 'failed', 'interrupted', 'revised'))
         total = progress.get('total', 0)
         policy = self.config.get('consensus') or {}
         run_id = job.get('payload', {}).get('run_id')

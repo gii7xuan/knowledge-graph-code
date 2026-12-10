@@ -4,6 +4,7 @@ import { buckets, duration, percent } from '../workbench';
 
 const props = defineProps({
   job: Object, counts: Object, busy: Boolean, runId: String, elapsed: Number,
+  resultBucketsEnabled: Boolean,
   actionError: String, pausedModels: { type: Array, default: () => [] },
 });
 defineEmits(['start', 'rerun', 'cancel', 'resume', 'check', 'filter']);
@@ -15,11 +16,18 @@ const policy = computed(() => props.job?.committee_policy || {});
 const running = computed(() => ['running', 'queued', 'pending'].includes(props.job?.status));
 const paused = computed(() => props.job?.status === 'paused');
 const preparing = computed(() => running.value && progress.value.phase === 'preparing');
+const screening = computed(() => progress.value.screening);
+const displayedBuckets = computed(() => Object.fromEntries(Object.entries(buckets)
+  .filter(([key]) => props.resultBucketsEnabled || !key.startsWith('human_'))));
 const statusLabels = {
   queued: '排队中', pending: '排队中', running: '审核中',
   paused: '已暂停', completed: '已完成', failed: '任务失败', cancelled: '已取消',
 };
-const status = computed(() => preparing.value ? '正在筛选待审核候选' : statusLabels[props.job?.status] || '空闲');
+const status = computed(() => {
+  if (preparing.value) return '正在筛选待审核候选';
+  if (running.value && progress.value.phase === 'batch_screening') return '分段批量初审';
+  return statusLabels[props.job?.status] || '空闲';
+});
 const blockedModels = computed(() => props.pausedModels.length ? props.pausedModels : props.job?.paused_models ?? []);
 const modelNames = computed(() => blockedModels.value.map(model => {
   const billing = model.http_status === 402 || ['INSUFFICIENT_BALANCE', 'HISTORICAL_INSUFFICIENT_BALANCE'].includes(model.reason_code);
@@ -34,42 +42,53 @@ const deferredCount = computed(() => progress.value.contract_upgrade_deferred?.l
 
 <template>
   <section class="panel review-progress section-pad" aria-label="批次审核进度">
-    <div class="section-toolbar">
-      <div>
-        <h2><i :class="['status-dot', { good: running }]" />{{ job?.name || '批次审核进度' }}</h2>
-        <small>{{ job?.run_id || runId || '请选择抽取批次' }} · {{ status }}</small>
+    <div class="review-progress-summary">
+      <div class="section-toolbar">
+        <div>
+          <h2><i :class="['status-dot', { good: running }]" />{{ job?.name || '批次审核进度' }}</h2>
+          <small>{{ job?.run_id || runId || '请选择抽取批次' }} · {{ status }}</small>
+        </div>
+        <div v-if="paused" class="row-actions">
+          <button class="primary" :disabled="busy || !!blockedModels.length" @click="$emit('resume')">继续审核</button>
+          <button :disabled="busy" @click="$emit('cancel')">取消批次</button>
+        </div>
+        <button v-else-if="running" :disabled="busy" @click="$emit('cancel')">取消批次</button>
+        <button v-else class="primary" :disabled="busy || !runId || !!pausedModels.length" @click="$emit('start')">启动批量审核</button>
       </div>
-      <div v-if="paused" class="row-actions">
-        <button class="primary" :disabled="busy || !!blockedModels.length" @click="$emit('resume')">继续审核</button>
-        <button :disabled="busy" @click="$emit('cancel')">取消批次</button>
+      <progress aria-label="候选审核完成比例" :value="percent(preparing ? progress.scanned : done, total)" max="100" />
+      <div class="progress-caption">
+        <span v-if="preparing">已筛选 {{ progress.scanned || 0 }} / {{ total }} 条</span>
+        <span v-else>已完成 {{ done }} / {{ total }} 条（{{ percent(done, total).toFixed(0) }}%）</span>
+        <span>已跑 {{ duration(elapsed ?? job?.elapsed_sec) }} · ETA {{ duration(job?.eta_sec) }}</span>
       </div>
-      <button v-else-if="running" :disabled="busy" @click="$emit('cancel')">取消批次</button>
-      <button v-else class="primary" :disabled="busy || !runId || !!pausedModels.length" @click="$emit('start')">启动批量审核</button>
     </div>
-    <p v-if="!runId" class="muted">先在左侧选择抽取批次，再启动审核。</p>
-    <p v-if="job?.status === 'queued'" class="muted" role="status">任务已创建，正在等待工作进程领取。任务编号：{{ job.job_id }}</p>
-    <div v-if="actionError || modelNames || pauseReason || progress.error" class="alert warning" role="alert">
-      <p v-if="actionError">{{ actionError }}</p>
-      <p v-if="modelNames">{{ modelNames }}</p>
-      <p v-if="!actionError && modelNames">模型服务暂停，请检查服务后继续审核。</p>
-      <p v-if="!modelNames && pauseReason">暂停原因 {{ pauseReason }}</p>
-      <p v-if="progress.error">{{ progress.error }}</p>
-      <button v-if="modelNames" :disabled="busy" @click="$emit('check')">重新检查模型</button>
-    </div>
-    <span class="badge">委员会 C={{ policy.committee_size ?? '—' }} · R={{ policy.required_votes ?? '—' }} · F={{ policy.minimum_distinct_families ?? '—' }}</span>
-    <progress :value="percent(preparing ? progress.scanned : done, total)" max="100" />
-    <div class="progress-caption">
-      <span v-if="preparing">已筛选 {{ progress.scanned || 0 }} / {{ total }} 条</span>
-      <span v-else>已完成 {{ done }} / {{ total }} 条（{{ percent(done, total).toFixed(0) }}%）</span>
-      <span>已跑 {{ duration(elapsed ?? job?.elapsed_sec) }} · ETA {{ duration(job?.eta_sec) }}</span>
-    </div>
-    <p v-if="job?.status === 'completed' && progress.selected === 0" class="muted">本次没有可提交的新候选。<template v-if="deferredCount"> {{ deferredCount }} 条需恢复原审核或修订后再审。</template></p>
-    <div v-if="job && !running && !paused && runId" class="row-actions"><button :disabled="busy" @click="$emit('rerun')">重新审核本批次</button><small>重新调用模型审核待处理候选，已完成人工裁决的候选保持原结果。</small></div>
-    <p v-if="progress.failed" class="error-text">本批次 {{ progress.failed }} 条执行失败。{{ progress.results?.find(item => item.error)?.error || '请查看任务或候选审核详情。' }}</p>
-    <div class="bucket-counts">
-      <button v-for="(label, key) in buckets" :key="key" @click="$emit('filter', key)">
-        <i :class="['bucket-dot', key]" /><span>{{ label }}</span><strong>{{ counts?.[key] ?? '—' }}</strong>
-      </button>
+    <div class="review-progress-details">
+      <p v-if="!runId" class="muted">先在左侧选择抽取批次，再启动审核。</p>
+      <p v-if="job?.status === 'queued'" class="muted" role="status">任务已创建，正在等待工作进程领取。任务编号：{{ job.job_id }}</p>
+      <div v-if="actionError || modelNames || pauseReason || progress.error" class="alert warning" role="alert">
+        <p v-if="actionError">{{ actionError }}</p>
+        <p v-if="modelNames">{{ modelNames }}</p>
+        <p v-if="!actionError && modelNames">模型服务暂停，请检查服务后继续审核。</p>
+        <p v-if="!modelNames && pauseReason">暂停原因 {{ pauseReason }}</p>
+        <p v-if="progress.error">{{ progress.error }}</p>
+        <button v-if="modelNames" :disabled="busy" @click="$emit('check')">重新检查模型</button>
+      </div>
+      <span class="badge">委员会 C={{ policy.committee_size ?? '—' }} · R={{ policy.required_votes ?? '—' }} · F={{ policy.minimum_distinct_families ?? '—' }}</span>
+      <p v-if="screening" class="muted">
+        批量初审已结算 {{ screening.settled }} 条，去重 {{ screening.deduplicated }} 条，调用模型 {{ screening.model_calls }} 次
+      </p>
+      <p v-if="screening?.sample_checked" :class="screening.sample_alert ? 'alert warning' : 'muted'" role="status">
+        抽样复核 {{ screening.sample_checked }} / {{ screening.sample_selected }} 条，结论一致率 {{ (100 * screening.sample_agreed / screening.sample_checked).toFixed(0) }}%
+      </p>
+      <p v-if="job?.status === 'completed' && progress.selected === 0" class="muted">本次没有可提交的新候选。<template v-if="deferredCount"> {{ deferredCount }} 条需恢复原审核或修订后再审。</template></p>
+      <div v-if="job && !running && !paused && runId" class="row-actions"><button :disabled="busy" @click="$emit('rerun')">重新审核本批次</button><small>重新调用模型审核待处理候选，已完成人工裁决的候选保持原结果。</small></div>
+      <p v-if="progress.failed" class="error-text">本批次 {{ progress.failed }} 条执行失败。{{ progress.results?.find(item => item.error)?.error || '请查看任务或候选审核详情。' }}</p>
+      <p v-if="progress.interrupted" class="muted">本批次 {{ progress.interrupted }} 条审核中断。</p>
+      <div class="bucket-counts">
+        <button v-for="(label, key) in displayedBuckets" :key="key" :disabled="!resultBucketsEnabled && key !== 'manual_review'" @click="$emit('filter', key)">
+          <i :class="['bucket-dot', key]" /><span>{{ label }}</span><strong>{{ counts?.[key] ?? '—' }}</strong>
+        </button>
+      </div>
     </div>
   </section>
 </template>

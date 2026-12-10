@@ -103,7 +103,7 @@ class OntologyReviewRepository:
                                (canonical_json(task), next_status, extension_id))
             if next_status in {'rejected','needs_human'}:
                 # Modeling rejection does not create a negative source truth label.
-                connection.execute("UPDATE candidates SET workflow_state='schema_unresolved' WHERE pending_extension_id=? AND human_status='pending' AND EXISTS (SELECT 1 FROM ontology_extension_subscriptions s WHERE s.extension_id=? AND s.candidate_id=candidates.candidate_id AND s.revision=candidates.current_revision AND s.expected_row_version=candidates.row_version AND s.status='active')",(extension_id,extension_id))
+                connection.execute("UPDATE candidates SET workflow_state='schema_unresolved' WHERE pending_extension_id=? AND human_status IN ('pending','confirmed') AND EXISTS (SELECT 1 FROM ontology_extension_subscriptions s WHERE s.extension_id=? AND s.candidate_id=candidates.candidate_id AND s.revision=candidates.current_revision AND s.expected_row_version=candidates.row_version AND s.status='active')",(extension_id,extension_id))
         return self.extension_status(extension_id)
 
     def extensions(self, status=None, limit=50):
@@ -183,6 +183,7 @@ class OntologyReviewRepository:
             if task["row_version"] != expected_task_version: raise ConflictError("ontology task changed before final decision")
             data = json.loads(task["task_json"])
             data.update(latest_audit_id=audit_id, review_recommendation=result["recommendation"],
+                        open_gaps=result.get('open_gaps', {}),
                         ontology_review_executed=True, selected_proposal_digest=result.get("selected_proposal_digest"),
                         review_invalidated_by_human=not result.get("human_revision_satisfied", True), unresolved_counter_evidence_ids=result.get("counter_evidence_ids", []))
             selected = next((p for p in audit["proposals"] if p["round_id"] == result.get("selected_round_id")), None)
@@ -191,5 +192,17 @@ class OntologyReviewRepository:
                 (canonical_json(data), result["task_status"], audit["extension_id"]))
             connection.execute("UPDATE ontology_audits SET result_json=?,status='completed',lease_expires=0 WHERE audit_id=?", (canonical_json(result), audit_id))
             workflow = "awaiting_ontology_release" if result["task_status"] == "approved" else "schema_unresolved"
-            connection.execute("UPDATE candidates SET workflow_state=? WHERE pending_extension_id=? AND human_status='pending' AND EXISTS (SELECT 1 FROM ontology_extension_subscriptions s WHERE s.extension_id=? AND s.candidate_id=candidates.candidate_id AND s.revision=candidates.current_revision AND s.expected_row_version=candidates.row_version AND s.status='active')",
+            if data.get('change_kind') == 'batch_alignment' and result['task_status'] == 'retained_open':
+                open_keys = set(result.get('open_gaps', {}))
+                for subscription in connection.execute("SELECT * FROM ontology_extension_subscriptions WHERE extension_id=? AND status='active'", (audit['extension_id'],)).fetchall():
+                    gaps = connection.execute('SELECT gap_key FROM ontology_gap_registry WHERE extension_id=? AND candidate_id=? AND revision=?',
+                        (audit['extension_id'], subscription['candidate_id'], subscription['revision'])).fetchall()
+                    if gaps and {r[0] for r in gaps} <= open_keys:
+                        connection.execute("UPDATE ontology_gap_registry SET status='retained_open' WHERE extension_id=? AND candidate_id=? AND revision=?",
+                            (audit['extension_id'], subscription['candidate_id'], subscription['revision']))
+                        connection.execute("UPDATE ontology_extension_subscriptions SET status='retained_open' WHERE extension_id=? AND candidate_id=? AND revision=?",
+                            (audit['extension_id'], subscription['candidate_id'], subscription['revision']))
+                        connection.execute("UPDATE candidates SET pending_extension_id=NULL,workflow_state='pending_ontology_alignment',row_version=row_version+1 WHERE candidate_id=? AND current_revision=? AND row_version=? AND human_status IN ('pending','confirmed') AND pending_extension_id=?",
+                            (subscription['candidate_id'], subscription['revision'], subscription['expected_row_version'], audit['extension_id']))
+            connection.execute("UPDATE candidates SET workflow_state=? WHERE pending_extension_id=? AND human_status IN ('pending','confirmed') AND EXISTS (SELECT 1 FROM ontology_extension_subscriptions s WHERE s.extension_id=? AND s.candidate_id=candidates.candidate_id AND s.revision=candidates.current_revision AND s.expected_row_version=candidates.row_version AND s.status='active')",
                                (workflow, audit["extension_id"], audit["extension_id"]))

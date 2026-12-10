@@ -212,6 +212,8 @@ def aggregate_tiered_axes(votes, proposal, consensus):
         if not preparation['judgment_ready']:
             mapping = 'context_incomplete'
     policy = proposal.get('review_scope_policy') or DEFAULT_POLICY
+    if guard.get('status') == 'unmapped' and not opposing_mapping:
+        mapping = 'unmapped'
     include_votes, exclude_votes = [], []
     excluded_set = set(policy.get('excluded_scopes', []))
     categories=SCOPES if policy.get('version')=='knowledge_scope_v1' else set(policy.get('categories',{}))

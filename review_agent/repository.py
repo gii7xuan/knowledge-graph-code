@@ -83,6 +83,13 @@ class _ClosingConnection(sqlite3.Connection):
             self.close()
 
 
+def sqlite_busy(error):
+    code = getattr(error, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        return (code & 0xff) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+    return str(error).lower().startswith(("database is locked", "database table is locked"))
+
+
 class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionRepository, RequestRepository, AutoReviewRepository):
     def __init__(self, database_path: Any = "runs/v3/review.sqlite3", *, busy_timeout_ms: int = 5000):
         self.database_path = Path(database_path)
@@ -129,7 +136,17 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
     def transaction(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
         connection = self.connect()
         try:
-            connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            if immediate:
+                for attempt in range(4):
+                    try:
+                        connection.execute("BEGIN IMMEDIATE")
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if attempt == 3 or not sqlite_busy(exc):
+                            raise
+                        time.sleep(.05 * 2 ** attempt)
+            else:
+                connection.execute("BEGIN")
             if getattr(self,'job_lease_binding',None):
                 self.assert_job_lease(connection,**self.job_lease_binding)
             yield connection
@@ -361,6 +378,8 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
             initialize_revisions(connection)
             from .auto_review_repository import initialize_auto_review
             initialize_auto_review(connection)
+            from .ontology_alignment import initialize_alignment
+            initialize_alignment(connection)
             from .dispute_review import initialize
             initialize(connection)
             connection.execute(
@@ -706,9 +725,9 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
             connection.execute("UPDATE decisions SET active=0 WHERE candidate_id=? AND active=1", (candidate_id,))
         return self.get_candidate(candidate_id) if _connection is None else {**updated,'row_version':expected_row_version+1}
 
-    def start_audit(self, candidate_id: str, revision: int, context: Mapping[str, Any]) -> str:
+    def start_audit(self, candidate_id: str, revision: int, context: Mapping[str, Any], *, _connection=None) -> str:
         audit_id = str(context.get("audit_id") or f"audit_{uuid4().hex}")
-        with self.transaction(immediate=True) as connection:
+        with (self.transaction(immediate=True) if _connection is None else nullcontext(_connection)) as connection:
             exists = connection.execute(
                 "SELECT 1 FROM candidate_revisions WHERE candidate_id=? AND revision=?", (candidate_id, revision)
             ).fetchone()
@@ -796,10 +815,11 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
         return attempt_id
 
     def commit_audit_if_current(
-        self, candidate_id: str, revision: int, audit_id: str, result: Mapping[str, Any], *, prepared_admission=None
+        self, candidate_id: str, revision: int, audit_id: str, result: Mapping[str, Any], *, prepared_admission=None,
+        _connection=None,
     ) -> bool:
         now = utc_now()
-        with self.transaction(immediate=True) as connection:
+        with (self.transaction(immediate=True) if _connection is None else nullcontext(_connection)) as connection:
             audit = connection.execute("SELECT context_json,status FROM audit_runs WHERE audit_id=?", (audit_id,)).fetchone()
             context = _loads(audit["context_json"], {}) if audit else {}
             job_id = context.get("job_id")
@@ -866,7 +886,7 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
             if prepared_admission: self.record_admission(connection, decision_id, prepared_admission)
             operation = None
             outbox_revision = revision
-            waiting = result.get("workflow_state") in {"awaiting_ontology_review", "awaiting_ontology_release", "reaudit_required", "schema_unresolved"}
+            waiting = result.get("workflow_state") in {"pending_ontology_alignment", "awaiting_ontology_review", "awaiting_ontology_release", "reaudit_required", "schema_unresolved"}
             if waiting:
                 operation = None
             elif route == "auto_accept":
@@ -896,6 +916,9 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
             )
             connection.execute("UPDATE candidates SET workflow_state=?,pending_extension_id=? WHERE candidate_id=?",
                                (result.get("workflow_state", "manual_review"), result.get("pending_extension_id"), candidate_id))
+            if route == 'pending_ontology_alignment' or 'RELATION_DEFINITION_MISSING_WARNING' in (result.get('guard') or {}).get('reason_codes', []):
+                from .ontology_alignment import record_gaps
+                record_gaps(connection, self.get_revision(candidate_id, revision), audit_id, result)
             if route == 'auto_revise':
                 self._enqueue_auto_revision(connection, candidate_id, revision, audit_id,
                     int(current['row_version']) + 1, result, context)
@@ -906,6 +929,51 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
                                    (int(current["row_version"])+1, result["pending_extension_id"], candidate_id, revision))
         return True
 
+    def record_batch_screening(self, candidate, result, context, *, job_binding=None):
+        """Commit one screened revision and its provenance with the candidate CAS."""
+        cid, revision = candidate["candidate_id"], candidate["revision"]
+        if result["decision"] not in {"manual_review", "auto_reject"}:
+            raise ValidationError("batch screening cannot authorize automatic graph admission")
+        with self.transaction(immediate=True) as connection:
+            if job_binding:
+                self.assert_job_lease(connection, **job_binding)
+            current = connection.execute(
+                """SELECT current_revision,row_version,human_status,workflow_state,import_status
+                   FROM candidates WHERE candidate_id=?""", (cid,)).fetchone()
+            if (not current or current["current_revision"] != revision
+                    or current["row_version"] != candidate["row_version"] or current["human_status"] != "pending"):
+                return None
+            if (current["workflow_state"] in {"pending_ontology_alignment", "awaiting_ontology_review", "awaiting_ontology_release"}
+                    or current["import_status"] != "not_queued" or self.has_graph_history(connection, cid)):
+                return None
+            audit_id = self.start_audit(cid, revision, {**context, "execution_row_version": current["row_version"]},
+                                        _connection=connection)
+            if context["mode"] == "shadow":
+                self.commit_shadow_audit_observation(cid, revision, audit_id, result, _connection=connection)
+            elif not self.commit_audit_if_current(cid, revision, audit_id, result, _connection=connection):
+                raise ConflictError("batch screening could not commit its current revision")
+            return audit_id
+
+    def has_batch_screening(self, connection, candidate_id, revision, policy_hash, mode, *, job_id=None):
+        row = connection.execute(
+            """SELECT context_json FROM audit_runs WHERE candidate_id=? AND revision=? AND status='completed'
+               AND mode=? ORDER BY created_at DESC,rowid DESC LIMIT 1""",
+            (candidate_id, revision, mode),
+        ).fetchone()
+        context = _loads(row["context_json"], {}) if row else {}
+        return (context.get("batch_screening_policy_hash") == policy_hash
+                and (job_id is None or context.get("job_id") == job_id))
+
+    def record_batch_interruption(self, candidate, context, *, job_binding=None):
+        with self.transaction(immediate=True) as connection:
+            if job_binding:
+                self.assert_job_lease(connection, **job_binding)
+            audit_id = self.start_audit(candidate["candidate_id"], candidate["revision"], context,
+                                        _connection=connection)
+            connection.execute("UPDATE audit_runs SET status='interrupted',completed_at=? WHERE audit_id=?",
+                               (utc_now(), audit_id))
+            return audit_id
+
     def apply_human_feedback(self, request: Mapping[str, Any]) -> Dict[str, Any]:
         """Atomically record a human event, revision/decision, memory, and outbox item."""
         payload = dict(request)
@@ -915,12 +983,13 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
             if prior["request_hash"] != sha256_json(payload): raise ConflictError("idempotency key already used for different content")
             return _loads(prior["event_json"], {})
         prepared_admission = self.prepare_human_admission(payload) if payload.get("action") in {"accept", "accept_corrected"} else None
+        prepared_fact = self.prepare_human_admission(payload, fact_only=True) if payload.get("action") == "confirm" else None
         idempotency_key = str(payload.get("idempotency_key") or "").strip()
         if not idempotency_key:
             raise ValidationError("idempotency_key is required")
         request_hash = sha256_json(payload)
         action = str(payload.get("action") or "")
-        if action not in {"accept", "reject", "defer", "modify", "accept_corrected"}:
+        if action not in {"accept", "confirm", "reject", "defer", "modify", "accept_corrected"}:
             raise ValidationError("unsupported review action")
         candidate_id = str(payload.get("candidate_id") or "")
         revision = int(payload.get("revision") or 0)
@@ -950,7 +1019,9 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
                 (candidate["latest_decision_id"],),
             ).fetchone()
             audit_id = payload.get("audit_id")
-            if not audit_id and displayed_decision and int(displayed_decision["revision"]) == revision:
+            if prepared_fact:
+                audit_id = prepared_fact["bundle"]["proposal_binding"].get("audit_id")
+            elif not audit_id and displayed_decision and int(displayed_decision["revision"]) == revision:
                 audit_id = displayed_decision["audit_id"]
             if audit_id:
                 if not isinstance(audit_id, str):
@@ -967,8 +1038,9 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
             source = _loads(revision_row["candidate_json"], {})
             event_id = str(payload.get("event_id") or f"review_event_{uuid4().hex}")
             labels = dict(payload.get("labels") or {})
-            evidence_ids = ([e["evidence_id"] for e in prepared_admission["bundle"]["evidence_bundle"]["items"]]
-                            if prepared_admission else list(payload.get("evidence_ids") or []))
+            evidence_receipt = prepared_admission or prepared_fact
+            evidence_ids = ([e["evidence_id"] for e in evidence_receipt["bundle"]["evidence_bundle"]["items"]]
+                            if evidence_receipt else list(payload.get("evidence_ids") or []))
             new_revision = revision
             new_candidate = None
 
@@ -1035,18 +1107,33 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
             needs_retract = old_was_accepted or candidate["import_status"] in {
                 "pending", "imported", "failed",
             }
+            if action == "confirm" and (needs_retract or candidate["human_status"] == "accepted"):
+                raise UnprocessableEntityError("fact confirmation cannot replace an existing admission")
             decision_version = int(connection.execute("SELECT COALESCE(MAX(decision_version),0)+1 FROM decisions WHERE candidate_id=?", (candidate_id,)).fetchone()[0])
             decision_id = f"decision_{uuid4().hex}"
             if old_decision:
                 connection.execute("UPDATE decisions SET active=0 WHERE decision_id=?", (old_decision["decision_id"],))
             final_decision = {
                 "accept": "human_accept", "accept_corrected": "human_accept",
+                "confirm": "human_confirm",
                 "reject": "human_reject", "defer": "manual_review", "modify": "manual_review",
             }[action]
             human_status = {
                 "accept": "accepted", "accept_corrected": "accepted", "reject": "rejected",
-                "defer": "deferred", "modify": "pending",
+                "confirm": "confirmed", "defer": "deferred", "modify": "pending",
             }[action]
+            fact_workflow = None
+            ontology_gaps = []
+            if prepared_fact:
+                from .ontology_alignment import record_gaps
+                bundle = prepared_fact["bundle"]
+                ontology_gaps = record_gaps(connection, source, audit_id,
+                    {"guard": prepared_fact["guard"], "evidence_bundle": bundle["evidence_bundle"]},
+                    human_bundle=bundle)
+                if candidate["pending_extension_id"]:
+                    fact_workflow = candidate["workflow_state"]
+                else:
+                    fact_workflow = "pending_ontology_alignment" if ontology_gaps else "human_reviewed"
             reason_codes = [payload.get("reason_code")] if payload.get("reason_code") else []
             decision_payload = {
                 "decision_id": decision_id, "candidate_id": candidate_id,
@@ -1056,6 +1143,8 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
                 "review_event_id": event_id,
                 "evidence_ids": evidence_ids, "labels": labels,
                 **({"human_bundle_id": prepared_admission["bundle"]["bundle_id"], "admission": prepared_admission["result"]} if prepared_admission else {}),
+                **({"human_bundle_id": prepared_fact["bundle"]["bundle_id"],
+                    "workflow_state": fact_workflow, "ontology_gaps": ontology_gaps} if prepared_fact else {}),
             }
             scope_excluded = action=='reject' and payload.get('reason_code') in {'OUT_OF_SCOPE','NOT_RELEVANT_TO_TASK'}
             if scope_excluded:
@@ -1103,10 +1192,17 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
                  now, candidate_id, expected_row_version),
             )
 
-            connection.execute("UPDATE ontology_extension_subscriptions SET status='revoked' WHERE candidate_id=? AND status='active'", (candidate_id,))
-            connection.execute("UPDATE candidates SET workflow_state=?,pending_extension_id=NULL WHERE candidate_id=?",
-                               ("ready_for_review" if action == "modify" else 'excluded_by_scope' if scope_excluded else "human_reviewed", candidate_id))
-            if prepared_admission or needs_retract or self.has_graph_history(connection, candidate_id):
+            if action == "confirm":
+                connection.execute("UPDATE candidates SET workflow_state=? WHERE candidate_id=?",
+                                   (fact_workflow, candidate_id))
+                connection.execute("""UPDATE ontology_extension_subscriptions SET expected_row_version=?
+                    WHERE candidate_id=? AND revision=? AND status='active'""",
+                    (expected_row_version + 1, candidate_id, revision))
+            else:
+                connection.execute("UPDATE ontology_extension_subscriptions SET status='revoked' WHERE candidate_id=? AND status='active'", (candidate_id,))
+                connection.execute("UPDATE candidates SET workflow_state=?,pending_extension_id=NULL WHERE candidate_id=?",
+                                   ("ready_for_review" if action == "modify" else 'excluded_by_scope' if scope_excluded else "human_reviewed", candidate_id))
+            if action != "confirm" and (prepared_admission or needs_retract or self.has_graph_history(connection, candidate_id)):
                 self.mark_graph_dirty(connection, candidate_id, "human_" + action)
             label = labels.get("valid_for_kg")
             if label in (0, 1) and labels.get('adjudication_status')!='pending' and action in {"accept", "accept_corrected", "reject"}:
