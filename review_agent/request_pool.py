@@ -34,7 +34,7 @@ POOL_SUPPORTED_TASK_TYPES = frozenset({
     'ontology_coverage_assessment_v1',
     'ontology_definition_audit_v1',
     'planner_action',
-    'candidate_batch_review_v1',
+    'candidate_batch_review_v2',
 })
 
 _capacity = threading.Condition()

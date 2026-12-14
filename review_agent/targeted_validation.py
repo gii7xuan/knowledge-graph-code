@@ -22,6 +22,9 @@ def prepare(vote,proposal,policy):
         return None,None,['shape-projected response still has unresolved errors; stacked model corrections are not authorized']
     try:original=_parse_content(vote.get('raw_response'))
     except (ValueError,TypeError):return None,None,['no reliably parsed original judgment; manual review required']
+    from .open_review import PROMPT_VERSION as open_version
+    if proposal.get('prompt_version') == open_version:
+        return None, None, ['field patch protocol requires the ontology review schema']
     plan,errors=repairs.make_plan(original,proposal,policy)
     return original,plan,errors
 

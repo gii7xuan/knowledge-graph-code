@@ -234,7 +234,7 @@ DISCARDED_TRIPLETS_PATH = os.environ.get(
 )
 RUNS_V2_DIR = os.environ.get("KG_RUNS_V2_DIR", "runs/v2")
 REVIEW_DATABASE_PATH = os.environ.get("KG_REVIEW_DATABASE", "runs/v3/review.sqlite3")
-REVIEW_MODE = os.environ.get("KG_REVIEW_MODE", "shadow")
+REVIEW_MODE = os.environ.get("KG_REVIEW_MODE", "active")
 REVIEW_CONFIG_PATH = os.environ.get("KG_REVIEW_CONFIG")
 REVIEW_CALIBRATOR_PATH = None
 REVIEW_POLICY_PATH = None
@@ -279,7 +279,7 @@ client = OpenAI(
 def parse_cli_args(argv=None):
     parser = argparse.ArgumentParser(description="Extract triples and register an immutable v3 review run.")
     parser.add_argument("--config", help="v3 review configuration JSON")
-    parser.add_argument("--review-mode", choices=["legacy", "assist_only", "shadow", "active", "offline_demo"])
+    parser.add_argument("--review-mode", choices=["active", "assist_only", "offline_demo"])
     parser.add_argument("--input", help="Markdown input path (overrides TRIPLET_MARKDOWN_FILE)")
     parser.add_argument("--output-stem", help="legacy JSON/evidence output stem")
     ontology_group = parser.add_mutually_exclusive_group()
@@ -313,7 +313,7 @@ def configure_from_cli(args):
         REVIEW_CONFIG_PATH = str(config_path)
     REVIEW_CONFIG = config
 
-    REVIEW_MODE = args.review_mode or config.get("mode") or os.environ.get("KG_REVIEW_MODE", "shadow")
+    REVIEW_MODE = args.review_mode or config.get("mode") or os.environ.get("KG_REVIEW_MODE", "active")
     calibration_config = dict(config.get("calibration") or {})
     REVIEW_CALIBRATOR_PATH = calibration_config.get("model_path")
     REVIEW_POLICY_PATH = calibration_config.get("policy_path")

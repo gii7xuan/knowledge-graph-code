@@ -28,11 +28,18 @@ def contract_for(version=None):
     raise ValueError('unsupported validator response contract: '+str(version))
 
 
+ACTIVE_CONTRACT_VERSION = 'validator_response_v8'
+
+
 def versions_for(config):
-    contract=contract_for(config.get('validator_contract_version'))
+    requested_version = config.get('validator_contract_version') or ACTIVE_CONTRACT_VERSION
+    if requested_version != ACTIVE_CONTRACT_VERSION:
+        raise ValueError(f'legacy validator contract disabled for new audits: {requested_version}; use {ACTIVE_CONTRACT_VERSION}')
+    contract=contract_for(requested_version)
+    open_schema = (config.get('ontology_guard') or {}).get('enabled') is False
     from .ontology_context import LEAN_VERSION as lean_ontology
     from .input_delivery import LEAN_VERSION as lean_input, LEGACY_LEAN_VERSION
-    if config.get('ontology_context_version')==lean_ontology and config.get('review_input_delivery') not in {lean_input,LEGACY_LEAN_VERSION}:
+    if not open_schema and config.get('ontology_context_version')==lean_ontology and config.get('review_input_delivery') not in {lean_input,LEGACY_LEAN_VERSION}:
         raise ValueError('ontology context V3 requires its frozen V2 or V3 model projection')
     correction={}
     if getattr(contract,'TARGETED_REPAIRS',False):
@@ -40,13 +47,13 @@ def versions_for(config):
         policy=policy_for(config)
         correction={'correction_policy':policy,'correction_policy_version':policy['version'],'correction_policy_hash':sha256_json(policy)}
     ontology={}
-    if getattr(contract,'DYNAMIC_ONTOLOGY',False):
+    if not open_schema and getattr(contract,'DYNAMIC_ONTOLOGY',False):
         from .ontology_context import policy_for
         policy=policy_for(config)
         ontology={'ontology_context_policy':policy,'ontology_context_policy_version':policy['version'],
                   'ontology_context_policy_hash':sha256_json(policy)}
     mapping = {}
-    if contract.CONTRACT_VERSION in {'validator_response_v7','validator_response_v8'} and (config.get('mapping_preflight') or {}).get('enabled'):
+    if not open_schema and contract.CONTRACT_VERSION in {'validator_response_v7','validator_response_v8'} and (config.get('mapping_preflight') or {}).get('enabled'):
         from .mapping_preflight import policy_for
         policy = policy_for(config)
         mapping = {'mapping_preflight_policy': policy, 'mapping_preflight_policy_hash': sha256_json(policy)}
@@ -67,17 +74,21 @@ def versions_for(config):
             from .disputes import policy_for
             policy=policy_for(config)
             fields.update(dispute_policy=policy,dispute_policy_hash=sha256_json(policy))
-    prompt_version, prompt_hash = contract.PROMPT_VERSION, contract.PROMPT_HASH
-    if config.get('validator_prompt_version'):
-        from .compact_review import PROMPT_VERSION, prompt
-        if contract.CONTRACT_VERSION != 'validator_response_v8' or config['validator_prompt_version'] != PROMPT_VERSION:
-            raise ValueError('unsupported validator prompt override')
-        import hashlib
+    from .compact_review import PROMPT_VERSION as COMPACT_PROMPT_VERSION, prompt as compact_prompt_text
+    requested_prompt = config.get('validator_prompt_version') or COMPACT_PROMPT_VERSION
+    from .open_review import PROMPT_VERSION as OPEN_PROMPT_VERSION
+    if requested_prompt not in {COMPACT_PROMPT_VERSION, OPEN_PROMPT_VERSION}:
+        raise ValueError(f'legacy validator prompt disabled for new audits: {requested_prompt}; use {COMPACT_PROMPT_VERSION}')
+    import hashlib
+    if open_schema:
+        from .open_review import PROMPT_VERSION, prompt
         prompt_version, prompt_hash = PROMPT_VERSION, hashlib.sha256(prompt().encode()).hexdigest()
+    else:
+        prompt_version, prompt_hash = COMPACT_PROMPT_VERSION, hashlib.sha256(compact_prompt_text().encode()).hexdigest()
     from .input_delivery import policy_for as input_policy_for
     input_policy=input_policy_for(config)
     from .constraint_repair import policy_for as repair_policy_for
-    repair_policy=repair_policy_for(config)
+    repair_policy=None if open_schema else repair_policy_for(config)
     from .evidence_selection import policy_for as evidence_policy_for
     evidence_policy=evidence_policy_for(config)
     return {'response_contract_version':contract.CONTRACT_VERSION,'response_contract_hash':sha256_json(contract.RESPONSE_SCHEMA),
@@ -104,7 +115,7 @@ def prompt_for(proposal):
     if 'review_scope_policy' in proposal:
         from .scope_policy import validate_policy
         validate_policy(proposal['review_scope_policy'])
-    if getattr(contract,'DYNAMIC_ONTOLOGY',False):
+    if getattr(contract,'DYNAMIC_ONTOLOGY',False) and proposal.get('ontology_check', {}).get('mode') != 'disabled':
         from .ontology_context import frozen_context
         frozen_context(proposal)
     if 'mapping_preflight_policy' in proposal:
@@ -132,23 +143,18 @@ def prompt_for(proposal):
             or proposal.get('summary_policy_hash')!=sha256_json(contract.SUMMARY_POLICY)):
         raise ValueError('frozen summary policy hash/version mismatch')
     version = proposal.get('prompt_version')
+    from .open_review import PROMPT_VERSION as open_version, prompt as open_prompt
+    if version == open_version:
+        prompt = open_prompt()
+        if (proposal.get('ontology_check', {}).get('mode') != 'disabled'
+                or hashlib.sha256(prompt.encode()).hexdigest() != proposal.get('prompt_hash')):
+            raise ValueError('frozen open review prompt mismatch')
+        return prompt
     from .compact_review import PROMPT_VERSION as compact_version, prompt as compact_prompt
     if contract.CONTRACT_VERSION == 'validator_response_v8' and version == compact_version:
         prompt = compact_prompt()
         if hashlib.sha256(prompt.encode()).hexdigest() != proposal.get('prompt_hash'):
             raise ValueError('frozen source prompt hash mismatch')
-    elif contract.CONTRACT_VERSION == 'validator_response_v4' and version == 'triple_validator_v4':
-        prompt = (Path(__file__).resolve().parents[1] / 'prompts/triple_validator_v4_legacy.txt').read_text(encoding='utf-8')
-    elif contract.CONTRACT_VERSION == 'validator_response_v8' and version == 'triple_validator_v8_field_rules_v1':
-        prompt = (Path(__file__).resolve().parents[1] / 'prompts/triple_validator_v8.txt').read_text(encoding='utf-8')
-    elif contract.CONTRACT_VERSION == 'validator_response_v8' and version == 'triple_validator_v8_citations_v2':
-        prompt = (Path(__file__).resolve().parents[1] / 'prompts/triple_validator_v8_citations_v2.txt').read_text(encoding='utf-8')
-    elif contract.CONTRACT_VERSION == 'validator_response_v8' and version == 'triple_validator_v8_citations_v3':
-        prompt = (Path(__file__).resolve().parents[1] / 'prompts/triple_validator_v8_citations_v3.txt').read_text(encoding='utf-8')
-    elif contract.CONTRACT_VERSION == 'validator_response_v8' and version == 'triple_validator_v8_citations_v4':
-        prompt = (Path(__file__).resolve().parents[1] / 'prompts/triple_validator_v8_citations_v4.txt').read_text(encoding='utf-8')
-    elif contract.CONTRACT_VERSION == 'validator_response_v8' and version == 'triple_validator_v8_citations_v5':
-        prompt = (Path(__file__).resolve().parents[1] / 'prompts/triple_validator_v8_citations_v5.txt').read_text(encoding='utf-8')
     else:
         prompt = contract.SYSTEM_PROMPT
     if contract.CONTRACT_VERSION == 'validator_response_v8' and version not in {compact_version,'triple_validator_v8_field_rules_v1','triple_validator_v8_citations_v2','triple_validator_v8_citations_v3','triple_validator_v8_citations_v4','triple_validator_v8_citations_v5','triple_validator_v8_consistency_v6'}:
@@ -162,6 +168,9 @@ def prompt_for(proposal):
 def raw_from_vote(vote,version=None):
     """Read stored model fields for every supported frozen response contract."""
     contract=contract_for(version or vote.get('response_contract_version'))
+    from .open_review import PROMPT_VERSION as open_version, restore_mapping
+    if vote.get('prompt_version') == open_version:
+        return restore_mapping(contract.raw_from_vote(vote))
     return contract.raw_from_vote(vote) if hasattr(contract,'raw_from_vote') else {k:vote[k] for k in contract.RESPONSE_SCHEMA['properties'] if k in vote}
 
 
@@ -172,6 +181,9 @@ def validate_vote(vote,version=None):
     if not errors and hasattr(contract,'validate_correction_trace'):errors+=contract.validate_correction_trace(vote)
     if not errors and hasattr(contract,'normalize'):
         normalized=contract.normalize(raw)
+        from .open_review import PROMPT_VERSION as open_version, normalized_vote
+        if vote.get("prompt_version") == open_version:
+            normalized = normalized_vote(normalized)
         fields=getattr(contract,'NORMALIZED_COMPARE_FIELDS',('schema_status','schema_issue','checks'))
         if any(vote.get(k)!=normalized.get(k) for k in fields):
             errors.append('server-normalized schema assessment mismatch')
@@ -192,6 +204,8 @@ def proposal_errors(value,proposal):
 
 def mapping_reference_errors(value,proposal):
     """Formal references can be checked without inventing other dimension fields."""
+    if proposal.get("ontology_check", {}).get("mode") == "disabled":
+        return []
     if proposal.get('response_contract_version') in {'validator_response_v5_1','validator_response_v5_2','validator_response_v6','validator_response_v6_1','validator_response_v6_2','validator_response_v6_3','validator_response_v7','validator_response_v8'}:
         # A model's semantic opinion is valid even when the server cannot admit it.
         # Only references to nonexistent formal properties are protocol errors.

@@ -226,6 +226,11 @@ def summarize_dimensions(votes,proposal,committee):
         identities.update(model_ids);reports[voter]=report
     result={}
     for axis in AXES:
+        if axis == 'mapping' and proposal.get('ontology_check', {}).get('mode') == 'disabled':
+            result[axis] = {'status': 'not_applicable', 'observed_result': 'not_applicable', 'executed': False,
+                            'seat_coverage_complete': True, 'judgment_complete': True, 'has_conflict': False,
+                            'valid_seats': 0, 'required_seats': 0, 'missing_voter_ids': [], 'observations': []}
+            continue
         observations=[{'voter_id':v,'model_family':selected[v].get('model_family'),**r['axis_observations'][axis]} for v,r in reports.items()]
         usable=[o for o in observations if o['usable']];families={o['model_family'] for o in usable}-{None,''}
         covered=len(usable)==len(roster) and len(families)>=committee.minimum_distinct_families
@@ -270,8 +275,9 @@ def outcome(proposal,votes,committee,*,audit_status='completed',stop_reason=None
         [(v.get('dimensions') or {}).get('mapping',{}).get('relation_id') for v in votes if v.get('voter_id') in report['whole_vote_eligible_voter_ids']])
     if committee.weighting_policy:
         mapped=[assigned] if dimensions['mapping']['status']=='valid' else [None]
-    if not assigned or any(value!=assigned for value in mapped):blockers.append('formal_mapping_not_bound_to_candidate')
-    if proposal.get('candidate',{}).get('contract_version')=='extraction_candidate_v4' and proposal['candidate'].get('fact_key_state')!='canonical':blockers.append('candidate_identity_unresolved')
+    mapping_enabled = guard.get('mode') != 'disabled'
+    if mapping_enabled and (not assigned or any(value!=assigned for value in mapped)):blockers.append('formal_mapping_not_bound_to_candidate')
+    if mapping_enabled and proposal.get('candidate',{}).get('contract_version')=='extraction_candidate_v4' and proposal['candidate'].get('fact_key_state')!='canonical':blockers.append('candidate_identity_unresolved')
     from .revision_patch import expression_diagnostics
     if proposal.get('candidate') and expression_diagnostics(proposal['candidate']).get('expression_complete') is False:blockers.append('candidate_expression_incomplete')
     admission_gaps={'critical_issues_unresolved','protected_evidence_omitted','unreviewed_discovered_evidence',
@@ -280,6 +286,8 @@ def outcome(proposal,votes,committee,*,audit_status='completed',stop_reason=None
     for key,value in (context.get('final_gaps') or {}).items():
         if value and key in admission_gaps:blockers.append('gap:'+key)
     expected={'source':'supported','expression':'standard','mapping':'valid','scope':'include'}
+    if not mapping_enabled:
+        expected.pop('mapping')
     for axis,wanted in expected.items():
         if dimensions[axis]['status']!=wanted:blockers.append(axis+':'+dimensions[axis]['status'])
     if any(d['has_conflict'] for d in dimensions.values()):blockers.append('unresolved_dimension_disagreement')
@@ -303,11 +311,11 @@ def outcome(proposal,votes,committee,*,audit_status='completed',stop_reason=None
     recommendation=('exclude' if dimensions['scope']['status']=='exclude' and exclusion_ready else
         'manual_review' if dimensions['scope']['status']=='exclude' and scoped_exclusion else 'admit' if not blockers else
         'revise' if dimensions['expression']['status'] in {'semantic_revision','lossless_normalization'} or dimensions['source']['status']=='contradicted' else
-        'wait_mapping' if dimensions['source']['status']=='supported' and dimensions['expression']['status']=='standard' and dimensions['mapping']['status']!='valid' else
+        'wait_mapping' if mapping_enabled and dimensions['source']['status']=='supported' and dimensions['expression']['status']=='standard' and dimensions['mapping']['status']!='valid' else
         'insufficient_evidence' if dimensions['source']['status']=='insufficient' else 'manual_review')
     from .mapping_trace import process
     result={**report,'policy_hash':sha256_json(policy()),'execution_status':execution,'execution_reason':stop_reason or context.get('agent_stop_reason') or context.get('execution_failure',{}).get('reason_code') or audit_status,
-        'mapping_process':process(proposal,votes),
+        'mapping_process':process(proposal,votes) if mapping_enabled else {'status': 'not_applicable'},
         'review_completed':complete and (all(d['judgment_complete'] for d in dimensions.values()) or bool(snapshot and snapshot.get('scope_exclusion_complete'))) and
             (not snapshot or snapshot['semantic_obligations_complete']),
         'recommendation':recommendation,'action_taken':'none','blocking_reasons':sorted(set(blockers)),

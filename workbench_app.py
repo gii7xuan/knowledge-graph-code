@@ -535,7 +535,7 @@ def start_triplet_extraction(payload):
             "TRIPLET_EVIDENCE_MD": str(outputs["evidence"]),
             "TRIPLET_BOOK_NAME": output_stem,
             "KG_RUN_ID": run_id,
-            "KG_REVIEW_MODE": str(payload.get("review_mode") or "shadow"),
+            "KG_REVIEW_MODE": str(payload.get("review_mode") or "active"),
             "TRIPLET_ONTOLOGY_RELEASE": str(release.path),
             "EXTRACTION_MAX_WORKERS": str(performance["max_workers"]),
             "KG_LLM_RPM_LIMIT": str(performance["rpm_limit"]),
@@ -547,7 +547,7 @@ def start_triplet_extraction(payload):
         with outputs["log"].open("w", encoding="utf-8", errors="replace") as log_file:
             process = subprocess.Popen(
                 [sys.executable, "-u", "-m", "extract_triplets.extrct", "--ontology-release", str(release.path), "--review-mode",
-                 str(payload.get("review_mode") or "shadow")],
+                 str(payload.get("review_mode") or "active")],
                 cwd=ROOT,
                 env=env,
                 stdout=log_file,
@@ -957,6 +957,8 @@ class WorkbenchHandler(triplets.ReviewHandler, ontology.OntologyBuildHandler):
                 self.send_json(book_catalog().ontology(unquote(path.split('/')[-2]), query.get('release_id', [None])[0]))
             elif path == '/api/triplets/audit-jobs/active':
                 self.send_json(get_default_service().active_job(query.get('run_id', [None])[0]))
+            elif path == '/api/triplets/audit-jobs/overview':
+                self.send_json(get_default_service().audit_jobs_overview())
             elif path.startswith("/api/review-monitor/"):
                 self.send_json(ReviewMonitor().get(path, query))
             elif path == "/api/triplets/runs":
@@ -1090,7 +1092,10 @@ class WorkbenchHandler(triplets.ReviewHandler, ontology.OntologyBuildHandler):
                 payload = self.read_payload()
                 payload["candidate_id"] = path.split("/")[-2]
                 payload["reviewer"] = get_default_service().config.get("local_operator", "local_operator")
-                self.send_json(create_human_bundle(get_default_service().repository, payload), 201)
+                from review_agent.admission import relation_review_policy
+                service = get_default_service()
+                self.send_json(create_human_bundle(service.repository, payload,
+                    admission_policy=relation_review_policy(service.config)), 201)
             elif path == '/api/triplets/annotations':
                 self.send_json(get_default_service().import_annotation(self.read_payload()),201)
             elif path == "/api/triplets/decision":

@@ -582,12 +582,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
 
 
 def main():
-    host = "127.0.0.1"
-    port = int(os.environ.get("TRIPLET_REVIEW_PORT", "8765"))
-    server = ThreadingHTTPServer((host, port), ReviewHandler)
-    print(f"三元组审核界面已启动: http://{host}:{port}")
-    print("按 Ctrl+C 停止服务")
-    server.serve_forever()
+    raise SystemExit("旧版独立审核入口 review_triplets_app.py 已停用，请统一运行: python workbench_app.py")
 
 
 if __name__ == "__main__":

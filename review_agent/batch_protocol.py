@@ -8,14 +8,13 @@ from .contracts import sha256_json
 from .llm_clients import response_metadata
 from .schema_validation import schema_errors
 
-VERSION = "validator_batch_v1"
-TASK_TYPE = "candidate_batch_review_v1"
+VERSION = "validator_batch_v2"
+TASK_TYPE = "candidate_batch_review_v2"
 PROMPT = (Path(__file__).resolve().parents[1] / "prompts/triple_validator_batch_v1.txt").read_text(encoding="utf-8").strip()
 PROMPT_HASH = sha256_json(PROMPT)
 AXES = {
     "source_status": ("supported", "contradicted", "insufficient"),
     "expression_status": ("standard", "revise", "unclear"),
-    "mapping_status": ("valid", "conflict", "unmapped", "unclear"),
     "scope_status": ("include", "exclude", "unclear"),
 }
 FIELDS = {

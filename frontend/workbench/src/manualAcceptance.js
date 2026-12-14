@@ -9,16 +9,22 @@ export const requiresScopeReview = item => Object.keys(tripleFor(item).semantic_
 export function graphPrerequisites(item) {
   const t = tripleFor(item);
   const missing = [];
-  if (!t.relation_id) missing.push('正式本体关系');
-  if (!t.head_type || ((t.tail_kind ?? 'entity') === 'entity' && !t.tail_type)) missing.push('实体类型');
-  if (item.contract_version !== 'extraction_candidate_v4' || item.fact_key_state !== 'canonical' || item.expression_complete === false) {
+  const open = item.allow_open_relations === true;
+  if (open) {
+    if (!String(t.surface_relation || t.relation || t.relation_id || '').trim()) missing.push('关系表述');
+  } else {
+    if (!t.relation_id) missing.push('正式本体关系');
+    if (!t.head_type || ((t.tail_kind ?? 'entity') === 'entity' && !t.tail_type)) missing.push('实体类型');
+  }
+  if (item.contract_version !== 'extraction_candidate_v4' || (!open && item.fact_key_state !== 'canonical') ||
+      item.expression_complete === false) {
     missing.push('候选身份或限定条件校验');
   }
-  if (['schema_unresolved', 'mapping_review', 'pending_ontology_alignment', 'awaiting_ontology_review', 'awaiting_ontology_release',
-    'revision_required', 'semantic_revision_required', 'normalization_required', 'superseded_by_split', 'scope_review',
-    'evidence_insufficient', 'expression_review', 'source_review', 'review_incomplete', 'excluded_by_scope'].includes(item.workflow_state)) {
-    missing.push('当前审核状态的准入复核');
-  }
+  const blocked = ['revision_required', 'semantic_revision_required', 'normalization_required', 'superseded_by_split',
+    'scope_review', 'evidence_insufficient', 'expression_review', 'source_review', 'review_incomplete', 'excluded_by_scope'];
+  if (!open) blocked.push('schema_unresolved', 'mapping_review', 'pending_ontology_alignment',
+    'awaiting_ontology_review', 'awaiting_ontology_release');
+  if (blocked.includes(item.workflow_state)) missing.push('当前审核状态的准入复核');
   return missing;
 }
 

@@ -4,15 +4,16 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from threading import Event
 import time
-from typing import Optional
 
 from document.hierarchy_index import load_document_index
-from ontologyBuild.ontology_adapter import normalize_name
 from . import batch_protocol as protocol
 from .contracts import sha256_json
+from .admission import allows_open_relations
+from .repository import UnprocessableEntityError
 from .ontology_guard import OntologyGuard, load_snapshot
 from .output_structure import resolve_profile
 from .prefilter import partition
+from .synonym_normalizer import DEFAULT_PATH, normalizer_for, read_table
 from .request_execution import judge_typed
 from .tiered_routing import batch_screening_verdict, finite_probability
 
@@ -35,7 +36,8 @@ def settings(config):
              **batch}
     budget = config.get("budget") or {}
     policy = {"prefilter": prefilter, "batch": batch, "cascade": cascade,
-              "require_explicit_mapping": (config.get("ontology_guard") or {}).get("require_explicit_mapping", False),
+              "ontology_guard": config.get("ontology_guard") or {},
+              "synonym_normalization": config.get("synonym_normalization") or {},
               "parallel": budget.get("max_parallel_batches", 8),
               "timeout": budget.get("batch_total_timeout_seconds", 300),
               "per_call_timeout": budget.get("batch_per_call_timeout_seconds", 120),
@@ -65,8 +67,12 @@ def policy_hash(policy, config, members):
     signatures = [(m["id"], m["model_id"], m["model_family"],
                    getattr(m.get("client"), "base_url", ""), getattr(m.get("client"), "thinking_mode", None),
                    getattr(m.get("client"), "stream_responses", False)) for m in members]
+    normalization = policy["synonym_normalization"]
+    table = read_table(normalization.get("config_path") or DEFAULT_PATH) if normalization.get("enabled") else {}
+    routes = config.get("routing") or {}
     return sha256_json([policy, config.get("mode", "shadow"), signatures, protocol.PROMPT_HASH,
-                        protocol.RESPONSE_SCHEMA])
+                        protocol.RESPONSE_SCHEMA, table,
+                        {key: routes.get(key) for key in ("auto_routing_enabled", "auto_accept_enabled", "manually_disabled")}])
 
 
 @dataclass(frozen=True)
@@ -76,9 +82,7 @@ class Prepared:
     end: int
     section: str
     chunk_rank: int
-    relation: Optional[str]
     low_risk: bool
-    mapping_needs_review: bool
 
     @property
     def id(self):
@@ -91,10 +95,15 @@ class SourcePackets:
         self.policy = policy
         self.limit = policy["batch"]["max_evidence_chars_per_batch"]
         index = load_document_index(manifest["document_path"], manifest["source_index_hash"], require_verified=True)
+        self.index = index
         self.text = index["source_snapshot"]["canonical_text"]
         self.chunks = {c["chunk_id"]: (i, c) for i, c in enumerate(index["chunks"])}
-        self.guard = OntologyGuard(load_snapshot(manifest["ontology_path"], manifest["ontology_hash"]))
-        self.guard.require_relation_definition = True
+        guard_config = policy["ontology_guard"]
+        self.guard = None
+        if guard_config.get("enabled", True):
+            self.guard = OntologyGuard(load_snapshot(manifest["ontology_path"], manifest["ontology_hash"]))
+            self.guard.require_explicit_mapping = guard_config.get("require_explicit_mapping", False)
+            self.guard.require_relation_definition = guard_config.get("require_relation_definition", False)
         self.high_risk = set(policy["cascade"].get("high_risk_relation_ids") or ())
 
     def prepare(self, candidate):
@@ -115,14 +124,11 @@ class SourcePackets:
             return None
         triple = candidate["triple"]
         mapped = triple.get("relation_id")
-        relation = mapped if mapped in self.guard.relations else self.guard.alias_to_relation.get(
-            normalize_name(triple.get("surface_relation") or ""))
-        check = self.guard.check(candidate) if mapped in self.guard.relations else {}
         routine = (not candidate.get("pending_extension_id") and candidate.get("workflow_state")
                    not in WAITING | {"revision_required", "auto_revision_pending"})
-        low_risk = routine and mapped not in self.high_risk and check.get("status") == "pass"
-        mapping_needs_review = routine and (not check or (check.get("status") == "unknown" and not check.get("hard_failure")))
-        return Prepared(candidate, start, end, chunk["section_id"], rank, relation, low_risk, mapping_needs_review)
+        guard_passed = self.guard is None or self.guard.check(candidate).get("status") == "pass"
+        low_risk = routine and mapped not in self.high_risk and guard_passed
+        return Prepared(candidate, start, end, chunk["section_id"], rank, low_risk)
 
     def groups(self, prepared):
         result, current, occupied = [], [], {}
@@ -153,7 +159,7 @@ class SourcePackets:
         return [*result, current] if current else result
 
     def payload(self, group):
-        sources, candidates, relations = {}, [], {}
+        sources, candidates = {}, []
         for item in group:
             span = (item.start, item.end)
             source = sources.setdefault(span, {"source_id": f"s{len(sources) + 1}",
@@ -162,19 +168,10 @@ class SourcePackets:
             candidates.append({"candidate_id": item.id, "source_id": source["source_id"],
                                "head": triple["head"], "tail": triple["tail"],
                                "relation": triple.get("surface_relation") or triple.get("relation"),
-                               "ontology_relation": item.relation,
                                **{k: triple[k] for k in ("head_type", "tail_type", "tail_kind", "value", "unit", "datatype",
                                                          "language", "qualifiers", "qualifier_status", "semantic_context")
                                   if triple.get(k) is not None}})
-            if item.relation and item.relation not in relations:
-                relation = self.guard.relations[item.relation]
-                definition = relation.get("definition") or relation.get("description") or relation.get("definitions")
-                relations[item.relation] = {"id": item.relation, "label": relation.get("label"),
-                                            "definition": str(definition or "")[:360],
-                                            "domain": relation.get("domain"), "range": relation.get("range"),
-                                            "kind": relation.get("kind")}
-        return {"version": protocol.VERSION, "ontology": list(relations.values()),
-                "sources": list(sources.values()), "candidates": candidates}
+        return {"version": protocol.VERSION, "sources": list(sources.values()), "candidates": candidates}
 
 
 class Screening:
@@ -276,17 +273,6 @@ class Screening:
                     agrees = directions.count(direction)
                     if agrees >= 2 and (item.id not in sampled or agrees == 3):
                         terminal[item.id] = (direction, f"tier{tier}_agreement", records)
-                if (tier == 2 and cascade.get("enabled") and item.mapping_needs_review and len(records) == 2
-                        and self.policy["require_explicit_mapping"]):
-                    # Source and expression can be settled independently of formal mapping.
-                    # Keep this as a mapping handoff with both original observations.
-                    votes = [entry["row"] for entry in records]
-                    if all(row["evidence_quote"] and not row["suggested_fix"]
-                           and row["source_status"] == "supported" and row["expression_status"] == "standard"
-                           and row["scope_status"] == "include" and row["verdict"] != "invalid"
-                           and row["mapping_status"] in {"valid", "unmapped", "unclear"}
-                           and row["confidence"] >= cascade["fast_accept_min_confidence"] for row in votes):
-                        terminal[item.id] = ("mapping_review", "tier2_mapping_review", records)
         return terminal, history, blocked, stats
 
 
@@ -296,10 +282,21 @@ def run_screening(repository, request_repository, manifest, config, policy, conf
     mode = config.get("mode", "shadow")
     fingerprint = policy_hash(policy, config, configured)
     prefilter = policy["prefilter"]
-    rejected, reps, duplicates = partition(candidates, prefilter) if prefilter.get("enabled") else ([], candidates, {})
+    normalization = policy["synonym_normalization"]
+    normalizer = normalizer_for(normalization, manifest.get("ontology_path")) if normalization.get("enabled") else None
+    rejected, reps, duplicates = (partition(candidates, prefilter, normalizer=normalizer)
+                                   if prefilter.get("enabled") else ([], candidates, {}))
     fallback = []
+    routing = config.get("routing") or {}
+    admission_policy = {
+        "ontology_guard_enabled": policy["ontology_guard"].get("enabled", True),
+        "synonym_normalization": normalization,
+        "auto_routing_enabled": bool(routing.get("auto_routing_enabled") and not routing.get("manually_disabled")),
+        "auto_accept_enabled": bool(routing.get("auto_accept_enabled")),
+        "cascade": policy["cascade"],
+    }
     totals = dict(model_calls=0, split_requests=0, sample_selected=0, sample_checked=0, sample_agreed=0,
-                  prefilter_rejected=0, deduplicated=0, mapping_review=0, settled=0, paused=False)
+                  prefilter_rejected=0, deduplicated=0, settled=0, paused=False)
 
     def interrupted(candidate, blocking_request):
         reason = "BATCH_PROVIDER_OUTCOME_UNKNOWN"
@@ -310,7 +307,7 @@ def run_screening(repository, request_repository, manifest, config, policy, conf
         on_result({"candidate_id": candidate["candidate_id"], "revision": candidate["revision"],
                    "audit_id": audit_id, "status": "interrupted", "reason_code": reason}, totals)
 
-    def persist(candidate, direction, tier, history, *, issues=(), parent=None, parent_audit=None):
+    def persist(candidate, direction, tier, history, *, issues=(), parent=None, parent_audit=None, span=None):
         cid = candidate["candidate_id"]
         decision = "auto_reject" if direction == "invalid" and mode == "active" else "manual_review"
         context = {"mode": mode, "job_id": (job_binding or {}).get("job_id"), "execution_id": execution_id,
@@ -323,18 +320,28 @@ def run_screening(repository, request_repository, manifest, config, policy, conf
                       "dedup_parent_audit_id": parent_audit,
                       "source_index_hash": candidate.get("source_index_hash"),
                       "ontology_version": candidate.get("ontology_version")}
-        audit_id = repository.record_batch_screening(candidate,
-            {**annotation, "decision": decision, "workflow_state": (
-                "review_completed" if decision == "auto_reject" else
-                "mapping_review" if direction == "mapping_review" else "manual_review"),
-             "independent_review_completed": False,
-             "reason_codes": ["PREFILTER_STRUCTURAL_INVALID", *issues] if issues else ["BATCH_SCREENING_" + direction.upper()]},
-            {**context, **annotation}, job_binding=job_binding)
+        result = {**annotation, "decision": decision, "workflow_state": (
+            "review_completed" if decision == "auto_reject" else "manual_review"),
+            "independent_review_completed": False,
+            "reason_codes": ["PREFILTER_STRUCTURAL_INVALID", *issues] if issues else ["BATCH_SCREENING_" + direction.upper()]}
+        prepared = None
+        if (direction == "valid" and mode == "active" and allows_open_relations(admission_policy)
+                and admission_policy["auto_routing_enabled"] and admission_policy["auto_accept_enabled"]):
+            result.update(decision="auto_accept", workflow_state="review_completed", admission_basis="batch_screening_v2",
+                          admission_policy=admission_policy, batch_screening_policy_hash=fingerprint)
+            try:
+                prepared = repository.prepare_batch_admission(candidate, result, history, screen.source.index,
+                                                               admission_policy, span)
+            except UnprocessableEntityError:
+                fallback.append(candidate)
+                return None
+            result["admission"] = prepared["result"]
+        audit_id = repository.record_batch_screening(candidate, result, {**context, **annotation},
+                                                      job_binding=job_binding, prepared_admission=prepared)
         if audit_id:
             totals["settled"] += 1
             totals["deduplicated"] += parent is not None
             totals["prefilter_rejected"] += bool(issues)
-            totals["mapping_review"] += direction == "mapping_review"
             on_result({"candidate_id": cid, "revision": candidate["revision"], "audit_id": audit_id,
                        "status": "screened", "review_tier": tier}, totals)
         else:
@@ -363,7 +370,7 @@ def run_screening(repository, request_repository, manifest, config, policy, conf
                       json_extract(a.metadata_json,'$.proposal.tier') FROM request_attempts a
                JOIN json_each(a.metadata_json,'$.proposal.candidate_revisions') member
                WHERE a.state IN ('running','unknown')
-               AND json_extract(a.metadata_json,'$.task_type')=?
+               AND json_extract(a.metadata_json,'$.task_type') IN (?, 'candidate_batch_review_v1')
                AND json_extract(a.metadata_json,'$.proposal.run_id')=?""", (protocol.TASK_TYPE, manifest["run_id"]))}
     prepared = []
     for candidate in reps:
@@ -397,9 +404,10 @@ def run_screening(repository, request_repository, manifest, config, policy, conf
                         fallback.extend([item.candidate, *related])
                     elif item.id in terminal:
                         direction, tier, observations = terminal[item.id]
-                        if parent_audit := persist(item.candidate, direction, tier, observations):
+                        if parent_audit := persist(item.candidate, direction, tier, observations, span=(item.start, item.end)):
                             for child in related:
-                                persist(child, direction, tier, observations, parent=item.id, parent_audit=parent_audit)
+                                persist(child, direction, tier, observations, parent=item.id, parent_audit=parent_audit,
+                                        span=(item.start, item.end))
                         else:
                             fallback.extend(related)
                     elif item.id in blocked:

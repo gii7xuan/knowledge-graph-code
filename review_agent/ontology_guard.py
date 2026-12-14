@@ -383,3 +383,7 @@ class OntologyGuard:
             "constraint_semantics": self.snapshot.constraint_semantics,
             "ontology_version": self.snapshot.ontology_version,
         }
+
+
+def disabled_check():
+    return {"status": "pass", "mode": "disabled", "relation_known": True}

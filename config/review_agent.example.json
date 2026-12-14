@@ -5,16 +5,23 @@
     "chunk_overlap": 120
   },
   "mode": "active",
+  "synonym_normalization": {
+    "enabled": true,
+    "config_path": "config/relation_synonyms.json",
+    "use_book_ontology_aliases": true,
+    "allow_open_relations": true
+  },
   "ontology_guard": {
+    "enabled": false,
     "require_explicit_mapping": false,
     "require_relation_definition": false
   },
   "ontology_alignment": {
-    "enabled": true,
+    "enabled": false,
     "max_clusters_per_task": 8
   },
   "validator_contract_version": "validator_response_v8",
-  "validator_prompt_version": "triple_validator_v8_compact_v7",
+  "validator_prompt_version": "triple_validator_v8_three_axes_v1",
   "request_pool": {
     "enabled": true,
     "max_workers": 16,
@@ -33,7 +40,7 @@
     "group_by": "source_chunk_id",
     "max_candidates_per_batch": 10,
     "max_evidence_chars_per_batch": 3000,
-    "contract_version": "validator_batch_v1",
+    "contract_version": "validator_batch_v2",
     "fallback_split_on_partial_failure": true,
     "fallback_validation_rounds": 1
   },
@@ -65,7 +72,7 @@
     "max_chars": 8000
   },
   "mapping_preflight": {
-    "enabled": true
+    "enabled": false
   },
   "dispute_review": {
     "enabled": true,
@@ -136,8 +143,6 @@
       "propose_revision",
       "review_revision",
       "apply_reviewed_revision",
-      "request_ontology_extension",
-      "get_ontology_extension_status",
       "finish_review"
     ],
     "model_env": "KG_PLANNER_MODEL",
@@ -145,11 +150,11 @@
     "base_url_env": "KG_PLANNER_BASE_URL"
   },
   "ontology_extension": {
-    "enabled": true,
+    "enabled": false,
     "constraint_repair": {
       "enabled": true
     },
-    "strategy": "llm_react",
+    "strategy": "deterministic",
     "auto_publish_enabled": false,
     "require_reasoner": false,
     "budget": {

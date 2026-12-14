@@ -9,14 +9,16 @@ const explanations = {
   mapping: '实体身份、正式关系定义与类型约束是否匹配。',
   scope: '这类知识是否属于本次建图目标。'
 };
+const visibleAxes = computed(() => Object.entries(axisLabels).filter(([key]) =>
+  props.axes[key]?.status !== 'not_applicable'));
 const findings = computed(() => props.axes.expression?.findings || []);
 </script>
 
 <template>
-  <section class="review-axes" aria-label="四维审核结论">
+  <section class="review-axes" aria-label="审核结论">
     <p v-if="axes.legacy" class="review-axes-note">历史结论按原记录展示；旧版“需要修订”尚未区分规范化与语义修订。</p>
     <div class="review-axes-grid">
-      <article v-for="(title, key) in axisLabels" :key="key" class="review-axis">
+      <article v-for="[key, title] in visibleAxes" :key="key" class="review-axis">
         <div class="review-axis-title"><strong>{{ title }}</strong>
           <span :class="['monitor-tag', tone(axes[key]?.status)]">{{ axisStatusLabel(key, axes[key]?.status) }}</span>
         </div>
@@ -35,7 +37,7 @@ const findings = computed(() => props.axes.expression?.findings || []);
         <p v-else-if="finding.normalization">保留限定：“{{ finding.normalization.value }}”；原文依据：{{ finding.evidence_ids.join('、') }}</p>
       </div>
     </details>
-    <p class="review-axes-note">四项结论独立记录，不合并为单一通过率。收录范围排除不代表事实错误。</p>
+    <p class="review-axes-note">各项结论独立记录。收录范围排除不代表事实错误。</p>
     <p v-if="pendingActions.length" class="review-axes-note">待办：{{ pendingActions.map(label).join('；') }}</p>
   </section>
 </template>

@@ -26,9 +26,11 @@ from .semantic_clarification import pending as clarification_pending
 from .failure_policy import failure_display
 
 
-def public_candidate(candidate):
+def public_candidate(candidate, config=None):
     from .revision_patch import expression_diagnostics
-    candidate={**candidate,**expression_diagnostics(candidate)}
+    from .admission import allows_open_relations, relation_review_policy
+    candidate={**candidate,**expression_diagnostics(candidate),
+               'allow_open_relations': allows_open_relations(relation_review_policy(config or {}))}
     if candidate.get("fact_key_state") == "provisional":
         return {**candidate, "fact_key": None}
     if candidate.get("contract_version") != "extraction_candidate_v4":
@@ -66,7 +68,7 @@ def load_config(path: Optional[Any] = None) -> Dict[str, Any]:
         example = ROOT / "config" / "review_agent.example.json"
         config_path = example if example.exists() else config_path
     if not config_path.exists():
-        return {"mode": "shadow", "database_path": "runs/v3/review.sqlite3", "validators": [],
+        return {"mode": "active", "database_path": "runs/v3/review.sqlite3", "validators": [],
                 "routing": {"auto_accept_enabled": False}}
     from .configuration import normalize_config
     return normalize_config(json.loads(config_path.read_text(encoding="utf-8")))
@@ -170,7 +172,7 @@ class ReviewService:
             and distinct_models == committee_size
         )
         return {
-            "mode": self.config.get("mode", "shadow"),
+            "mode": self.config.get("mode", "active"),
             "validator_contract_version": self.config.get('validator_contract_version'),
             "field_spec_version": ('review_fields_v1' if self.config.get('validator_contract_version') == 'validator_response_v8' else None),
             "revision_loop_version": "revision_loop_v1",
@@ -238,7 +240,7 @@ class ReviewService:
                     tally = {'accept': sum(v['verdict'] == 'valid' and v['response_status'] == 'ok' for v in votes), 'total': len(votes)}
                 triple = item.get('triple') or item
                 rows.append({**{key: item.get(key) for key in ('candidate_id', 'run_id', 'revision', 'row_version', 'workflow_state', 'human_status', 'import_status')},
-                    'triple': {key: triple.get(key) for key in ('head', 'relation', 'relation_id', 'relation_label', 'surface_relation', 'tail', 'value')},
+                    'triple': {key: triple.get(key) for key in ('head', 'relation', 'relation_id', 'relation_label', 'surface_relation', 'normalized_relation', 'normalization_source', 'tail', 'value')},
                     'latest_decision': {key: decision.get(key) for key in (
                         'final_decision', 'decision', 'workflow_state', 'screening_verdict')} if decision else None,
                     'audit_status': audit['status'] if audit and audit['revision'] == item['revision'] else None,
@@ -301,7 +303,7 @@ class ReviewService:
                 audit_status=audit['status'],context=derived_context,decision=decision) if audit and members else None
             from .resolution_state import display_projection
             displayed_axes,pending_actions=display_projection(decision if selected else None,diagnostic,derived_context)
-            summaries.append({**public_candidate(item), "latest_decision": decision,
+            summaries.append({**public_candidate(item, self.config), "latest_decision": decision,
                               "audit_summary": None if audit is None else {
                                   "audit_id": audit["audit_id"], "status": audit["status"],
                                   'review_completion_status':audit['context'].get('review_completion_status','legacy_unclassified'),
@@ -461,7 +463,7 @@ class ReviewService:
         candidate = self.repository.get_candidate(candidate_id) if revision is None else self.repository.get_revision(candidate_id, revision)
         if include_review and revision is None:
             candidate = self.items(candidate['run_id'], candidate_id=candidate_id, page_size=1)['items'][0]
-        return {"candidate": public_candidate(candidate), "latest_decision": self.repository.latest_decision(candidate_id)}
+        return {"candidate": public_candidate(candidate, self.config), "latest_decision": self.repository.latest_decision(candidate_id)}
 
     def audit(self, candidate_id: str, audit_id: Optional[str] = None) -> Dict[str, Any]:
         audit = self.repository.get_audit(candidate_id, audit_id)
@@ -578,7 +580,7 @@ class ReviewService:
         for candidate_id in payload.get("candidate_ids") or []:
             if self.repository.get_candidate(str(candidate_id))["run_id"] != run_id:
                 raise ValidationError("candidate does not belong to the requested run")
-        requested_mode = payload.get("mode") or self.config.get("mode", "shadow")
+        requested_mode = payload.get("mode") or self.config.get("mode", "active")
         payload = {**dict(payload), "mode": requested_mode, "force": bool(payload.get("force", False))}
         payload.pop("resumed_screening_execution_id", None)
         if prior_id := payload.get("resume_after_screening_job_id"):
@@ -642,7 +644,7 @@ class ReviewService:
 
         job_id = payload.get("_job_id")
         fence={'owner':payload.get('_job_owner'),'lease_token':payload.get('_job_lease_token')}
-        effective_config = {**self.config, "mode": payload.get("mode") or self.config.get("mode", "shadow")}
+        effective_config = {**self.config, "mode": payload.get("mode") or self.config.get("mode", "active")}
         if (parallel := payload.get("max_parallel_candidates")) is not None:
             effective_config['budget'] = {**(self.config.get('budget') or {}), 'max_parallel_candidates': parallel}
         if payload.get("resumed_screening_execution_id"):
@@ -687,8 +689,8 @@ class ReviewService:
         running = job['status'] in {'queued', 'running'}
         seconds = elapsed(job['created_at'], None if running else job['updated_at'])
         progress = job.get('progress') or {}
-        done = sum(progress.get(key, 0) for key in ('completed', 'skipped', 'failed', 'interrupted', 'revised'))
-        total = progress.get('total', 0)
+        done = progress.get('completed', 0)
+        total = progress.get('total') or len(job['payload'].get('candidate_ids') or [])
         policy = self.config.get('consensus') or {}
         run_id = job.get('payload', {}).get('run_id')
         from workbench_catalog import BookCatalog
@@ -698,7 +700,41 @@ class ReviewService:
         counts['rejected'] += counts.get('auto_reject', 0) + counts.get('human_reject', 0)
         if job['job_type'] == 'audit' and job['status'] == 'paused':
             job['paused_models'] = [model for _, model in self.paused_audit_models()]
-        return {**job, 'running': running, 'run_id': run_id, 'elapsed_sec': seconds, 'eta_sec': max(0, total - done) * seconds / done if done else None, 'progress': {**progress, 'completed': done}, 'committee_policy': {k: policy.get(k) for k in ('committee_size', 'required_votes', 'minimum_distinct_families')}, 'counts': counts}
+        return {**job, 'running': running, 'run_id': run_id, 'elapsed_sec': seconds,
+                'eta_sec': max(0, total - done) * seconds / done if running and done and total else None,
+                'progress': {**progress, 'total': total, 'completed': done},
+                'committee_policy': {k: policy.get(k) for k in ('committee_size', 'required_votes', 'minimum_distinct_families')},
+                'counts': counts}
+
+    def audit_jobs_overview(self):
+        """Lightweight status for the latest audit of every active or recent run."""
+        with self.repository.connect() as connection:
+            rows = connection.execute("""
+                WITH audit_jobs AS (
+                    SELECT job_id, status, updated_at, progress_json,
+                           json_extract(payload_json, '$.run_id') AS run_id,
+                           json_array_length(payload_json, '$.candidate_ids') AS requested
+                    FROM jobs WHERE job_type='audit'
+                ), ranked AS (
+                    SELECT *, row_number() OVER (
+                        PARTITION BY run_id
+                        ORDER BY (status IN ('running', 'queued')) DESC, updated_at DESC, job_id DESC
+                    ) AS position FROM audit_jobs WHERE run_id IS NOT NULL
+                )
+                SELECT job_id, status, run_id, progress_json, requested
+                FROM ranked WHERE position=1 AND (
+                    status IN ('running', 'queued') OR updated_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day')
+                )
+                ORDER BY (status IN ('running', 'queued')) DESC, updated_at DESC
+            """).fetchall()
+        fields = ('phase', 'scanned', 'selected', 'completed', 'failed', 'interrupted', 'skipped')
+        items = []
+        for row in rows:
+            progress = json.loads(row['progress_json'])
+            items.append({'job_id': row['job_id'], 'run_id': row['run_id'], 'status': row['status'],
+                          'progress': {key: progress[key] for key in fields if key in progress} |
+                                      {'total': progress.get('total') or row['requested'] or 0}})
+        return {'items': items}
 
     def active_job(self, run_id=None):
         with self.repository.connect() as connection:
@@ -763,6 +799,8 @@ def _create_default_service():
         repository, service.execute_audit_job,
         max_workers=int((config.get("budget") or {}).get("max_parallel_candidates", 2)),
         lease_seconds=int((config.get("budget") or {}).get("total_timeout_seconds", 180)) + 30,
+        job_types=('audit', 'auto_revise', 'ontology_extension') if (config.get('ontology_extension') or {}).get('enabled')
+                  else ('audit', 'auto_revise'),
     )
     if (config.get('ontology_extension') or {}).get('enabled') or (config.get('routing') or {}).get('auto_routing_enabled'):
         service.job_runner.start()

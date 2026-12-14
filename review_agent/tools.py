@@ -148,6 +148,11 @@ class AgentTools:
                 "items": found["items"], "semantic_status": "unknown", "deduplicated_against_archive": True}
 
     def inspect_ontology(self, relation_id, issue, endpoint_types=None, surface_relation=None, query=None):
+        if not self.runtime.orchestrator.guard_enabled:
+            from .ontology_guard import disabled_check
+            self.state.ontology_checked = True
+            self.state.guard = disabled_check()
+            return dict(self.state.guard)
         guard = self.runtime.orchestrator.ontology_guard
         self.state.guard = guard.check(self.state.candidate)
         self.state.ontology_checked = True

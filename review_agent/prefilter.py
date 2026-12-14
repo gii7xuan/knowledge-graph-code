@@ -3,6 +3,7 @@ from collections import defaultdict
 import unicodedata
 
 from .contracts import sha256_json
+from .synonym_normalizer import normalize_entity, surface_relation
 
 
 def canonical_name(value):
@@ -34,7 +35,7 @@ def structural_issues(candidate, policy):
     return []
 
 
-def duplicate_key(candidate):
+def duplicate_key(candidate, normalizer=None):
     triple = candidate.get("triple") or {}
     anchors = candidate.get("evidence_items") or []
     binding = [candidate.get(key) for key in
@@ -47,7 +48,7 @@ def duplicate_key(candidate):
     # Aliases already bound to an ontology ID share the same canonical relation.
     # Keep the original expression, all qualifiers and source spans in the key
     # so wording changes, negation and conflicting evidence get their own review.
-    fields = tuple(triple.get(k) for k in ("head", "surface_relation", "tail"))
+    fields = (triple.get("head"), surface_relation(triple), triple.get("tail"))
     if not all(isinstance(value, str) and value.strip() for value in fields):
         return None
     signatures = (canonical_name(fields[0]), triple.get("relation_id") or canonical_name(fields[1]),
@@ -55,10 +56,19 @@ def duplicate_key(candidate):
     evidence = sorted((a["start"], a["end"], a["quote"]) for a in anchors)
     normalized_fields = tuple(" ".join(unicodedata.normalize("NFKC", value).split()) for value in fields)
     expression = {key: value for key, value in triple.items() if key not in {"head", "surface_relation", "tail"}}
+    if normalizer is not None:
+        signatures = (normalize_entity(fields[0]), normalizer.normalize_relation(fields[1])[0],
+                      fields[2] if triple.get("tail_kind") == "literal" else normalize_entity(fields[2]))
+        # Entity IDs are derived from the original spelling. Preserve types, literal
+        # values, qualifiers and source anchors when grouping aliases.
+        ignored = {"relation", "relation_id", "relation_label", "relation_semantic_hash",
+                   "relation_mapping_source", "mapping_status", "head_entity_id", "tail_entity_id",
+                   "normalized_relation", "normalization_source"}
+        return sha256_json([binding, signatures, {k: v for k, v in expression.items() if k not in ignored}, evidence])
     return sha256_json([binding, signatures, normalized_fields, expression, evidence])
 
 
-def partition(candidates, policy):
+def partition(candidates, policy, *, normalizer=None):
     rejected, representatives, duplicates = [], [], defaultdict(list)
     seen = {}
     for candidate in candidates:
@@ -66,7 +76,7 @@ def partition(candidates, policy):
         if issues:
             rejected.append((candidate, issues))
             continue
-        key = duplicate_key(candidate) if policy.get("deduplicate_canonical") else None
+        key = duplicate_key(candidate, normalizer) if policy.get("deduplicate_canonical") else None
         if key and key in seen:
             duplicates[seen[key]].append(candidate)
         else:

@@ -2,7 +2,8 @@
 import json
 from uuid import uuid4
 from .contracts import sha256_json, canonical_json
-from .admission import validate_admission, load_admission_artifacts
+from .admission import (admitted_candidate, allows_open_relations, load_admission_artifacts,
+                        relation_fields, validate_admission)
 
 
 class AdmissionRepository:
@@ -39,18 +40,29 @@ class AdmissionRepository:
             raise UnprocessableEntityError("evidence bundle content hash mismatch")
         return bundle
 
-    def prepare_human_admission(self, request, *, fact_only=False):
+    def reviewed_relation_fields(self, candidate, policy):
+        use_aliases = (policy.get("synonym_normalization") or {}).get("enabled")
+        ontology_path = None
+        if use_aliases and not candidate.get("ontology_path"):
+            ontology_path = self.get_run(candidate["run_id"]).get("ontology_path")
+        return relation_fields(candidate, policy, ontology_path=ontology_path)
+
+    def prepare_human_admission(self, request, *, fact_only=False, admission_policy=None):
         from .human_evidence import create_human_bundle
         from .repository import ConflictError, UnprocessableEntityError
         candidate = self.get_candidate(request["candidate_id"])
         if candidate["revision"] != request["revision"] or candidate["row_version"] != request["expected_row_version"]:
             raise ConflictError("candidate revision/row_version changed")
         bundle = (self.admission_bundle(request["human_bundle_id"]) if request.get("human_bundle_id")
-                  else create_human_bundle(self, {**request, "fact_only": fact_only}))
+                  else create_human_bundle(self, {**request, "fact_only": fact_only}, admission_policy=admission_policy))
         if (bundle["kind"] != "human" or bundle["candidate_id"] != candidate["candidate_id"] or bundle["revision"] != candidate["revision"]
                 or bundle["input_row_version"] != candidate["row_version"] or bundle["candidate_hash"] != sha256_json(self.get_revision(candidate["candidate_id"], candidate["revision"]))):
             raise UnprocessableEntityError("manual evidence bundle is foreign or stale")
-        try: release, document = load_admission_artifacts(self, candidate)
+        policy = bundle.get("admission_policy") or {}
+        if allows_open_relations(policy) and not allows_open_relations(admission_policy):
+            raise UnprocessableEntityError("the current review policy does not allow open relations")
+        fact_open = fact_only and (admission_policy or {}).get("ontology_guard_enabled") is False
+        try: release, document = load_admission_artifacts(self, candidate, open_schema=fact_open or allows_open_relations(policy))
         except (ValueError, KeyError, OSError) as exc: raise UnprocessableEntityError(str(exc)) from exc
         if fact_only:
             from evidence.units import can_support
@@ -64,16 +76,17 @@ class AdmissionRepository:
                     or any(a.get("role") == "counter" for a in assessments)):
                 raise UnprocessableEntityError("fact confirmation requires verified supporting evidence and resolved counterevidence")
             from .ontology_alignment import fact_ontology_check
-            return {"bundle": bundle, "guard": fact_ontology_check(candidate, release.ontology)}
+            from .ontology_guard import disabled_check
+            return {"bundle": bundle, "guard": disabled_check() if fact_open else fact_ontology_check(candidate, release.ontology)}
         if bundle.get("fact_confirmation_only"):
             raise UnprocessableEntityError("graph admission requires its own verified evidence bundle")
         decision = {"candidate_id": candidate["candidate_id"], "revision": candidate["revision"], "decision": "human_accept",
-                    "source": "human_confirmed", "human_bundle_id": bundle["bundle_id"]}
-        result = validate_admission(candidate, decision, release, document, bundle["evidence_bundle"], bundle["assessments"], "human")
+                    "source": "human_confirmed", "human_bundle_id": bundle["bundle_id"], "admission_policy": policy}
+        result = validate_admission(candidate, decision, release, document, bundle["evidence_bundle"], bundle["assessments"], "human", fields=bundle.get("relation_normalization", {}))
         if not result.allowed: raise UnprocessableEntityError("admission blocked: " + ", ".join(result.reason_codes))
         return {"bundle": bundle, "result": result.to_dict(), "candidate_hash": bundle["candidate_hash"], "input_row_version": candidate["row_version"]}
 
-    def prepare_automatic_admission(self, candidate_id, revision, decision):
+    def prepare_automatic_admission(self, candidate_id, revision, decision, *, fields=None):
         from .proposal_resolver import selected_proposal
         from .consensus import aggregate_votes, Committee
         from .repository import UnprocessableEntityError
@@ -100,19 +113,69 @@ class AdmissionRepository:
                             **({k:vote.get(k) for k in ('knowledge_scope','expression_status','response_contract_version')}
                                if vote.get('response_contract_version')in {'validator_response_v5','validator_response_v5_1','validator_response_v5_2','validator_response_v6','validator_response_v6_1','validator_response_v6_2','validator_response_v6_3','validator_response_v7','validator_response_v8'} else {}),
                             "checks": vote.get("checks", []), "note": "independent frozen proposal assessment"})
-            release, document = load_admission_artifacts(self, candidate)
+            release, document = load_admission_artifacts(self, candidate, open_schema=allows_open_relations(policy))
+            if fields is None:
+                fields = self.reviewed_relation_fields(candidate, policy)
             effective = {**decision, "candidate_id": candidate_id, "revision": revision, "consensus": consensus, "admission_policy": policy}
             if current.get("pending_extension_id"): candidate["workflow_state"] = current["workflow_state"]
-            result = validate_admission(candidate, effective, release, document, proposal["evidence_bundle"], assessments, audit["mode"])
+            result = validate_admission(candidate, effective, release, document, proposal["evidence_bundle"], assessments, audit["mode"], fields=fields)
             if not result.allowed: raise ValueError(", ".join(result.reason_codes))
         except (ValueError, KeyError, OSError) as exc: raise UnprocessableEntityError("automatic admission blocked: " + str(exc)) from exc
         bundle = {"kind": "automatic", "candidate_id": candidate_id, "revision": revision, "input_row_version": current["row_version"],
             "candidate_hash": sha256_json(self.get_revision(candidate_id, revision)), "evidence_bundle": proposal["evidence_bundle"],
             "assessments": assessments, "proposal_binding": {k: decision.get(k) for k in ("audit_id", "selected_round_id", "selected_proposal_digest", "selected_evidence_hash", "committee_version")},
-            "admission_policy": policy}
+            "admission_policy": policy, "relation_normalization": fields}
         bundle["bundle_hash"] = sha256_json(bundle)
         bundle["bundle_id"] = "auto_" + bundle["bundle_hash"]
         return {"bundle": bundle, "result": result.to_dict(), "candidate_hash": bundle["candidate_hash"], "input_row_version": current["row_version"]}
+
+    def prepare_batch_admission(self, candidate, decision, observations, document, policy, source_span):
+        """Freeze evidence for a settled v2 batch decision under the same admission gate."""
+        from .human_evidence import source_span as make_span
+        from .repository import UnprocessableEntityError
+        from .tiered_routing import batch_screening_verdict
+        from evidence.verification import make_evidence_bundle, verify_evidence_bundle
+
+        start, end = source_span
+        text = document["source_snapshot"]["canonical_text"][start:end]
+        items, assessments = [], []
+        voters = set()
+        if any(o["row"]["source_status"] == "contradicted" or o["row"]["scope_status"] == "exclude"
+               for o in observations):
+            raise UnprocessableEntityError("batch observations conflict on source or scope")
+        for observation in observations:
+            row = observation["row"]
+            if batch_screening_verdict(row, policy["cascade"]) != "valid":
+                continue
+            quote, voter = row["evidence_quote"], observation.get("voter_id")
+            if not voter or voter in voters or text.count(quote) != 1:
+                continue
+            voters.add(voter)
+            offset = start + text.index(quote)
+            item = make_span(document, offset, offset + len(quote))
+            item["retrieval_level"] = "batch_screening"
+            items.append(item)
+            assessments.append({"evidence_id": item["evidence_id"], "role": "support",
+                "task_type": "candidate_batch_review_v2", "voter_id": voter,
+                "batch_id": observation["batch_id"], "request_key": observation.get("request_key"),
+                "scope_status": row["scope_status"], "expression_status": row["expression_status"]})
+        minimum = 1 if decision["review_tier"] == "tier1_fast_accept" else 2
+        if len(voters) < minimum:
+            raise UnprocessableEntityError("batch source approval is incomplete")
+        evidence = verify_evidence_bundle(make_evidence_bundle(items, ["batch_screening"]), document, candidate)
+        fields = self.reviewed_relation_fields(candidate, policy)
+        result = validate_admission(candidate, decision, None, document, evidence, assessments, "active", fields=fields)
+        if not result.allowed:
+            raise UnprocessableEntityError(", ".join(result.reason_codes))
+        bundle = {"kind": "automatic_batch", "candidate_id": candidate["candidate_id"], "revision": candidate["revision"],
+                  "input_row_version": candidate["row_version"], "candidate_hash": sha256_json(
+                      self.get_revision(candidate["candidate_id"], candidate["revision"])),
+                  "evidence_bundle": evidence, "assessments": assessments, "admission_policy": policy,
+                  "relation_normalization": fields}
+        bundle["bundle_hash"] = sha256_json(bundle)
+        bundle["bundle_id"] = "auto_" + bundle["bundle_hash"]
+        return {"bundle": bundle, "result": result.to_dict(), "candidate_hash": bundle["candidate_hash"],
+                "input_row_version": candidate["row_version"]}
 
     def record_admission(self, connection, decision_id, prepared):
         from .repository import ConflictError
@@ -152,13 +215,16 @@ class AdmissionRepository:
                     authorization = json.loads(row[0])
                     bundle = self.admission_bundle(authorization["bundle_id"])
                     if bundle["bundle_hash"] != authorization["bundle_hash"] or sha256_json(self.get_revision(candidate_id, candidate["revision"])) != authorization["candidate_hash"]: raise ValueError("admission authorization binding mismatch")
-                    if decision["decision"] == "auto_accept": self.prepare_automatic_admission(candidate_id, candidate["revision"], decision)
-                    release, document = load_admission_artifacts(self, candidate)
-                    effective = {**decision, "human_bundle_id": bundle["bundle_id"], "admission_policy": bundle.get("admission_policy", {})}
-                    result = validate_admission(candidate, effective, release, document, bundle["evidence_bundle"], bundle["assessments"], (self.get_audit(candidate_id, decision["audit_id"])["mode"] if decision["decision"] == "auto_accept" else "human"))
+                    policy = bundle.get("admission_policy", {})
+                    fields = bundle.get("relation_normalization", {})
+                    if decision["decision"] == "auto_accept" and bundle["kind"] != "automatic_batch":
+                        self.prepare_automatic_admission(candidate_id, candidate["revision"], decision, fields=fields)
+                    release, document = load_admission_artifacts(self, candidate, open_schema=allows_open_relations(policy))
+                    effective = {**decision, "human_bundle_id": bundle["bundle_id"], "admission_policy": policy}
+                    result = validate_admission(candidate, effective, release, document, bundle["evidence_bundle"], bundle["assessments"], (self.get_audit(candidate_id, decision["audit_id"])["mode"] if decision["decision"] == "auto_accept" else "human"), fields=fields)
                     reasons = result.reason_codes
                     if result.allowed:
-                        desired = [{"candidate": self.get_revision(candidate_id, candidate["revision"]), "decision": effective,
+                        desired = [{"candidate": admitted_candidate(self.get_revision(candidate_id, candidate["revision"]), policy, fields), "decision": effective,
                                     "evidence_bundle": result.evidence_bundle, "assessments": result.assessments,
                                     "admission": result.to_dict(), "bundle_hash": bundle["bundle_hash"]}]
                 except (ValueError, KeyError, OSError) as exc: reasons = ["ADMISSION_REVALIDATION_FAILED", str(exc)]

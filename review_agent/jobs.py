@@ -33,7 +33,8 @@ class JobRunner:
         self._last_auto_recovery=0.
 
     def start(self):
-        self.repository.repair_extension_jobs()
+        if "ontology_extension" in self.job_types:
+            self.repository.repair_extension_jobs()
         from .recovery_service import recover_automatic_reviews
         recover_automatic_reviews(self.repository)
         if self._dispatcher and self._dispatcher.is_alive(): return
@@ -49,7 +50,8 @@ class JobRunner:
         self._dispatcher.start()
 
     def serve(self, stop_event=None, poll_seconds=.5):
-        self.repository.repair_extension_jobs()
+        if "ontology_extension" in self.job_types:
+            self.repository.repair_extension_jobs()
         from .recovery_service import recover_automatic_reviews
         recover_automatic_reviews(self.repository)
         self._serving=True
@@ -113,7 +115,9 @@ class JobRunner:
         finally:
             stopped.set()
         with self.repository.connect() as connection:
-            queued = connection.execute("SELECT 1 FROM jobs WHERE status='queued' AND cancel_requested=0 AND job_type IN ('ontology_extension','auto_revise','audit') LIMIT 1").fetchone()
+            slots = ",".join("?" for _ in self.job_types)
+            queued = connection.execute(f"SELECT 1 FROM jobs WHERE status='queued' AND cancel_requested=0 "
+                                        f"AND job_type IN ({slots}) LIMIT 1", self.job_types).fetchone()
         if queued and chain and not self._stop.is_set() and not self._serving and not self._dispatcher:
             self.pool.submit(self.run_available_once,chain=True)
         return self.repository.get_job(job["job_id"])

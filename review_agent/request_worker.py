@@ -58,7 +58,7 @@ def execute(descriptor, clients=None):
         elif descriptor['task_type']=='planner_action':
             from .planner_requests import judge_once
             vote=judge_once(voter,proposal,feedback)
-        elif descriptor['task_type']=='candidate_batch_review_v1':
+        elif descriptor['task_type']=='candidate_batch_review_v2':
             from .batch_protocol import judge_once
             vote=judge_once(voter,proposal,feedback)
         elif descriptor['task_type']=='candidate_semantic_recheck_v1':

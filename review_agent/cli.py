@@ -213,7 +213,12 @@ def command_worker(args):
     from .recovery_service import seed_service_pauses
     seed_service_pauses(repository,_configured_validators(config))
     service=ReviewService(repository,config=config)
-    runner=JobRunner(repository,service.execute_audit_job,max_workers=1,job_types=args.job_type)
+    kinds = args.job_type or ('audit', 'auto_revise', 'ontology_extension')
+    if not (config.get('ontology_extension') or {}).get('enabled'):
+        kinds = [kind for kind in kinds if kind != 'ontology_extension']
+        if not kinds:
+            return {'status': 'ontology_extension_disabled'}
+    runner=JobRunner(repository,service.execute_audit_job,max_workers=1,job_types=kinds)
     service.job_runner=runner
     try:
         if args.once: return runner.run_available_once() or {'status':'idle_or_service_paused'}
@@ -408,7 +413,7 @@ def main() -> None:
     sub.add_parser("init-db")
     audit = sub.add_parser("audit")
     audit.add_argument("--run-id", required=True)
-    audit.add_argument("--mode", choices=["legacy", "assist_only", "shadow", "active", "offline_demo"])
+    audit.add_argument("--mode", choices=["active", "assist_only", "offline_demo"])
     audit.add_argument('--profile',choices=['experience_learning'],help='Use annotation-derived experience for development learning')
     audit.add_argument("--candidate-id", action="append", help="only review these candidate IDs")
     audit.add_argument("--limit", type=int, help="maximum candidates after healthy checkpoints are skipped")

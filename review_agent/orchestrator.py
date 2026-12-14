@@ -105,10 +105,12 @@ class ReviewOrchestrator:
         from .configuration import normalize_config
         self.config = normalize_config(dict(config or {}))
         guard_config = self.config.get('ontology_guard') or {}
-        self.ontology_guard.require_explicit_mapping = guard_config.get('require_explicit_mapping', False)
-        self.ontology_guard.require_relation_definition = guard_config.get('require_relation_definition', False)
-        self.ontology_guard.batch_alignment = (self.config.get('ontology_alignment') or {}).get(
-            'enabled', self.config.get('validator_contract_version') == 'validator_response_v8')
+        self.guard_enabled = guard_config.get('enabled', True)
+        if self.guard_enabled:
+            self.ontology_guard.require_explicit_mapping = guard_config.get('require_explicit_mapping', False)
+            self.ontology_guard.require_relation_definition = guard_config.get('require_relation_definition', False)
+            self.ontology_guard.batch_alignment = (self.config.get('ontology_alignment') or {}).get(
+                'enabled', self.config.get('validator_contract_version') == 'validator_response_v8')
         self.planner_client = planner_client
         self.should_cancel = should_cancel
         consensus_config = dict(self.config.get("consensus") or {})
@@ -139,12 +141,15 @@ class ReviewOrchestrator:
 
     def admission_policy(self):
         from .scope_policy import DEFAULT_POLICY
+        from .admission import relation_review_policy
+        normalization_enabled = (self.config.get('synonym_normalization') or {}).get('enabled')
+        guard_policy = relation_review_policy(self.config) if not self.guard_enabled or normalization_enabled else {}
         if 'auto_routing_enabled' in (self.config.get('routing') or {}):
             from .tiered_routing import merge_admission_policy
-            return merge_admission_policy(self.risk_policy.policy, self.config['routing'],
+            return {**merge_admission_policy(self.risk_policy.policy, self.config['routing'],
                 calibrator=self.calibrator, committee=self.committee, mode=self.config.get('mode','active'),
-                scope_policy=self.config.get('scope_policy') or DEFAULT_POLICY)
-        return {"mode": self.config.get("mode", "active"), "policy_version": self.risk_policy.version,
+                scope_policy=self.config.get('scope_policy') or DEFAULT_POLICY), **guard_policy}
+        return {**guard_policy, "mode": self.config.get("mode", "active"), "policy_version": self.risk_policy.version,
                 "policy_ready": self.risk_policy.ready, "calibrator_ready": bool(getattr(self.calibrator, "ready", False)),
                 "accept_threshold": self.risk_policy.policy.get("accept_threshold"),
                 "auto_accept_enabled": bool((self.config.get("routing") or {}).get("auto_accept_enabled") and self.risk_policy.policy.get("auto_accept_enabled")),
@@ -190,13 +195,14 @@ class ReviewOrchestrator:
         if seed['response_contract_version'] in {'validator_response_v6_1','validator_response_v6_2','validator_response_v6_3','validator_response_v7','validator_response_v8'}:
             from .validator_contracts import contract_for
             from .output_structure import resolve_profile
-            schema=contract_for(seed['response_contract_version']).RESPONSE_SCHEMA
+            from .open_review import response_schema
+            schema=response_schema(contract_for(seed['response_contract_version']).RESPONSE_SCHEMA, seed)
             for generation,voter in zip(seed['validator_generation'],self.validators):
                 generation['output_transport']=resolve_profile(voter,self.config,schema)
         catalog = None
         ontology_context = None
         mapping_preflight = None
-        if seed['response_contract_version']in {'validator_response_v6_3','validator_response_v7','validator_response_v8'}:
+        if self.guard_enabled and seed['response_contract_version']in {'validator_response_v6_3','validator_response_v7','validator_response_v8'}:
             from .ontology_context import select_context
             ontology_context=select_context(self.ontology_guard,candidate,bundle,seed['ontology_context_policy'],
                                             context.get('ontology_retrieval'))
@@ -207,7 +213,7 @@ class ReviewOrchestrator:
                 seed['mapping_preflight_hash'] = sha256_json(mapping_preflight)
             seed['ontology_context_hash']=sha256_json(ontology_context)
             seed['ontology_catalog_hash']=ontology_context['source_catalog_hash']
-        elif seed['response_contract_version']in {'validator_response_v5','validator_response_v5_1','validator_response_v5_2','validator_response_v6','validator_response_v6_1','validator_response_v6_2'}:
+        elif self.guard_enabled and seed['response_contract_version']in {'validator_response_v5','validator_response_v5_1','validator_response_v5_2','validator_response_v6','validator_response_v6_1','validator_response_v6_2'}:
             from schema.relation_registry import RelationRegistry
             catalog={**RelationRegistry(self.ontology_guard.ontology).reference_catalog(),
                      'classes':list(self.ontology_guard.classes.values())}
@@ -265,7 +271,7 @@ class ReviewOrchestrator:
             from .tiered_routing import VERSION
             context['routing_version']=VERSION
         planner = self.config.get("planner") or {}
-        if planner.get("enabled") and planner.get("strategy") == "llm_react":
+        if self.guard_enabled and planner.get("enabled") and planner.get("strategy") == "llm_react":
             from .runtime import AgentRuntime
             return AgentRuntime(self).run(candidate_id, revision, document_snapshot, context=context)
         if planner.get("strategy", "deterministic") not in {"deterministic", "llm_react"}:
@@ -324,8 +330,11 @@ class ReviewOrchestrator:
                 "memory_snapshot_id": snapshot_id, "review_memory": memory_bundle,
                 "memory_bundle_hash": sha256_json(memory_bundle),
             })
+        else:
+            context.update(review_memory={}, memory_bundle_hash=sha256_json({}))
         audit_id = self.repository.start_audit(candidate_id, revision, context)
-        guard = self.ontology_guard.check(candidate)
+        from .ontology_guard import disabled_check
+        guard = self.ontology_guard.check(candidate) if self.guard_enabled else disabled_check()
         budget_config = {**dict(self.config.get("budget") or {}),
                          "max_rounds": (self.config.get("consensus") or {}).get("max_rounds", 2)}
         from .case_budget import CaseBudget
@@ -356,7 +365,7 @@ class ReviewOrchestrator:
         gaps: Dict[str, Any] = {"need_more_evidence": False}
         from .agent_state import AgentState
         from .issue_ledger import IssueLedger
-        if context.get('review_input_policy'):
+        if self.guard_enabled and context.get('review_input_policy'):
             context['resolution_snapshots_enabled']=True
         lifecycle = AgentState(candidate=dict(candidate), context=context, audit_id=audit_id)
         ledger = IssueLedger(lifecycle)
@@ -459,7 +468,7 @@ class ReviewOrchestrator:
                 if bundle.get('selection_error'):
                     gaps.update(protected_evidence_omitted=True,critical_issues_unresolved=True)
             self.repository.append_round(audit_id, proposal, last_votes, consensus, gaps)
-            if evidence_policy and not gaps['need_more_evidence'] and last_votes:
+            if self.guard_enabled and evidence_policy and not gaps['need_more_evidence'] and last_votes:
                 from .failed_check_followup import run as followup
                 lifecycle.context=context
                 results=followup(self,lifecycle,proposal,last_votes,bundle,budget,budget_config,
@@ -527,7 +536,7 @@ class ReviewOrchestrator:
                 self.repository.update_round_gaps(audit_id, round_id, gaps)
                 break
             from .input_delivery import enabled as input_enabled
-            if input_enabled(proposal):
+            if self.guard_enabled and input_enabled(proposal):
                 from .failed_check_followup import run as followup
                 lifecycle.context=context
                 results=followup(self,lifecycle,proposal,last_votes,next_bundle,budget,budget_config)
@@ -554,13 +563,15 @@ class ReviewOrchestrator:
                   final_round, usage):
         candidate_id, revision = candidate["candidate_id"], candidate["revision"]
         gaps = dict(gaps)
-        if candidate.get("contract_version") == "extraction_candidate_v4" and candidate.get("fact_key_state") != "canonical":
+        from .admission import allows_open_relations
+        open_relations = allows_open_relations(context.get("admission_policy"))
+        if not open_relations and candidate.get("contract_version") == "extraction_candidate_v4" and candidate.get("fact_key_state") != "canonical":
             gaps["identity_unresolved"] = True
         audit_record = self.repository.get_audit(candidate_id, audit_id)
         rounds = audit_record["rounds"]
         selected = next((p for p in rounds if p["round_id"] == final_round), None)
         from .resolution_state import from_context,apply_consensus
-        snapshot=from_context(selected,last_votes,self.committee,context) if selected else None
+        snapshot=from_context(selected,last_votes,self.committee,context) if selected and self.guard_enabled else None
         scoped=bool(snapshot and (snapshot['accepted_resolutions'] or snapshot.get('accepted_semantic_review_ids') or snapshot.get('accepted_original_receipt_ids')) and not snapshot['new_obligations'])
         if (not selected or (selected["evidence_bundle"]["evidence_hash"] != bundle.get("evidence_hash") and not scoped)
                 or any(v.get("round_id") != final_round or v.get("proposal_digest") != selected["proposal_digest"] for v in last_votes)):
@@ -595,7 +606,8 @@ class ReviewOrchestrator:
         context.update(review_completion_status=completion,independent_review_completed=independently_reviewed)
         self.repository.update_audit_context(audit_id,{'review_completion_status':completion,'independent_review_completed':independently_reviewed})
         constraint_repair = None
-        if selected and selected.get('constraint_repair_policy') and not context.get('pending_extension_id'):
+        if (self.guard_enabled and selected and selected.get('constraint_repair_policy')
+                and not context.get('pending_extension_id')):
             from .constraint_repair import plan, submit
             constraint_repair = plan(self.ontology_guard,candidate,selected,last_votes,consensus,gaps,
                 context.get('issue_history',[]))
@@ -638,7 +650,7 @@ class ReviewOrchestrator:
             from .review_axes import route_axes
             axes = consensus.get('review_axes') or {}
             axes_route = route_axes(axes, complete=independently_reviewed, tiered=True, guard=guard)
-            if context.get('pending_extension_id'):
+            if self.guard_enabled and context.get('pending_extension_id'):
                 axes_route['axes_global_blocking'].append('ONTOLOGY_EXTENSION_PENDING')
             value_signal = self._evaluate_knowledge_value(candidate, bundle, consensus, context, usage)
             scope_signal = {'excluded': axes_route['axes_definitive_reject']}
@@ -678,11 +690,11 @@ class ReviewOrchestrator:
             }
         explanation = explain_from_verified_records(candidate, guard, bundle, last_votes, route)
         source_result = consensus.get("source_support_consensus", {}).get("result", "unresolved")
-        workflow = context.get("workflow_state") or "manual_review"
+        workflow = (context.get('workflow_state') if self.guard_enabled else None) or 'manual_review'
         if workflow not in {"awaiting_ontology_review", "awaiting_ontology_release", "reaudit_required", "schema_unresolved"}:
             if any(i.get("requires_revision") and i.get("status", "open") != "resolved" for i in context.get("issue_history", [])):
                 workflow = "revision_required"
-            elif any(v.get("schema_issue") == "candidate_mapping_error" for v in last_votes):
+            elif self.guard_enabled and any(v.get("schema_issue") == "candidate_mapping_error" for v in last_votes):
                 workflow = "revision_required"
             elif source_result == "supported" and guard.get("status") != "pass":
                 workflow = "schema_unresolved"
@@ -693,7 +705,7 @@ class ReviewOrchestrator:
         if not tiered and selected and selected.get('response_contract_version')in {'validator_response_v5','validator_response_v5_1','validator_response_v5_2','validator_response_v6','validator_response_v6_1','validator_response_v6_2','validator_response_v6_3','validator_response_v7','validator_response_v8'}:
             from .scope_policy import scope_route
             scope_decision = scope_route(consensus.get('core_source_support_result',source_result),
-                consensus.get('expression_status','unresolved'), consensus.get('effective_mapping_status',consensus.get('mapping_status','ambiguous')),
+                consensus.get('expression_status','unresolved'), consensus.get('effective_mapping_status',consensus.get('mapping_status','ambiguous')) if self.guard_enabled else 'not_applicable',
                 consensus.get('knowledge_scope','unresolved'), policy=(selected or {}).get('review_scope_policy') or (context.get('admission_policy') or {}).get('scope_policy') or self.config.get('scope_policy'),
                 scope_confirmed=consensus.get('scope_confirmed',False))
             waiting_for_extension=bool(context.get('pending_extension_id')) and workflow in {'awaiting_ontology_review','awaiting_ontology_release','reaudit_required'}
@@ -722,7 +734,7 @@ class ReviewOrchestrator:
             "executed_strategy": context.get("executed_strategy", "deterministic"),
             **({'failure_handling':context['failure_handling']} if context.get('failure_handling') else {}),
             "stop_reason": gaps.get("stop_reason"),
-            "workflow_state": workflow, "pending_extension_id": context.get("pending_extension_id") or None,
+            "workflow_state": workflow, "pending_extension_id": context.get("pending_extension_id") if self.guard_enabled else None,
             "source_support_result": source_result, "schema_status": guard.get("status"),
             "schema_diagnostics": sorted({v.get("schema_issue") for v in last_votes if v.get("schema_issue")}),
             "source_support_consensus": consensus.get("source_support_consensus", {}),

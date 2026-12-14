@@ -295,14 +295,16 @@ def weight_report(report, votes, proposal, committee, *, raw_overrides=None, evi
             conflict=scores[winners[0]]-sum(s for label,s in scores.items() if label!=winners[0])+1e-12<margin
         if conflict:
             status = 'unclear' if axis == 'scope' else 'unresolved'
-        if axis == 'mapping' and status != 'conflict' and (proposal.get('ontology_check', {}).get('status') != 'pass'
+        if axis == 'mapping' and proposal.get('ontology_check', {}).get('mode') == 'disabled':
+            status, conflict = 'not_applicable', False
+        if axis == 'mapping' and status not in {'conflict', 'not_applicable'} and (proposal.get('ontology_check', {}).get('status') != 'pass'
                 or proposal.get('mapping_preflight', {}).get('judgment_ready') is False):
             status = 'context_incomplete'
         if axis == 'source':
             from .revision_patch import expression_diagnostics
             if status == 'supported' and not expression_diagnostics(proposal['candidate']).get('expression_complete', True):
                 status = 'insufficient'
-        complete = status in DECISIVE[axis]
+        complete = status in DECISIVE[axis] or status == 'not_applicable'
         dimension.update(status=status, observed_result=status, judgment_complete=complete,
                          has_conflict=conflict, required_seats=p['min_opinions'],
                          weighted_quorum_complete=complete, available_mass=mass)
@@ -408,6 +410,8 @@ def apply_to_consensus(consensus, report, proposal, *, admission_blocked=False):
     result['source_support_consensus'] = {'result': source, 'derivation': snapshot['version'],
         'support_voter_ids': [v for v, s in snapshot['axes']['source']['seats'].items() if s['usable'] and s['opinion'] == 'supported']}
     expected = {'source': 'supported', 'expression': 'standard', 'mapping': 'valid', 'scope': 'include'}
+    if proposal.get('ontology_check', {}).get('mode') == 'disabled':
+        expected.pop('mapping')
     ready = all(dimensions[a]['status'] == wanted for a, wanted in expected.items()) and not admission_blocked
     result['admission_consensus'] = {'result': 'accept_consensus' if ready else 'unresolved'}
     result['result'] = 'accept_consensus' if ready else 'reject_consensus' if source == 'contradicted' else 'unresolved'
@@ -415,7 +419,7 @@ def apply_to_consensus(consensus, report, proposal, *, admission_blocked=False):
     result['diversity_ready'] = result['weighted_review_complete']
     result['expression_status'] = {'standard': 'faithful', 'semantic_revision': 'needs_revision',
                                    'lossless_normalization': 'normalization_required'}.get(dimensions['expression']['status'], 'unresolved')
-    result['effective_mapping_status'] = {'valid': 'matched', 'conflict': 'constraint_conflict'}.get(dimensions['mapping']['status'], 'ambiguous')
+    result['effective_mapping_status'] = {'valid': 'matched', 'conflict': 'constraint_conflict', 'not_applicable': 'not_applicable'}.get(dimensions['mapping']['status'], 'ambiguous')
     scope_seats = snapshot['axes']['scope']['seats'].values()
     scope_votes = [s for s in scope_seats if s['usable'] and s['opinion'] == dimensions['scope']['status']]
     result['scope_confirmed'] = dimensions['scope']['judgment_complete']
@@ -438,7 +442,8 @@ def operation(report, *, blockers=(), repairable=False):
         return 'manual_review'
     if statuses['expression'] in {'semantic_revision', 'lossless_normalization'} or repairable:
         return 'revise'
-    if statuses == {'source': 'supported', 'expression': 'standard', 'mapping': 'valid', 'scope': 'include'}:
+    if (statuses['source'] == 'supported' and statuses['expression'] == 'standard'
+            and statuses['mapping'] in {'valid', 'not_applicable'} and statuses['scope'] == 'include'):
         return 'accept'
     # A contradicted candidate is repair-first. Only an independently confirmed scope
     # exclusion can be discarded without a separate bounded repairability assessment.

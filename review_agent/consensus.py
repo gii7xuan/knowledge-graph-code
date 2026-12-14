@@ -50,6 +50,7 @@ def aggregate_votes(
             raise ValueError("current committee thresholds differ from frozen proposal")
     accepted_voters = set(committee.voter_ids)
     unique: Dict[str, Mapping[str, Any]] = {}
+    open_schema = bool(proposal and proposal.get("ontology_check", {}).get("mode") == "disabled")
     duplicate_attempts = 0
     invalid_attempts = 0
     for vote in votes:
@@ -231,7 +232,7 @@ def aggregate_votes(
                            and proposal.get("ontology_check", {}).get("status") == "pass"
                            and not unresolved_counterevidence and not unresolved_support_conflict and not admission_blocked)
         if proposal.get('response_contract_version') in {'validator_response_v5_1','validator_response_v5_2','validator_response_v6','validator_response_v6_1','validator_response_v6_2','validator_response_v6_3','validator_response_v7','validator_response_v8'}:
-            admission_ready = admission_ready and all(v.get('mapping',{}).get('relation_id')==triple.get('relation_id') for v in eligible)
+            admission_ready = admission_ready and (open_schema or all(v.get('mapping',{}).get('relation_id')==triple.get('relation_id') for v in eligible))
         result_payload.update(source_support_consensus={"result": source_result, "support_votes": len(source_votes),
             "contradiction_votes": len(contradiction_votes), "support_voter_ids": source_votes,
             "committee_size": len(committee.voter_ids), "required_votes": committee.required_votes},
@@ -257,14 +258,14 @@ def aggregate_votes(
                 assigned=triple.get('relation_id')
                 same_id=all(v.get('mapping',{}).get('relation_id')==assigned for v in eligible)
                 result_payload['effective_mapping_status']=(
-                    'constraint_conflict' if guard.get('status')=='fail' else
+                    'not_applicable' if open_schema else 'constraint_conflict' if guard.get('status')=='fail' else
                     'unassigned' if guard.get('status')!='pass' or not same_id else result_payload['mapping_status'])
             result_payload['core_source_support_result']=('supported' if all_seats and
                 all(v.get('source_support')=='supported' and next((c.get('status') for c in v.get('checks',[]) if c.get('check')=='triple_support'),None)=='pass' for v in eligible)
                 else source_result)
         result_payload["result"] = ("accept_consensus" if admission_ready else "reject_consensus" if source_result == "contradicted"
                                     and not unresolved_support_conflict else "unresolved")
-        if proposal.get('response_contract_version')in {'validator_response_v6_3','validator_response_v7','validator_response_v8'}:
+        if not open_schema and proposal.get('response_contract_version')in {'validator_response_v6_3','validator_response_v7','validator_response_v8'}:
             from .ontology_context import frozen_context
             context=frozen_context(proposal)
             result_payload['ontology_coverage_review']={'context_hash':proposal['ontology_context_hash'],
@@ -296,7 +297,7 @@ def aggregate_votes(
             result_payload['admission_consensus']['result'] == 'accept_consensus')
         ready = (admission_quorum and
                  axes['source']['status'] == 'supported' and axes['expression']['status'] == 'standard' and
-                 axes['mapping']['status'] == 'valid' and axes['scope']['status'] == 'include')
+                 (open_schema or axes['mapping']['status'] == 'valid') and axes['scope']['status'] == 'include')
         result_payload['admission_consensus']['result'] = 'accept_consensus' if ready else 'unresolved'
         result_payload['result'] = ('accept_consensus' if ready else 'reject_consensus' if
             axes['source']['status'] == 'contradicted' and all(v.get('source_support') == 'contradicted' for v in eligible) else 'unresolved')

@@ -114,16 +114,17 @@ def merge_admission_policy(policy, routing, *, calibrator=None, committee=None, 
 
 
 def _required_definition_missing(guard):
-    return guard.get('require_relation_definition') and (
+    return guard.get('mode') != 'disabled' and guard.get('require_relation_definition') and (
         guard.get('definition_available') is False or guard.get('ontology_definition_missing'))
 
 
 def classify_axes(axes, *, complete=True, guard=None):
     guard = guard or {}
+    mapping_enabled = guard.get('mode') != 'disabled'
     statuses = {k: (axes.get(k) or {}).get('status') for k in ('source', 'expression', 'mapping', 'scope')}
     global_blocks, admission, repairs, actions = [], [], [], []
     source, expression, mapping, scope = (statuses[k] for k in ('source', 'expression', 'mapping', 'scope'))
-    preparation = (axes.get('mapping') or {}).get('preflight') or {}
+    preparation = ((axes.get('mapping') or {}).get('preflight') or {}) if mapping_enabled else {}
     mapping_repair = 'ONTOLOGY_MAPPING_REPAIRABLE' in preparation.get('repairable_reason_codes', [])
     endpoint_repair = ('PROPOSITION_ENDPOINT_REQUIRES_REVISION' in preparation.get('repairable_reason_codes', [])
                        and any(not row.get('missing_information') for row in preparation.get('relation_candidates', []))
@@ -135,7 +136,7 @@ def classify_axes(axes, *, complete=True, guard=None):
                'expression': {'standard', 'semantic_revision', 'lossless_normalization', 'unresolved'},
                'mapping': {'valid', 'unmapped', 'conflict', 'unassigned', 'context_incomplete'},
                'scope': {'include', 'exclude', 'unclear'}}
-    if any(v not in allowed[k] for k, v in statuses.items()):
+    if any(v not in allowed[k] for k, v in statuses.items() if mapping_enabled or k != 'mapping'):
         global_blocks.append('UNKNOWN_AXIS_STATE')
     if not complete:
         global_blocks.append('REVIEW_INCOMPLETE')
@@ -151,10 +152,10 @@ def classify_axes(axes, *, complete=True, guard=None):
         # A missing expression judgment alone is not an evidence-bound patch
         # target. Explicit raw repair reason codes remain available to routing.
         actions.append('expression_review')
-    unmapped = mapping == 'unmapped' and guard.get('status') == 'unmapped'
+    unmapped = mapping_enabled and mapping == 'unmapped' and guard.get('status') == 'unmapped'
     if unmapped:
         actions.append('ontology_alignment')
-    elif mapping != 'valid' and scope != 'exclude':
+    elif mapping_enabled and mapping != 'valid' and scope != 'exclude':
         if endpoint_repair:
             pass  # Endpoint decomposition is reviewed before a new mapping.
         elif mapping_repair or (guard.get('relation_known') and not guard.get('type_unknown')
@@ -170,10 +171,9 @@ def classify_axes(axes, *, complete=True, guard=None):
             'mapping_material_repairable': mapping_repair,
             'ready_for_alignment': complete and source == 'supported' and expression == 'standard'
                 and scope == 'include' and unmapped,
-            'ready_for_admission': all(statuses[k] == v for k, v in
-                zip(('source', 'expression', 'mapping', 'scope'), ('supported', 'standard', 'valid', 'include')))
-                and complete, 'pending_actions': sorted(set(actions + [x.lower() for x in global_blocks])),
-            'review_axes': deepcopy(axes)}
+            'ready_for_admission': (complete and source == 'supported' and expression == 'standard'
+                and scope == 'include' and (not mapping_enabled or mapping == 'valid')), 'pending_actions': sorted(set(actions + [x.lower() for x in global_blocks])),
+            'review_axes': deepcopy(axes if mapping_enabled else {**axes, 'mapping': {'status': 'not_applicable'}})}
 
 
 def routing_global_blockers(guard, evidence, consensus, axes, gaps=None):
@@ -183,7 +183,7 @@ def routing_global_blockers(guard, evidence, consensus, axes, gaps=None):
         blockers.append('HARD_CONFLICT')
     for key in ('version_stale', 'validation_missing', 'ontology_not_checked', 'protected_evidence_omitted',
                 'unreviewed_discovered_evidence', 'ontology_disagreement'):
-        if gaps.get(key):
+        if gaps.get(key) and (guard.get('mode') != 'disabled' or not key.startswith('ontology_')):
             blockers.append(key.upper())
     if not evidence.get('items'):
         blockers.append('EVIDENCE_MISSING')
@@ -194,7 +194,7 @@ def routing_global_blockers(guard, evidence, consensus, axes, gaps=None):
     blockers.extend(axes.get('axes_global_blocking') or [])
     if _required_definition_missing(guard):
         blockers.append('ONTOLOGY_DEFINITION_MISSING')
-    elif ((guard.get('hard_failure') or guard.get('type_unknown')) and guard.get('status') != 'unmapped'
+    elif (guard.get('mode') != 'disabled' and (guard.get('hard_failure') or guard.get('type_unknown')) and guard.get('status') != 'unmapped'
           and not (axes.get('endpoint_revision_required') or axes.get('mapping_material_repairable'))):
         blockers.append('ONTOLOGY_STRUCTURE_CONFLICT' if guard.get('hard_failure') else 'ONTOLOGY_MAPPING_UNRESOLVED')
     return blockers
@@ -247,7 +247,7 @@ def compute_proposed_route(*, guard, evidence, consensus, probability, gaps=None
     kv = knowledge_value_signal(knowledge_value, p)
     if scope.get('excluded') or axes.get('axes_definitive_reject') or kv['status'] == 'low':
         return branch('reject', 'auto_reject', ['LOW_KNOWLEDGE_VALUE' if kv['status'] == 'low' else 'EXCLUDED_KNOWLEDGE_SCOPE'])
-    if (guard.get('status') == 'unmapped' and not guard.get('hard_failure')
+    if (guard.get('mode') != 'disabled' and guard.get('status') == 'unmapped' and not guard.get('hard_failure')
             and axes.get('ready_for_alignment') and c.get('independent_review_completed')
             and not gaps.get('critical_issues_unresolved')
             and set(targets) <= {'ONTOLOGY_MAPPING_REPAIRABLE'}):
@@ -289,11 +289,11 @@ def batch_screening_verdict(row, policy):
     if not row or not row.get("evidence_quote") or row.get("suggested_fix"):
         return None
     if (row["verdict"] == "valid" and row["confidence"] >= policy["fast_accept_min_confidence"]
-            and (row["source_status"], row["expression_status"], row["mapping_status"], row["scope_status"])
-            == ("supported", "standard", "valid", "include")):
+            and (row["source_status"], row["expression_status"], row["scope_status"])
+            == ("supported", "standard", "include")):
         return "valid"
     if (row["verdict"] == "invalid" and row["confidence"] >= policy["fast_reject_min_confidence"]
-            and row["mapping_status"] == "valid" and row["expression_status"] == "standard"
+            and row["expression_status"] == "standard"
             and (row["source_status"] == "contradicted" or row["scope_status"] == "exclude")):
         return "invalid"
     return None

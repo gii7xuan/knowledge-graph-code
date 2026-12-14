@@ -18,7 +18,9 @@ def policy_for(config):
             'Explain the specific expression, issue and effect on meaning; use expression_findings for field rules. '
             'Search for possible falsification without being required to oppose. No counterevidence found is not '
             'positive support. Preserve both observations independently. Do not settle a semantic disagreement by majority.'}
-    if (config.get('dispute_review') or {}).get('scope_review'):
+    if (config.get('ontology_guard') or {}).get('enabled') is False:
+        policy.update(version='claim_disputes_three_axes_v1')
+    elif (config.get('dispute_review') or {}).get('scope_review'):
         policy.update(version='claim_disputes_v2',scope_review_contract='candidate_scope_review_v2')
     return policy
 
@@ -44,13 +46,15 @@ def target_for(candidate,check):
 
 def request_context(candidate,policy):
     return {'version':VERSION,'candidate_hash':sha256_json(candidate),'policy_hash':sha256_json(policy),
-        'targets':[target_for(candidate,n) for n in CHECKS]}
+        'targets':[target_for(candidate,n) for n in CHECKS
+                   if n != 'mapping' or policy.get('version') != 'claim_disputes_three_axes_v1']}
 
 
 def frozen(proposal):
     from .contracts import proposal_digest
     policy=proposal.get('dispute_policy');context=proposal.get('dispute_context')
-    if (policy not in [policy_for({}),policy_for({'dispute_review':{'scope_review':True}})] or sha256_json(policy)!=proposal.get('dispute_policy_hash') or
+    allowed = [policy_for({'ontology_guard': {'enabled': False}})] if proposal.get('ontology_check', {}).get('mode') == 'disabled' else [policy_for({}),policy_for({'dispute_review':{'scope_review':True}})]
+    if (policy not in allowed or sha256_json(policy)!=proposal.get('dispute_policy_hash') or
         context!=request_context(proposal['candidate'],policy) or sha256_json(context)!=proposal.get('dispute_context_hash') or
         proposal_digest(proposal)!=proposal.get('proposal_digest')):
         raise ValueError('frozen claim-dispute context mismatch')
@@ -92,7 +96,7 @@ def build_report(proposal,votes,eligible_ids=None):
         positive,counter=_observations(vote)
         observations.append({'voter_id':vote['voter_id'],'positive_support':positive,'counterevidence_search':counter})
         for check,d in (vote.get('dimensions') or {}).items():
-            if check not in CHECKS:continue
+            if check not in CHECKS or (check == 'mapping' and proposal.get('ontology_check', {}).get('mode') == 'disabled'):continue
             findings=[f for f in vote.get('expression_findings',[]) if f['check']==check]
             effect=('changed' if any(f.get('meaning_effect')=='changed' for f in findings) else
                     'preserved' if findings and all(f.get('meaning_effect')=='preserved' for f in findings) else

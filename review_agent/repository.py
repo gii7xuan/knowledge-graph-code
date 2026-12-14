@@ -71,6 +71,8 @@ def _candidate_payload(row):
     payload = _loads(row['candidate_json'], {})
     payload.update({'revision': row['current_revision'], 'row_version': row['row_version'],
         **{key: row[key] for key in ('human_status', 'import_status', 'latest_decision_id', 'workflow_state', 'pending_extension_id')}})
+    if 'relation_normalization' in row.keys() and row['relation_normalization']:
+        payload['triple'] = {**payload['triple'], **_loads(row['relation_normalization'], {})}
     return payload
 
 
@@ -590,8 +592,12 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
     def get_candidate(self, candidate_id: str) -> Dict[str, Any]:
         with self.connect() as connection:
             row = connection.execute(
-                """SELECT c.*, r.candidate_json FROM candidates c JOIN candidate_revisions r
+                """SELECT c.*, r.candidate_json,
+                          json_extract(b.bundle_json, '$.relation_normalization') AS relation_normalization
+                   FROM candidates c JOIN candidate_revisions r
                    ON r.candidate_id=c.candidate_id AND r.revision=c.current_revision
+                   LEFT JOIN admission_authorizations a ON a.decision_id=c.latest_decision_id
+                   LEFT JOIN admission_bundles b ON b.bundle_id=a.bundle_id AND b.revision=r.revision
                    WHERE c.candidate_id=?""", (candidate_id,),
             ).fetchone()
         if row is None:
@@ -632,8 +638,12 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
             clauses.append("COALESCE(json_extract(r.candidate_json, '$.triple.relation_id'), json_extract(r.candidate_json, '$.relation_id'))=?")
             values.append(relation_id)
         values.extend([limit, offset])
-        query = f"""SELECT c.*, r.candidate_json FROM candidates c
+        query = f"""SELECT c.*, r.candidate_json,
+                           json_extract(b.bundle_json, '$.relation_normalization') AS relation_normalization
+                    FROM candidates c
                     JOIN candidate_revisions r ON r.candidate_id=c.candidate_id AND r.revision=c.current_revision
+                    LEFT JOIN admission_authorizations a ON a.decision_id=c.latest_decision_id
+                    LEFT JOIN admission_bundles b ON b.bundle_id=a.bundle_id AND b.revision=r.revision
                     WHERE {' AND '.join(clauses)} ORDER BY c.created_at, c.candidate_id LIMIT ? OFFSET ?"""
         with self.connect() as connection:
             return [_candidate_payload(row) for row in connection.execute(query, values).fetchall()]
@@ -844,7 +854,8 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
                 current is None or current["row_version"] != context["execution_row_version"]):
                 connection.execute("UPDATE audit_runs SET status='interrupted',completed_at=? WHERE audit_id=? AND status='running'", (now, audit_id))
                 return False
-            if is_current and current["human_status"] == "pending" and result.get("decision") == "auto_accept":
+            if (is_current and current["human_status"] == "pending" and result.get("decision") == "auto_accept"
+                    and (prepared_admission is None or prepared_admission["bundle"]["kind"] != "automatic_batch")):
                 prepared_admission = self.prepare_automatic_admission(candidate_id, revision, result)
             connection.execute(
                 """UPDATE audit_runs SET status='completed', features_json=?, calibrated_probability=?,
@@ -929,11 +940,14 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
                                    (int(current["row_version"])+1, result["pending_extension_id"], candidate_id, revision))
         return True
 
-    def record_batch_screening(self, candidate, result, context, *, job_binding=None):
+    def record_batch_screening(self, candidate, result, context, *, job_binding=None, prepared_admission=None):
         """Commit one screened revision and its provenance with the candidate CAS."""
         cid, revision = candidate["candidate_id"], candidate["revision"]
-        if result["decision"] not in {"manual_review", "auto_reject"}:
-            raise ValidationError("batch screening cannot authorize automatic graph admission")
+        if result["decision"] == "auto_accept":
+            if not prepared_admission or prepared_admission["bundle"]["kind"] != "automatic_batch":
+                raise ValidationError("batch acceptance requires a verified admission bundle")
+        elif result["decision"] not in {"manual_review", "auto_reject"}:
+            raise ValidationError("unsupported batch screening decision")
         with self.transaction(immediate=True) as connection:
             if job_binding:
                 self.assert_job_lease(connection, **job_binding)
@@ -950,7 +964,8 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
                                         _connection=connection)
             if context["mode"] == "shadow":
                 self.commit_shadow_audit_observation(cid, revision, audit_id, result, _connection=connection)
-            elif not self.commit_audit_if_current(cid, revision, audit_id, result, _connection=connection):
+            elif not self.commit_audit_if_current(cid, revision, audit_id, result,
+                                                  prepared_admission=prepared_admission, _connection=connection):
                 raise ConflictError("batch screening could not commit its current revision")
             return audit_id
 
@@ -974,7 +989,7 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
                                (utc_now(), audit_id))
             return audit_id
 
-    def apply_human_feedback(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+    def apply_human_feedback(self, request: Mapping[str, Any], *, admission_policy=None) -> Dict[str, Any]:
         """Atomically record a human event, revision/decision, memory, and outbox item."""
         payload = dict(request)
         with self.connect() as connection:
@@ -982,7 +997,7 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
         if prior:
             if prior["request_hash"] != sha256_json(payload): raise ConflictError("idempotency key already used for different content")
             return _loads(prior["event_json"], {})
-        prepared_admission = self.prepare_human_admission(payload) if payload.get("action") in {"accept", "accept_corrected"} else None
+        prepared_admission = self.prepare_human_admission(payload, admission_policy=admission_policy) if payload.get("action") in {"accept", "accept_corrected"} else None
         prepared_fact = self.prepare_human_admission(payload, fact_only=True) if payload.get("action") == "confirm" else None
         idempotency_key = str(payload.get("idempotency_key") or "").strip()
         if not idempotency_key:

@@ -41,6 +41,9 @@ def validator_payload(proposal: Mapping[str, Any], voter=None, *, semantic_ident
     from .validator_contracts import contract_for
     contract=contract_for(proposal.get('response_contract_version'))
     from .ontology_context import frozen_context
+    from .open_review import PROMPT_VERSION as open_version, response_schema
+    open_schema = proposal.get('prompt_version') == open_version
+    schema = response_schema(contract.RESPONSE_SCHEMA, proposal)
     payload = {
         "task_type": "triple_review", "task_id": candidate.get("candidate_id"), "object_revision": candidate.get("revision"),
         "proposal_digest": proposal["proposal_digest"],
@@ -50,7 +53,7 @@ def validator_payload(proposal: Mapping[str, Any], voter=None, *, semantic_ident
            if proposal.get('response_contract_version')in {'validator_response_v5','validator_response_v5_1','validator_response_v5_2','validator_response_v6','validator_response_v6_1','validator_response_v6_2'} and 'ontology_catalog' in proposal else {}),
         **({'ontology_context':frozen_context(proposal),
              'ontology_context_hash':proposal['ontology_context_hash']}
-           if proposal.get('response_contract_version')in {'validator_response_v6_3','validator_response_v7','validator_response_v8'} else {}),
+           if not open_schema and proposal.get('response_contract_version')in {'validator_response_v6_3','validator_response_v7','validator_response_v8'} else {}),
         "evidence": evidence,
         "allowed_evidence_ids": [item["evidence_id"] for item in evidence],
         "rubric": [
@@ -58,11 +61,20 @@ def validator_payload(proposal: Mapping[str, Any], voter=None, *, semantic_ident
             "关系语义及方向是否一致", "类型和本体约束是否满足", "是否存在反证",
         ],
         "response_contract_version": contract.CONTRACT_VERSION,
-        "output_contract": contract.RESPONSE_SCHEMA,
+        "output_contract": schema,
         **({'server_summary_policy':{k:proposal.get(k) for k in ('summary_policy_version','summary_policy_hash')}}
            if getattr(contract,'SERVER_DERIVED_SUMMARY',False) else {}),
         **({'diagnostic_codes':list(REASON_CODES)} if getattr(contract,'SERVER_DERIVED_SUMMARY',False) else {'reason_codes':list(REASON_CODES)}),
     }
+    if open_schema:
+        payload.pop('ontology_check', None)
+        payload['rubric'].remove("类型和本体约束是否满足")
+        for key in ('ontology_version', 'ontology_release_id', 'profile_hash'):
+            safe_candidate.pop(key, None)
+        for key in ('relation_id', 'relation_label', 'mapping_status'):
+            safe_candidate['triple'].pop(key, None)
+        from .synonym_normalizer import surface_relation
+        safe_candidate['triple']['surface_relation'] = surface_relation(triple)
     if proposal.get('response_contract_version') in {'validator_response_v7','validator_response_v8'}:
         payload['review_scope_policy'] = copy.deepcopy(proposal['review_scope_policy'])
         if proposal['review_scope_policy'].get('version')=='knowledge_scope_v2':
@@ -83,9 +95,15 @@ def validator_payload(proposal: Mapping[str, Any], voter=None, *, semantic_ident
         from .field_spec import frozen
         payload['field_spec'] = copy.deepcopy(proposal['field_spec'])
         payload['field_standardization'] = frozen(proposal)
+        if open_schema:
+            for name in ('original_expression', 'normalized_expression'):
+                expression = payload['field_standardization'][name]
+                for key in ('relation_id', 'relation_label', 'relation_semantic_hash', 'mapping_status',
+                            'relation_mapping_source', 'relation_mapping_provenance'):
+                    expression.pop(key, None)
         from .response_consistency import frozen as consistency_frozen
         consistency=consistency_frozen(proposal)
-        if consistency is not None:payload['response_consistency_policy']=consistency
+        if consistency is not None and not open_schema:payload['response_consistency_policy']=consistency
     if 'dispute_policy' in proposal:
         from .disputes import frozen
         payload['claim_review_context']=frozen(proposal)
@@ -93,15 +111,15 @@ def validator_payload(proposal: Mapping[str, Any], voter=None, *, semantic_ident
     if proposal.get('response_contract_version') in {'validator_response_v6_1','validator_response_v6_2','validator_response_v6_3','validator_response_v7','validator_response_v8'}:
         from .output_structure import frozen_profile
         from .schema_validation import fixed_template
-        profile=frozen_profile(voter,proposal,contract.RESPONSE_SCHEMA)
+        profile=frozen_profile(voter,proposal,schema)
         payload['output_structure']=profile
-        if profile['mode']=='json_template':payload['output_template']=fixed_template(contract.RESPONSE_SCHEMA)
+        if profile['mode']=='json_template':payload['output_template']=fixed_template(schema)
     if proposal.get('prompt_version') in {'triple_validator_v8_citations_v3','triple_validator_v8_citations_v4','triple_validator_v8_citations_v5','triple_validator_v8_consistency_v6'}:
         from .validator_contracts import prompt_for
         payload['output_instruction']=prompt_for(proposal).split('\nFINAL_RESPONSE_INSTRUCTION\n',1)[1].strip()
     from .compact_review import PROMPT_VERSION as compact_version, compact_schema
-    if proposal.get('prompt_version') == compact_version:
-        payload['output_contract'] = compact_schema(contract.RESPONSE_SCHEMA)
+    if proposal.get('prompt_version') in {compact_version, open_version}:
+        payload['output_contract'] = compact_schema(schema)
     return payload
 
 
@@ -170,11 +188,13 @@ def _judge_validator_once(voter: Mapping[str, Any], proposal: Mapping[str, Any],
         delivery={}
         if proposal.get('response_contract_version') in {'validator_response_v6_1','validator_response_v6_2','validator_response_v6_3','validator_response_v7','validator_response_v8'}:
             from .output_structure import response_format
-            delivery['response_format']=response_format(payload['output_structure'],contract.RESPONSE_SCHEMA)
+            from .open_review import response_schema
+            delivery['response_format']=response_format(payload['output_structure'],response_schema(contract.RESPONSE_SCHEMA, proposal))
         system_prompt=prompt_for(proposal)
         if 'output_instruction' in payload:delivery['user_suffix']=payload['output_instruction']
         from .compact_review import PROMPT_VERSION as compact_version
-        if proposal.get('prompt_version') == compact_version:
+        from .open_review import PROMPT_VERSION as open_version
+        if proposal.get('prompt_version') in {compact_version, open_version}:
             system_prompt, suffix = system_prompt.split('\nFINAL_RESPONSE_INSTRUCTION\n', 1)
             delivery.update(user_suffix=suffix.strip(), compact_json=True)
         from .input_delivery import enabled as input_enabled,project
@@ -231,6 +251,10 @@ def _judge_validator_once(voter: Mapping[str, Any], proposal: Mapping[str, Any],
 
 def _normalize_review_result(voter,proposal,parsed,response,contract):
     base=vote_binding(voter,proposal)
+    from .open_review import PROMPT_VERSION as open_version, restore_mapping
+    open_schema = proposal.get('prompt_version') == open_version
+    if open_schema:
+        parsed = restore_mapping(parsed)
     projection=None
     if proposal.get('prompt_version')=='triple_validator_v8_consistency_v6':
         from .response_projection import project
@@ -255,6 +279,9 @@ def _normalize_review_result(voter,proposal,parsed,response,contract):
     if hasattr(contract,'normalize'):
         raw_assessment=parsed.get('schema_assessment')
         parsed=contract.normalize(parsed)
+        if open_schema:
+            from .open_review import normalized_vote
+            parsed = normalized_vote(parsed)
         if raw_assessment is not None:parsed['schema_assessment']=raw_assessment
     if getattr(contract,'PRESERVE_RAW_RESPONSE',False):
         parsed['raw_response']=copy.deepcopy(response.content)

@@ -111,6 +111,8 @@ def aggregate_axes(votes, proposal, consensus):
         preparation = frozen(proposal)
         if mapping != 'conflict' and not preparation['judgment_ready']:
             mapping = 'context_incomplete'
+    if guard.get('mode') == 'disabled':
+        mapping = 'not_applicable'
     policy = proposal.get('review_scope_policy') or DEFAULT_POLICY
     scope = consensus.get('knowledge_scope', 'unresolved')
     scope_decision = classification_decision(scope,all_seats and consensus.get('scope_confirmed'),policy)
@@ -140,7 +142,7 @@ def route_axes(axes, *, complete=True, tiered=False, guard=None):
     if complete and source == 'unresolved': actions.append('source_review')
     if complete and expression == 'unresolved': actions.append('expression_review')
     if expression == 'lossless_normalization': actions.append('normalization_required')
-    if mapping != 'valid' and scope!='exclude': actions.append('mapping_review')
+    if mapping not in {'valid', 'not_applicable'} and scope!='exclude': actions.append('mapping_review')
     if scope == 'unclear': actions.append('scope_review')
     return {'workflow_state': actions[0] if actions else 'review_completed', 'pending_actions': actions,
             'ready_for_admission': not actions, 'review_axes': axes}
@@ -212,7 +214,9 @@ def aggregate_tiered_axes(votes, proposal, consensus):
         if not preparation['judgment_ready']:
             mapping = 'context_incomplete'
     policy = proposal.get('review_scope_policy') or DEFAULT_POLICY
-    if guard.get('status') == 'unmapped' and not opposing_mapping:
+    if guard.get('mode') == 'disabled':
+        mapping = 'not_applicable'
+    elif guard.get('status') == 'unmapped' and not opposing_mapping:
         mapping = 'unmapped'
     include_votes, exclude_votes = [], []
     excluded_set = set(policy.get('excluded_scopes', []))

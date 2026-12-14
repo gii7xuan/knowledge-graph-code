@@ -35,28 +35,80 @@ class AdmissionResult:
                 "guard": self.guard}
 
 
-def validate_admission(candidate, decision, ontology_release, source_snapshot, evidence_bundle, assessments, mode):
+def relation_review_policy(config):
+    return {"ontology_guard_enabled": (config.get("ontology_guard") or {}).get("enabled", True),
+            "synonym_normalization": deepcopy(config.get("synonym_normalization") or {}),
+            **({"scope_policy": deepcopy(config["scope_policy"])} if config.get("scope_policy") else {})}
+
+
+def allows_open_relations(policy):
+    policy = policy or {}
+    return (policy.get("ontology_guard_enabled") is False
+            and (policy.get("synonym_normalization") or {}).get("allow_open_relations", True))
+
+
+def relation_fields(candidate, policy, *, ontology_path=None):
+    from .synonym_normalizer import normalizer_for, normalize_entity, surface_relation
+    config = (policy or {}).get("synonym_normalization") or {}
+    if config.get("enabled"):
+        return normalizer_for(config, candidate.get("ontology_path") or ontology_path).fields(candidate.get("triple") or {})
+    if allows_open_relations(policy):
+        surface = surface_relation(candidate.get("triple") or {})
+        return {"surface_relation": surface, "normalized_relation": normalize_entity(surface),
+                "normalization_source": "open_surface"}
+    return {}
+
+
+def admitted_candidate(candidate, policy, fields):
+    """Project the reviewed relation without replacing the immutable source revision."""
+    from .synonym_normalizer import open_relation_hash
+    triple = {**candidate["triple"], **fields}
+    projected = {**candidate, "triple": triple}
+    if allows_open_relations(policy):
+        relation = triple.get("relation_id") or triple.get("normalized_relation")
+        if relation:
+            identity_triple = {**triple, "relation_id": relation, "relation_semantic_hash": (
+                triple.get("relation_semantic_hash") or open_relation_hash(triple.get("normalized_relation") or relation))}
+            projected.update(fact_key_state="canonical", fact_key=fact_key_for(
+                {**projected, "triple": identity_triple, "fact_key_state": "canonical"}))
+    return projected
+
+
+def validate_admission(candidate, decision, ontology_release, source_snapshot, evidence_bundle, assessments, mode, *, fields=None):
     """Only source/semantic facts enter this result; flags and cached booleans do not."""
     reasons = []
+    policy = decision.get("admission_policy") or {}
+    open_schema = allows_open_relations(policy)
+    if fields is None:
+        fields = relation_fields(candidate, policy)
+    if fields or open_schema:
+        try:
+            candidate = admitted_candidate(candidate, policy, fields)
+        except (KeyError, ValueError, TypeError, ArithmeticError):
+            return AdmissionResult(False, ["CANONICAL_FACT_KEY_MISMATCH"])
     if candidate.get("contract_version") != "extraction_candidate_v4": reasons.append("LEGACY_CANDIDATE_REQUIRES_VERIFIED_V4_REVISION")
     if candidate.get("fact_key_state") != "canonical": reasons.append("CANDIDATE_IDENTITY_PROVISIONAL")
     if decision.get("revision") != candidate.get("revision"): reasons.append("DECISION_REVISION_MISMATCH")
     if decision.get("candidate_id") != candidate.get("candidate_id"): reasons.append("DECISION_CANDIDATE_MISMATCH")
     if decision.get("active") is False: reasons.append("DECISION_NOT_CURRENT")
-    for key, release_key in (("ontology_release_id", "release_id"), ("ontology_version", "ontology_version"), ("profile_hash", "profile_hash")):
-        if not candidate.get(key) or candidate.get(key) != ontology_release.manifest.get(release_key): reasons.append("ONTOLOGY_RELEASE_BINDING_MISMATCH")
+    if not open_schema:
+        for key, release_key in (("ontology_release_id", "release_id"), ("ontology_version", "ontology_version"), ("profile_hash", "profile_hash")):
+            if not candidate.get(key) or candidate.get(key) != ontology_release.manifest.get(release_key): reasons.append("ONTOLOGY_RELEASE_BINDING_MISMATCH")
     blocked_states={"pending_ontology_alignment", "awaiting_ontology_review", "awaiting_ontology_release", "schema_unresolved", "revision_required",'excluded_by_scope','mapping_review','scope_review','superseded_by_split',
                     'semantic_revision_required','normalization_required','evidence_insufficient','expression_review','review_incomplete','source_review'}
     if (decision.get('scope_policy_decision') or {}).get('excluded_from_main_graph'):
         reasons.append('EXCLUDED_BY_SCOPE')
     if not (mode=='human' and decision.get('decision')=='human_accept'): blocked_states.add('reaudit_required')
+    if open_schema:
+        blocked_states -= {"pending_ontology_alignment", "awaiting_ontology_review", "awaiting_ontology_release",
+                           "schema_unresolved", "mapping_review"}
     if candidate.get("workflow_state") in blocked_states:
         reasons.append("CANDIDATE_WORKFLOW_NOT_ADMITTED")
     triple = candidate.get("triple") or {}
     qualifiers, statuses = triple.get("qualifiers") or {}, triple.get("qualifier_status") or {}
     if (not isinstance(qualifiers, dict) or not isinstance(statuses, dict)
-            or any(not isinstance(triple.get(k), str) for k in ("head", "tail", "relation_id", "tail_kind"))
-            or any(triple.get(k) is not None and not isinstance(triple[k], str) for k in ("head_type", "tail_type", "datatype", "unit", "language"))
+            or any(not isinstance(triple.get(k), str) for k in ("head", "tail", "tail_kind"))
+            or any(triple.get(k) is not None and not isinstance(triple[k], str) for k in ("head_type", "tail_type", "datatype", "unit", "language", "relation_id"))
             or any(v is not None and not isinstance(v, str) for v in qualifiers.values())
             or any(not isinstance(v, str) for v in statuses.values())
             or not isinstance(assessments, list) or any(not isinstance(a, dict) for a in assessments)):
@@ -76,20 +128,28 @@ def validate_admission(candidate, decision, ontology_release, source_snapshot, e
         # never silently turn equal display names into cross-document entities.
         expected = local_entity_id(candidate.get("document_id"), candidate.get("document_version"), triple.get(endpoint))
         if not triple.get(endpoint) or triple.get(endpoint + "_entity_id") != expected: reasons.append("ENTITY_IDENTITY_UNVERIFIED")
-    relation = RelationRegistry(ontology_release.ontology).resolve(triple.get("relation_id") or "")
-    if not relation["relation_id"] or relation["relation_id"] != triple.get("relation_id"): reasons.append("STANDARD_RELATION_ID_REQUIRED")
-    from schema.fact_identity import relation_semantic_hash
-    if candidate.get("fact_identity_version") not in {"fact_identity_v2","fact_identity_v3"} or triple.get("relation_semantic_hash") != relation_semantic_hash(ontology_release.ontology, triple.get("relation_id")):
+    if candidate.get("fact_identity_version") not in {"fact_identity_v2", "fact_identity_v3"}:
         reasons.append("RELATION_SEMANTIC_IDENTITY_UNVERIFIED")
-    if triple.get("tail_kind") not in {"entity", "literal"}: reasons.append("TAIL_KIND_UNSUPPORTED")
-    from ontologyBuild.ontology_adapter import iter_classes
-    formal_classes = {c["id"] for c in iter_classes(ontology_release.ontology)}
-    if triple.get("head_type") not in formal_classes or (triple.get("tail_kind") == "entity" and triple.get("tail_type") not in formal_classes):
-        reasons.append("STANDARD_ENDPOINT_TYPE_REQUIRED")
+    if triple.get("tail_kind") not in {"entity", "literal"}:
+        reasons.append("TAIL_KIND_UNSUPPORTED")
+    if open_schema:
+        if not str(triple.get("normalized_relation") or "").strip():
+            reasons.append("RELATION_EXPRESSION_MISSING")
+    else:
+        relation = RelationRegistry(ontology_release.ontology).resolve(triple.get("relation_id") or "")
+        if not relation["relation_id"] or relation["relation_id"] != triple.get("relation_id"): reasons.append("STANDARD_RELATION_ID_REQUIRED")
+        from schema.fact_identity import relation_semantic_hash
+        if triple.get("relation_semantic_hash") != relation_semantic_hash(ontology_release.ontology, triple.get("relation_id")):
+            reasons.append("RELATION_SEMANTIC_IDENTITY_UNVERIFIED")
+        from ontologyBuild.ontology_adapter import iter_classes
+        formal_classes = {c["id"] for c in iter_classes(ontology_release.ontology)}
+        if triple.get("head_type") not in formal_classes or (triple.get("tail_kind") == "entity" and triple.get("tail_type") not in formal_classes):
+            reasons.append("STANDARD_ENDPOINT_TYPE_REQUIRED")
     if triple.get("tail_kind") == "literal":
         if not triple.get("datatype") or triple.get("value") is None or isinstance(triple.get("value"), (dict, list)):
             reasons.append("TYPED_LITERAL_INCOMPLETE")
-    guard = OntologyGuard(load_snapshot(ontology_release.ontology)).check(candidate)
+    from .ontology_guard import disabled_check
+    guard = disabled_check() if open_schema else OntologyGuard(load_snapshot(ontology_release.ontology)).check(candidate)
     if guard["status"] != "pass": reasons.append("ONTOLOGY_GUARD_NOT_PASS")
     try:
         validate_snapshot(source_snapshot["source_snapshot"])
@@ -112,8 +172,13 @@ def validate_admission(candidate, decision, ontology_release, source_snapshot, e
     from evidence.units import can_support
     if any(i['evidence_id'] in supports and not can_support(i) for i in verified.get('items',[])):
         reasons.append('NON_SUBSTANTIVE_SOURCE_CANNOT_SUPPORT_FACT')
+    batch = decision.get('admission_basis') == 'batch_screening_v2'
     scoped = bool(triple.get('semantic_context')) or any(a.get('knowledge_scope') for a in assessments)
-    if scoped:
+    if batch:
+        if any(a.get('scope_status') != 'include' or a.get('expression_status') != 'standard'
+               for a in assessments if a.get('role') == 'support'):
+            reasons.append('BATCH_THREE_AXIS_APPROVAL_REQUIRED')
+    elif scoped:
         from .scope_policy import DEFAULT_POLICY
         policy=(decision.get('admission_policy') or {}).get('scope_policy') or DEFAULT_POLICY
         scopes={a.get('knowledge_scope') for a in assessments if a.get('role')=='support'}
@@ -134,7 +199,12 @@ def validate_admission(candidate, decision, ontology_release, source_snapshot, e
         if expressions!={'faithful'}: reasons.append('FAITHFUL_EXPRESSION_CONFIRMATION_REQUIRED')
     if any(a.get("role") == "counter" for a in assessments): reasons.append("UNRESOLVED_COUNTEREVIDENCE")
     final = decision.get("decision")
-    if final == "auto_accept":
+    if final == "auto_accept" and batch:
+        if mode != "active" or not open_schema or not policy.get("auto_routing_enabled") or not policy.get("auto_accept_enabled"):
+            reasons.append("AUTOMATIC_ADMISSION_DISABLED")
+        if not decision.get("batch_screening_policy_hash") or not decision.get("batch_id"):
+            reasons.append("EXACT_BATCH_APPROVAL_REQUIRED")
+    elif final == "auto_accept":
         policy = decision.get("admission_policy") or {}
         threshold = policy.get("accept_threshold")
         probability = decision.get("calibrated_probability")
@@ -170,8 +240,8 @@ def validate_admission(candidate, decision, ontology_release, source_snapshot, e
         if decision.get("source") != "human_confirmed" or not decision.get("human_bundle_id"):
             reasons.append("BOUND_HUMAN_BUNDLE_REQUIRED")
     else: reasons.append("DECISION_DOES_NOT_ADMIT")
-    try: fact_key = fact_key_for(candidate)
-    except (ValueError, TypeError, OverflowError): fact_key = "provisional:invalid_literal"
+    try: fact_key = candidate["fact_key"] if open_schema else fact_key_for(candidate)
+    except (KeyError, ValueError, TypeError, ArithmeticError): fact_key = "provisional:invalid_literal"
     if not candidate.get("fact_key") or candidate["fact_key"] != fact_key or fact_key.startswith("provisional:"):
         reasons.append("CANONICAL_FACT_KEY_MISMATCH")
     return AdmissionResult(not reasons, sorted(set(reasons)), verified, assessments, guard, fact_key)
@@ -192,10 +262,12 @@ def verify_candidate_release(candidate, release):
             raise ValueError('ontology release binding mismatch: '+candidate_key)
 
 
-def load_admission_artifacts(repository, candidate):
+def load_admission_artifacts(repository, candidate, *, open_schema=False):
     manifest = repository.get_run(candidate["run_id"])
-    release = load_release(candidate_release_path(candidate, manifest))
-    verify_candidate_release(candidate, release)
+    release = None
+    if not open_schema:
+        release = load_release(candidate_release_path(candidate, manifest))
+        verify_candidate_release(candidate, release)
     document = load_document_index(manifest["document_path"], candidate.get("source_index_hash"), require_verified=True)
     return release, document
 

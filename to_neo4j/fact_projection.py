@@ -1,6 +1,7 @@
 """Fenced desired-state projection. Every mutation for one candidate is atomic."""
 import hashlib
 from review_agent.contracts import canonical_json
+from review_agent.synonym_normalizer import normalize_entity, open_relation_hash
 from schema.fact_identity import literal_identity
 
 
@@ -25,18 +26,25 @@ def anchor_key(evidence):
 def prepare(contribution):
     candidate, decision = contribution["candidate"], contribution["decision"]
     t = candidate["triple"]
+    normalized = t.get("normalized_relation") or t.get("surface_relation") or t.get("relation")
+    relation_id = t.get("relation_id") or normalized
+    if not relation_id:
+        raise ValueError("graph projection requires a relation")
+    semantic_hash = t.get("relation_semantic_hash") or open_relation_hash(normalize_entity(normalized or relation_id))
     literal = literal_identity(t) if t.get("tail_kind") == "literal" else None
     return {"fact_key": candidate["fact_key"], "candidate_id": candidate["candidate_id"], "revision": candidate["revision"],
             "contribution_key": f"{candidate['candidate_id']}:{candidate['revision']}:{decision['decision_id']}",
             "decision_id": decision["decision_id"], "decision_version": decision["decision_version"],
             "head_key": t["head_entity_id"], "head": t["head"], "head_type": t.get("head_type"),
             "tail_key": t.get("tail_entity_id") if literal is None else None, "tail": t.get("tail"), "tail_type": t.get("tail_type"),
-            "tail_kind": t.get("tail_kind", "entity"), "relation_id": t["relation_id"], "relation_semantic_hash": t["relation_semantic_hash"],
+            "tail_kind": t.get("tail_kind", "entity"), "relation_id": relation_id, "relation_semantic_hash": semantic_hash,
+            "normalized_relation": t.get("normalized_relation"), "surface_relation": t.get("surface_relation"),
+            "normalization_source": t.get("normalization_source"),
             "qualifiers_json": canonical_json(t["qualifiers"]), "qualifier_status_json": canonical_json(t["qualifier_status"]),
             "literal_json": canonical_json(literal) if literal else None,
             "literal_key": hashlib.sha256(canonical_json(literal).encode()).hexdigest() if literal else None,
-            "direct_edge": direct_edge_eligible(t), "release_id": candidate["ontology_release_id"],
-            "ontology_version": candidate["ontology_version"], "profile_hash": candidate["profile_hash"],
+            "direct_edge": direct_edge_eligible(t), "release_id": candidate.get("ontology_release_id") or "",
+            "ontology_version": candidate.get("ontology_version") or "open_schema", "profile_hash": candidate.get("profile_hash") or "",
             "document_id": candidate.get("document_id"), "document_version": candidate.get("document_version"),
             "bundle_hash": contribution["bundle_hash"]}
 

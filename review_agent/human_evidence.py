@@ -2,7 +2,7 @@
 import json
 import hashlib
 from uuid import uuid4
-from .admission import load_admission_artifacts, validate_admission
+from .admission import allows_open_relations, load_admission_artifacts
 from .contracts import sha256_json
 from .repository import ConflictError, UnprocessableEntityError
 from evidence.verification import make_evidence_bundle, verify_evidence_bundle
@@ -26,12 +26,13 @@ def source_span(index, start, end):
         "offset_basis": "canonical_document", "start": start, "end": end, "quote": text[start:end], "retrieval_level": "human_selected"}
 
 
-def create_human_bundle(repository, request):
+def create_human_bundle(repository, request, *, admission_policy=None):
     candidate = repository.get_candidate(str(request.get("candidate_id") or ""))
     fact_only = request.get("fact_only") is True
     if candidate["revision"] != request.get("revision") or candidate["row_version"] != request.get("expected_row_version"):
         raise ConflictError("candidate revision/row_version changed before manual evidence selection")
-    try: release, document = load_admission_artifacts(repository, candidate)
+    open_schema = (admission_policy or {}).get("ontology_guard_enabled") is False if fact_only else allows_open_relations(admission_policy)
+    try: _, document = load_admission_artifacts(repository, candidate, open_schema=open_schema)
     except (ValueError, KeyError, OSError) as exc: raise UnprocessableEntityError("verified release and canonical source required: " + str(exc)) from exc
     items, assessments, material_counters, binding = [], [], set(), {}
     if request.get("audit_id"):
@@ -118,6 +119,9 @@ def create_human_bundle(repository, request):
         "reviewer": request.get("reviewer", "local_operator")}
     if fact_only:
         bundle["fact_confirmation_only"] = True
+    elif admission_policy:
+        bundle["admission_policy"] = admission_policy
+        bundle["relation_normalization"] = repository.reviewed_relation_fields(candidate, admission_policy)
     bundle["bundle_hash"] = sha256_json({k: v for k, v in bundle.items() if k not in {"bundle_id", "bundle_hash"}})
     repository.save_admission_bundle(bundle, expected_row_version=candidate["row_version"])
     return bundle

@@ -35,7 +35,9 @@ class FeedbackService:
             submitted["valid_for_kg"] = 1
             if submitted.get("source_support") not in {None, "supported"}: raise UnprocessableEntityError("accept requires human-confirmed source support")
             submitted.setdefault("source_support", "supported")
-            if submitted.get('schema_valid')==0 or submitted.get('task_relevance')==0:
+            from .admission import allows_open_relations, relation_review_policy
+            if (submitted.get('schema_valid')==0 and not allows_open_relations(relation_review_policy(self.config))
+                    or submitted.get('task_relevance')==0):
                 raise UnprocessableEntityError('accept conflicts with the submitted schema/task annotation')
         elif action == "reject":
             if not reason:
@@ -75,7 +77,8 @@ class FeedbackService:
         request["labels"] = self._labels(request)
         # Repository resolves idempotency/CAS before the shared gate loads the
         # actual immutable release. A caller-supplied guard cannot grant admission.
-        event = self.repository.apply_human_feedback(request)
+        from .admission import relation_review_policy
+        event = self.repository.apply_human_feedback(request, admission_policy=relation_review_policy(self.config))
         from .experience import learn_feedback
         try:learning=learn_feedback(self.config,self.repository,event)
         except Exception as exc:

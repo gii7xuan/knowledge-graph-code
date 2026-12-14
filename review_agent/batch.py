@@ -30,7 +30,7 @@ def configured_members(config):
 def versions_for(config):
     from .memory_scope import resolve_scope,scope_hash
     from .vote_weighting import policy_from_config
-    versions = {"mode":config.get('mode','shadow'),"prompt_version": PROMPT_VERSION, "response_contract_version": CONTRACT_VERSION,
+    versions = {"mode":config.get('mode','active'),"prompt_version": PROMPT_VERSION, "response_contract_version": CONTRACT_VERSION,
             "prompt_hash": PROMPT_HASH,
             "response_contract_hash": sha256_json(RESPONSE_SCHEMA),
             "committee_policy_hash": sha256_json(policy_from_config(config)),
@@ -115,15 +115,17 @@ def _execute_candidate_payload(payload, cache=None):
             documents[doc_key] = document
 
         candidate = repository.get_revision(payload["candidate_id"], payload["revision"])
-        onto_path = candidate.get("ontology_path") or manifest["ontology_path"]
-        onto_ver = candidate.get("ontology_version") or manifest.get("ontology_hash")
-        onto_key = (onto_path, onto_ver)
-        snapshots = cache.setdefault("ontology_snapshots", {})
-        snapshot = snapshots.get(onto_key)
-        if snapshot is None:
-            snapshot = load_snapshot(onto_path, onto_ver)
-            snapshots[onto_key] = snapshot
-        guard = OntologyGuard(snapshot)
+        guard = None
+        if (config.get("ontology_guard") or {}).get("enabled", True):
+            onto_path = candidate.get("ontology_path") or manifest["ontology_path"]
+            onto_ver = candidate.get("ontology_version") or manifest.get("ontology_hash")
+            onto_key = (onto_path, onto_ver)
+            snapshots = cache.setdefault("ontology_snapshots", {})
+            snapshot = snapshots.get(onto_key)
+            if snapshot is None:
+                snapshot = load_snapshot(onto_path, onto_ver)
+                snapshots[onto_key] = snapshot
+            guard = OntologyGuard(snapshot)
 
         calibration = config.get("calibration") or {}
         root = Path(__file__).resolve().parents[1]
@@ -224,7 +226,13 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
     configured=_configured_validators(config)
     from .reliability_store import freeze_batch_reliability
     config=freeze_batch_reliability(repository,config,configured)
-    from .batch_review import policy_hash as screening_hash, run_screening, settings as screening_settings
+    from .batch_review import WAITING, policy_hash as screening_hash, run_screening, settings as screening_settings
+    guard_enabled = (config.get("ontology_guard") or {}).get("enabled", True)
+
+    def waits_for_ontology(candidate):
+        return candidate.get("workflow_state") in WAITING and (
+            guard_enabled or bool(candidate.get("pending_extension_id")))
+
     screening = (screening_settings(config) if _worker_target is None
                  and (candidate_ids is None or len(candidate_ids) > 1) else None)
     if screening and screening["batch"].get("enabled"):
@@ -262,13 +270,12 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
             if on_progress and time.monotonic() - last_report >= 1:
                 on_progress(preparing(index))
                 last_report = time.monotonic()
-            if (candidate.get("human_status") == "confirmed" or candidate.get("workflow_state") in
-                    {"pending_ontology_alignment", "awaiting_ontology_review", "awaiting_ontology_release"}):
+            if candidate.get("human_status") == "confirmed" or waits_for_ontology(candidate):
                 skipped += 1
                 continue
             candidate_id, revision = candidate["candidate_id"], candidate["revision"]
             if screening and (not force or job_id) and repository.has_batch_screening(connection,
-                    candidate_id, revision, screening_policy_hash, config.get("mode", "shadow"), job_id=job_id if force else None):
+                    candidate_id, revision, screening_policy_hash, config.get("mode", "active"), job_id=job_id if force else None):
                 skipped += 1
                 continue
             if not force:
@@ -462,8 +469,7 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
                 candidate = pending[index]
                 index += 1
                 current = repository.get_candidate(candidate["candidate_id"])
-                if (current.get("human_status") == "confirmed" or current.get("workflow_state") in
-                        {"pending_ontology_alignment", "awaiting_ontology_review", "awaiting_ontology_release"}):
+                if current.get("human_status") == "confirmed" or waits_for_ontology(current):
                     state["skipped"] += 1
                     state["selected"] -= 1
                     continue

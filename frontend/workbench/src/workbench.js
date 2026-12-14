@@ -2,7 +2,7 @@ export const buckets = { auto_accept: '自动通过', auto_revise: '自动修订
   human_confirm: '人工已通过（事实）', human_accept: '人工已通过', rejected: '已拒绝' };
 export const ontologyLabels = { published: '已发布', building: '构建中', unbuilt: '未构建' };
 export const tripleFor = item => item?.triple || item?.candidate?.triple || item || {};
-export const relationFor = item => { const t = tripleFor(item); return t.relation_label || t.surface_relation || t.relation || t.relation_id || '—'; };
+export const relationFor = item => { const t = tripleFor(item); return t.normalized_relation || t.relation_label || t.surface_relation || t.relation || t.relation_id || '—'; };
 export const decisionFor = item => item?.latest_decision?.final_decision || item?.latest_decision?.decision || item?.decision
   || ({ accepted: 'human_accept', confirmed: 'human_confirm', rejected: 'human_reject' }[item?.human_status]) || item?.workflow_state || '待审核';
 export const decisionLabel = item => ({ ...buckets, human_accept: '人工已通过', human_reject: '人工已拒绝',

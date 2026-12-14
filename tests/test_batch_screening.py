@@ -21,7 +21,7 @@ from tests.test_source_candidate_v4 import ONTOLOGY, raw_candidate
 
 def vote(cid, direction="valid", quote="A relates B."):
     return {"candidate_id": cid, "source_status": "supported" if direction == "valid" else "contradicted",
-            "expression_status": "standard", "mapping_status": "valid", "scope_status": "include",
+            "expression_status": "standard", "scope_status": "include",
             "verdict": direction, "confidence": .98, "evidence_quote": quote, "suggested_fix": None,
             "reason_codes": []}
 
@@ -141,39 +141,168 @@ class BatchScreeningTests(unittest.TestCase):
         self.assertTrue(report["sample_alert"])
         self.assertEqual(len(remaining), 1)
 
-    def test_two_source_votes_can_handoff_unresolved_mapping_without_admission(self):
-        self.config["ontology_guard"] = {"require_explicit_mapping": True}
-        candidate = self.candidate(0)
-        candidate["triple"]["relation_id"] = None
-        candidate["fact_key"] = fact_key_for(candidate)
-        item, = self.install(candidate)
+    def test_open_synonyms_share_screening_and_project_one_fact(self):
+        self.config.update(ontology_guard={"enabled": False}, synonym_normalization={"enabled": True})
+        self.config["routing"].update(auto_routing_enabled=True, auto_accept_enabled=True)
+        first, second = self.candidate(0), self.candidate(1)
+        for candidate, surface in [(first, "由...组成"), (second, "由…构成")]:
+            candidate.update(fact_key_state="provisional")
+            candidate["triple"].update(relation_id=None, relation_semantic_hash=None, surface_relation=surface)
+            candidate["fact_key"] = fact_key_for(candidate)
+        candidates = self.install(first, second)
+
         def respond(payload):
-            return {"results": [{**vote(c["candidate_id"]), "mapping_status": "unmapped", "verdict": "uncertain"}
-                                for c in payload["candidates"]]}
-        voters = self.voters([respond] * 3)
-        remaining, report = self.screen([item], voters)
+            self.assertNotIn("ontology", payload)
+            self.assertEqual(len(payload["candidates"]), 1)
+            self.assertNotIn("ontology_relation", payload["candidates"][0])
+            return {"results": [vote(payload["candidates"][0]["candidate_id"])]}
+
+        remaining, report = self.screen(candidates, self.voters([respond] * 3))
         self.assertEqual(remaining, [])
-        self.assertEqual(report["mapping_review"], 1)
-        decision = self.repo.latest_decision(item["candidate_id"])
-        self.assertEqual(decision["workflow_state"], "mapping_review")
-        self.assertEqual(len(decision["batch_observations"]), 2)
-        self.assertFalse(decision["independent_review_completed"])
+        self.assertEqual(report["model_calls"], 1)
+        self.assertEqual(report["deduplicated"], 1)
 
-    def test_relaxed_mapping_sends_screened_fact_to_standard_review(self):
+        from to_neo4j.fact_projection import prepare
+        projections = []
+        for candidate in candidates:
+            cid = candidate["candidate_id"]
+            self.assertEqual(self.repo.latest_decision(cid)["decision"], "auto_accept")
+            current = self.repo.get_candidate(cid)["triple"]
+            self.assertEqual(current["surface_relation"], candidate["triple"]["surface_relation"])
+            self.assertEqual(current["normalized_relation"], "组成")
+            self.assertEqual(current["normalization_source"], "project_synonym")
+            state = self.repo.current_admitted_contributions(cid)
+            self.assertEqual(state["admission_reasons"], [])
+            contribution = deepcopy(state["desired"][0])
+            for key in ("ontology_release_id", "ontology_version", "profile_hash"):
+                contribution["candidate"].pop(key, None)
+            projected = prepare(contribution)
+            self.assertEqual(projected["ontology_version"], "open_schema")
+            projections.append(projected)
+        self.assertEqual({v["fact_key"] for v in projections}, {projections[0]["fact_key"]})
+        self.assertEqual({v["relation_id"] for v in projections}, {"组成"})
+        self.assertEqual({v["relation_semantic_hash"] for v in projections}, {projections[0]["relation_semantic_hash"]})
+
+    def test_normalizer_prefers_project_terms_and_uses_book_aliases_before_open_surface(self):
+        from review_agent.synonym_normalizer import normalizer_for
+        self.ontology["synonym_mapping"] = {"引发": "R", "独有谓词": "R"}
+        self.ontology["object_properties"]["R"].update(label="触发", aliases=["可触发"])
+        ontology_path = self.folder / "aliases.json"
+        ontology_path.write_text(json.dumps(self.ontology), encoding="utf-8")
+        normalizer = normalizer_for({}, ontology_path.resolve())
+        self.assertEqual(normalizer.normalize_relation(" 引发 "), ("导致", "project_synonym"))
+        self.assertEqual(normalizer.normalize_relation("独有谓词"), ("触发", "book_ontology_alias"))
+        self.assertEqual(normalizer.normalize_relation("可触发"), ("触发", "book_ontology_alias"))
+        self.assertEqual(normalizer.normalize_relation(" ＯＰＥＮ　relation "), ("open relation", "open_surface"))
+
+    def test_uncertain_open_relation_reaches_standard_review(self):
+        self.config["ontology_guard"] = {"enabled": False}
         candidate = self.candidate(0)
         candidate["triple"]["relation_id"] = None
         candidate["fact_key"] = fact_key_for(candidate)
         item, = self.install(candidate)
 
         def respond(payload):
-            return {"results": [{**vote(c["candidate_id"]), "mapping_status": "unmapped", "verdict": "uncertain"}
-                                for c in payload["candidates"]]}
+            return {"results": [{**vote(c["candidate_id"]), "source_status": "insufficient",
+                                "verdict": "uncertain"} for c in payload["candidates"]]}
 
         remaining, report = self.screen([item], self.voters([respond] * 3))
-        self.assertEqual(report["mapping_review"], 0)
+        self.assertEqual(report["settled"], 0)
         self.assertEqual(remaining[0]["candidate_id"], item["candidate_id"])
-        self.assertEqual(len(remaining[0]["_batch_screening"]["observations"]), 2)
+        self.assertEqual(len(remaining[0]["_batch_screening"]["observations"]), 3)
         self.assertIsNone(self.repo.latest_decision(item["candidate_id"]))
+
+    def test_single_review_admits_open_relation_without_ontology_payload(self):
+        from review_agent.open_review import PROMPT_VERSION
+        from review_agent.orchestrator import ReviewOrchestrator
+        from review_agent.response_contract_v8 import CHECK_NAMES
+
+        candidate = self.candidate(0)
+        candidate["triple"].update(relation_id=None, relation_semantic_hash=None, surface_relation=" ＲＥＬＡＴＥＳ ")
+        candidate["fact_key_state"] = "provisional"
+        candidate["fact_key"] = fact_key_for(candidate)
+        item, = self.install(candidate)
+        def respond(payload):
+            from review_agent.input_delivery import unpack
+            payload = unpack(payload)
+            self.assertNotIn("ontology_context", payload)
+            self.assertNotIn("mapping_preflight", payload)
+            self.assertNotIn("ontology_check", payload)
+            self.assertNotIn("relation_id", payload["candidate"]["triple"])
+            self.assertNotIn("relation_id", payload["field_standardization"]["original_expression"])
+            self.assertNotIn("mapping", {t["check"] for t in payload["claim_review_context"]["targets"]})
+            eid = payload["evidence"][0]["evidence_id"]
+            dimensions = {check: {"status": "pass", "evidence_ids": [eid], "note": "Source confirms the claim."}
+                          for check in CHECK_NAMES if check != "mapping"}
+            dimensions["triple_support"]["status"] = "supported"
+            dimensions["knowledge_scope"]["status"] = "general"
+            return {"dimensions": dimensions, "expression_findings": [],
+                    "evidence_assessments": [{"evidence_id": eid, "role": "support", "note": "Direct statement."}],
+                    "primary_evidence_ids": [eid], "counterevidence_reviewed_ids": [],
+                    "requested_context": None, "suggested_revision": None}
+
+        config = {"mode": "active", "ontology_guard": {"enabled": False}, "mapping_preflight": {"enabled": True},
+                  "synonym_normalization": {"enabled": True}, "memory": {"enabled": False},
+                  "validator_contract_version": "validator_response_v8",
+                  "consensus": {"committee_size": 3, "required_votes": 3, "minimum_distinct_families": 3},
+                  "routing": {"auto_routing_enabled": True, "auto_accept_enabled": True, "cold_start_fallback_enabled": True}}
+        production = json.loads(Path("config/review_agent.json").read_text(encoding="utf-8"))
+        config.update({key: production[key] for key in ("review_input_delivery", "review_evidence_selection",
+                       "vote_weighting", "dispute_review", "scope_policy", "validator_prompt_version", "ontology_guard")})
+        orchestrator = ReviewOrchestrator(self.repo, None, self.voters([respond] * 3), config=config)
+        result = orchestrator.audit_candidate(item["candidate_id"], item["revision"], self.index)
+        audit = self.repo.get_audit(item["candidate_id"], result["audit_id"])
+        self.assertEqual(audit["rounds"][0]["prompt_version"], PROMPT_VERSION)
+        self.assertEqual([v["response_status"] for v in audit["votes"]], ["ok"] * 3, audit["votes"])
+        self.assertEqual(result["decision"], "auto_accept", (result["reason_codes"], result.get("admission")))
+        self.assertEqual(result["review_axes"]["mapping"]["status"], "not_applicable")
+        state = self.repo.current_admitted_contributions(item["candidate_id"])
+        self.assertEqual(state["admission_reasons"], [])
+        self.assertEqual(state["desired"][0]["candidate"]["triple"]["normalized_relation"], "relates")
+
+    def test_manual_acceptance_of_open_relation_preserves_the_source_revision(self):
+        from review_agent.feedback import FeedbackService
+        candidate = self.candidate(0)
+        triple = candidate["triple"]
+        triple.update(relation_id=None, relation_semantic_hash=None, surface_relation="  Relates  ")
+        candidate["fact_key_state"] = "provisional"
+        candidate["fact_key"] = fact_key_for(candidate)
+        item, = self.install(candidate)
+        config = {"ontology_guard": {"enabled": False}, "synonym_normalization": {"enabled": True}}
+        result = FeedbackService(self.repo, config=config).submit({
+            "candidate_id": item["candidate_id"], "revision": 1, "expected_row_version": item["row_version"],
+            "idempotency_key": "open-human-accept", "action": "accept",
+            "scope_review": {"knowledge_scope": "general", "expression_status": "faithful",
+                             "note": "The statement expresses reusable knowledge."},
+            "spans": [{"quote": "A relates B.", "role": "support", "note": "Original statement confirms the fact."}],
+        })
+        self.assertEqual(result["candidate"]["triple"]["normalized_relation"], "relates")
+        self.assertNotIn("normalized_relation", self.repo.get_revision(item["candidate_id"], 1)["triple"])
+        self.assertEqual(len(self.repo.current_admitted_contributions(item["candidate_id"])["desired"]), 1)
+
+    def test_durable_worker_dispatches_the_v2_batch_contract(self):
+        from unittest.mock import Mock
+        from review_agent.batch_protocol import TASK_TYPE, VERSION, RESPONSE_SCHEMA
+        from review_agent.output_structure import resolve_profile
+        from review_agent.request_pool import POOL_SUPPORTED_TASK_TYPES
+        from review_agent.request_worker import execute
+        self.assertIn(TASK_TYPE, POOL_SUPPORTED_TASK_TYPES)
+        client = MockLLMClient(lambda packet: {"results": [vote("candidate")]}, model_id="mock", model_family="mock")
+        slot = {"id": "judge_c", "model_id": "mock", "model_family": "mock", "model_identity": "mock"}
+        repo = Mock()
+        repo.service_pause.return_value = None
+        repo.request_attempt.return_value = {"state": "running", "deadline_at": float("inf"), "started_at": 0,
+            "metadata": {"service_key": "synthetic", "proposal": {"batch_id": "batch",
+                "input": {"version": VERSION, "sources": [{"source_id": "source", "text": "A relates B."}],
+                          "candidates": [{"candidate_id": "candidate", "source_id": "source"}]},
+                "output_transport": resolve_profile({**slot, "client": client}, {}, RESPONSE_SCHEMA)}}}
+        with (patch("review_agent.request_worker.ReviewRepository", return_value=repo),
+              patch("review_agent.request_worker.OpenAICompatibleClient", return_value=client)):
+            execute({"database": "synthetic", "attempt_id": "attempt", "client": {}, "voter": slot,
+                     "max_output_tokens": 512, "task_type": TASK_TYPE, "owner": "owner"})
+        saved_vote = repo.finish_request_attempt.call_args.args[2]
+        self.assertEqual(saved_vote["response_status"], "ok")
+        self.assertEqual(saved_vote["usable_results"], {"candidate": vote("candidate")})
 
     def test_duplicate_wire_ids_and_unfrozen_quotes_are_ignored(self):
         raw = {"results": [vote("first"), vote("first"), vote("second", quote="invented")]}
