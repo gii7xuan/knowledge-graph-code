@@ -128,6 +128,8 @@ export function acceptanceErrorMessage(error) {
   const text = error?.message || '提交失败，请稍后重试。';
   if (error?.status === 409) return '候选或审核版本已更新，请刷新并重新核对证据后再提交。';
   const messages = [
+    ['typed literal requires datatype and value', '请在编辑窗口填写属性值和数据类型。'],
+    ['literal value must be a finite scalar', '属性值须为文本、布尔值或有限数字。'],
     ['select nonempty evidence IDs', '请至少勾选一条当前审核提案的证据，标为“支持”并填写依据。'],
     ['material counterevidence must remain', '模型提出的反证不能省略，请勾选并填写处置依据。'],
     ['candidate expression issues require', '候选表述仍需修订，请先“保存修改并复审”。'],

@@ -11,7 +11,7 @@ const emit = defineEmits(['decision', 'edit', 'reaudit', 'navigate']);
 const note = ref(''), quote = ref(''), role = ref(''), scope = ref(''), faithful = ref(false), context = ref(''), contextError = ref(''), contextBusy = ref(false);
 const occurrence = ref(null), selectedAnchor = ref(null);
 const selections = reactive({});
-const showValidation = ref(''), feedback = ref(null);
+const showValidation = ref(''), feedback = ref(null), decisionNote = ref(null);
 const packet = computed(() => withReviewAudit(props.item, props.audit));
 const proposalReady = computed(() => { const a = packet.value.audit_summary; return a?.status === 'completed' && a.selected_round_id && a.selected_proposal_digest && a.selected_evidence_hash && (!a.revision || a.revision === props.item.revision); });
 const t = computed(() => tripleFor(props.item));
@@ -43,10 +43,18 @@ function draft() {
     annotation: { knowledge_scope: scope.value, expression_status: faithful.value ? 'faithful' : 'unresolved' }, annotation_note: note.value };
 }
 function selectSource(anchor) { selectedAnchor.value = anchor; quote.value = anchor.quote; occurrence.value = null; }
-const validation = computed(() => prepareAcceptance(packet.value, draft(), { factOnly: showValidation.value === 'confirm' }));
+const validation = computed(() => ['accept', 'confirm'].includes(showValidation.value)
+  ? prepareAcceptance(packet.value, draft(), { factOnly: showValidation.value === 'confirm' })
+  : null);
+const missingRejectionReason = computed(() => showValidation.value === 'reject' && !note.value.trim());
 async function decide(decision) {
-  showValidation.value = ['accept', 'confirm'].includes(decision) ? decision : '';
-  if (showValidation.value && !validation.value.ok) { await nextTick(); feedback.value?.scrollIntoView({ block: 'nearest' }); return; }
+  showValidation.value = decision;
+  if (missingRejectionReason.value) {
+    await nextTick();
+    decisionNote.value?.focus();
+    return;
+  }
+  if (validation.value && !validation.value.ok) { await nextTick(); feedback.value?.scrollIntoView({ block: 'nearest' }); return; }
   emit('decision', decision, draft());
 }
 async function expand(id) { if (!id) return; contextBusy.value = true; contextError.value = ''; const selectedId = props.item.candidate_id; try { const d = await api(`/api/triplets/evidence/${encodeURIComponent(id)}/context`); if (props.item.candidate_id === selectedId) context.value = typeof d.context === 'string' ? d.context : JSON.stringify(d.context, null, 2); } catch (e) { contextError.value = e.message; } finally { contextBusy.value = false; } }
@@ -68,8 +76,11 @@ const verdicts = { accept: '同意通过', auto_accept: '同意通过', revise: 
       </div>
       <label>规范原文引文<textarea v-model="quote" placeholder="选择上方原文，或粘贴完整引文" /></label>
       <label v-if="!selectedAnchor || selectedAnchor.quote !== quote">重复引文的位置（可选）<input v-model.number="occurrence" type="number" min="1" placeholder="例如 2 表示第二次出现" /></label>
-      <label>引文角色<select v-model="role"><option value="">请选择</option><option value="support">支持</option><option value="context">上下文</option><option value="counter">反驳</option></select></label></div><label class="decision-note">人工判断依据<textarea v-model="note" placeholder="说明通过、修订或驳回的依据" /></label><div v-if="t.semantic_context && !blockers.length" class="control-stack"><label>知识收录范围<select v-model="scope"><option value="">请确认范围</option><option v-for="(title, key) in { general: '一般知识', conditional: '条件性知识', local_definition: '局部符号约定', example: '示例', derivation: '推导步骤' }" :key="key" :value="key">{{ title }}</option></select></label><label class="check-label"><input v-model="faithful" type="checkbox" />确认候选表述完整忠实</label></div>
-    </div><div ref="feedback" class="section-pad" aria-live="polite"><div v-if="actionError || (showValidation && !validation.ok)" class="alert error" role="alert"><strong>操作未完成</strong><p v-if="actionError">{{ actionError }}</p><ul v-if="showValidation && !validation.ok"><li v-for="issue in validation.issues" :key="issue.field + issue.message">{{ issue.message }}</li></ul></div><p v-if="savedMessage" class="alert" role="status">{{ savedMessage }}</p></div><footer class="decision-bar"><button v-if="canConfirm" class="primary" :disabled="busy" @click="decide('confirm')">{{ busy ? '正在处理…' : '确认事实并通过' }}</button>
-      <button v-if="!blockers.length && !['human_accept', 'auto_accept'].includes(humanDecision)" :disabled="busy" @click="decide('accept')">通过并加入入库队列</button><button :disabled="busy" @click="emit('edit')">编辑并复审</button><button class="danger" :disabled="busy || !note.trim()" @click="decide('reject')">驳回</button><button :disabled="busy" @click="emit('reaudit')">重新审核</button><button class="text-button" @click="emit('navigate', '/review-monitor?candidate_id=' + encodeURIComponent(item.candidate_id))">查看 Agent 详细时间线 ↗</button></footer>
+      <label>引文角色<select v-model="role"><option value="">请选择</option><option value="support">支持</option><option value="context">上下文</option><option value="counter">反驳</option></select></label></div><label class="decision-note">人工判断依据
+      <textarea ref="decisionNote" v-model="note" :aria-invalid="missingRejectionReason || undefined"
+        :aria-describedby="missingRejectionReason ? 'rejection-reason-error' : undefined" placeholder="填写判断依据，驳回时必填" />
+    </label><p v-if="missingRejectionReason" id="rejection-reason-error" class="error-text" role="alert">请填写驳回理由，再点击「驳回」。</p><div v-if="t.semantic_context && !blockers.length" class="control-stack"><label>知识收录范围<select v-model="scope"><option value="">请确认范围</option><option v-for="(title, key) in { general: '一般知识', conditional: '条件性知识', local_definition: '局部符号约定', example: '示例', derivation: '推导步骤' }" :key="key" :value="key">{{ title }}</option></select></label><label class="check-label"><input v-model="faithful" type="checkbox" />确认候选表述完整忠实</label></div>
+    </div><div ref="feedback" class="section-pad" aria-live="polite"><div v-if="actionError || (validation && !validation.ok)" class="alert error" role="alert"><strong>操作未完成</strong><p v-if="actionError">{{ actionError }}</p><ul v-if="validation && !validation.ok"><li v-for="issue in validation.issues" :key="issue.field + issue.message">{{ issue.message }}</li></ul></div><p v-if="savedMessage" class="alert" role="status">{{ savedMessage }}</p></div><footer class="decision-bar"><button v-if="canConfirm" class="primary" :disabled="busy" @click="decide('confirm')">{{ busy ? '正在处理…' : '确认事实并通过' }}</button>
+      <button v-if="!blockers.length && !['human_accept', 'auto_accept'].includes(humanDecision)" :disabled="busy" @click="decide('accept')">通过并加入入库队列</button><button :disabled="busy" @click="emit('edit')">编辑并复审</button><button class="danger" :disabled="busy" @click="decide('reject')">驳回</button><button :disabled="busy" @click="emit('reaudit')">重新审核</button><button class="text-button" @click="emit('navigate', '/review-monitor?candidate_id=' + encodeURIComponent(item.candidate_id))">查看 Agent 详细时间线 ↗</button></footer>
   </section>
 </template>

@@ -32,6 +32,10 @@ export async function submitReviewDecision(item, audit, decision, draft = {}, mo
     idempotency_key: globalThis.crypto?.randomUUID?.() || `review-${Date.now()}-${Math.random().toString(36).slice(2)}`,
     decision, comment: draft.comment || modifications?.note || '',
     reason_code: { accept: 'HUMAN_ACCEPT', confirm: 'HUMAN_FACT_CONFIRMED', reject: 'HUMAN_REJECT' }[decision] || 'REVISION_REQUIRED' };
+  if (decision === 'reject') {
+    payload.comment = payload.comment.trim();
+    if (!payload.comment) throw new Error('请填写驳回理由。');
+  }
   if (modifications) {
     const t = item.triple || item;
     payload.modifications = { head: modifications.head, surface_relation: modifications.relation,
@@ -39,7 +43,7 @@ export async function submitReviewDecision(item, audit, decision, draft = {}, mo
       relation_id: 'relation_id' in modifications ? modifications.relation_id || null
         : modifications.relation === (t.relation_label || t.surface_relation) ? t.relation_id || null : null,
       tail: modifications.tail };
-    for (const field of ['head_type', 'tail_type', 'qualifiers', 'qualifier_status']) {
+    for (const field of ['head_type', 'tail_type', 'datatype', 'value', 'unit', 'language', 'qualifiers', 'qualifier_status']) {
       if (field in modifications) payload.modifications[field] = modifications[field];
     }
   }

@@ -70,6 +70,37 @@ test('a different candidate revision or audit is never silently rebound to displ
   assert.equal(withReviewAudit(stale, audit).audit_summary.audit_id, 'audit');
 });
 
+test('editing a literal sends its datatype and typed value alongside the source expression', async () => {
+  const { item } = fixture();
+  for (const [datatype, value] of [['integer', '64'], ['integer', 0], ['boolean', false], ['string', '']]) {
+    const literal = { ...item, triple: { ...item.triple, tail_kind: 'literal' } };
+    await submitReviewDecision(literal, null, 'modify', {}, {
+      head: 'A', relation: '容量', tail: '原文数值', datatype, value, unit: 'MB', language: null,
+    }, async (path, payload) => {
+      assert.equal(path, '/api/triplets/decision');
+      assert.deepEqual(
+        Object.fromEntries(['tail', 'datatype', 'value', 'unit', 'language'].map(key => [key, payload.modifications[key]])),
+        { tail: '原文数值', datatype, value, unit: 'MB', language: null },
+      );
+      return { ok: true };
+    });
+  }
+});
+
+test('reject requires a reason and submits it with the selected candidate revision', async () => {
+  const { item, audit } = fixture();
+  const calls = [];
+  const request = async (path, payload) => { calls.push({ path, payload }); return { ok: true }; };
+  await assert.rejects(submitReviewDecision(item, audit, 'reject', { comment: '  ' }, null, request), /请填写驳回理由/);
+  assert.equal(calls.length, 0);
+  await submitReviewDecision(item, audit, 'reject', { comment: '  原文明示相反结论。  ' }, null, request);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].path, '/api/triplets/decision');
+  assert.equal(calls[0].payload.decision, 'reject');
+  assert.equal(calls[0].payload.comment, '原文明示相反结论。');
+  assert.equal(calls[0].payload.revision, item.revision);
+});
+
 test('fact confirmation sends an exact source span and retries with the same decision key', async () => {
   const { item } = fixture();
   const calls = [];
