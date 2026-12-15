@@ -284,16 +284,20 @@ def compute_proposed_route(*, guard, evidence, consensus, probability, gaps=None
         return branch('revise', 'auto_revise', ['MEDIUM_CONFIDENCE_REVISION'])
     return result('manual_review', ['AUTO_REVISE_UNRESOLVED' if count >= maximum else
                   'SOURCE_OR_EVIDENCE_UNRESOLVED' if admission_blocked else 'POLICY_THRESHOLD_NOT_MET'])
-def batch_screening_verdict(row, policy):
+NO_FIX_PLACEHOLDERS = {"", "无", "无需修改", "不需要修改", "none", "null", "n/a"}
+
+
+def batch_screening_verdict(row, policy, *, allow_insufficient_reject=False):
     """Return a settleable direction from one evidence-bound compact response."""
-    if not row or not row.get("evidence_quote") or row.get("suggested_fix"):
+    if not row or (row.get("suggested_fix") or "").strip().casefold() not in NO_FIX_PLACEHOLDERS:
         return None
     if (row["verdict"] == "valid" and row["confidence"] >= policy["fast_accept_min_confidence"]
+            and row.get("evidence_quote")
             and (row["source_status"], row["expression_status"], row["scope_status"])
             == ("supported", "standard", "include")):
         return "valid"
     if (row["verdict"] == "invalid" and row["confidence"] >= policy["fast_reject_min_confidence"]
-            and row["expression_status"] == "standard"
-            and (row["source_status"] == "contradicted" or row["scope_status"] == "exclude")):
+            and (row["source_status"] == "contradicted" or row["scope_status"] == "exclude"
+                 or (allow_insufficient_reject and row["source_status"] == "insufficient"))):
         return "invalid"
     return None

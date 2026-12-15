@@ -172,6 +172,7 @@ def execute_auto_revision(service, payload):
     from .revision_service import RevisionService
     from .admission import load_admission_artifacts
     from .case_budget import CaseBudget
+    from .model_settings import create_auto_revision_client, create_planner_client
     repository = service.repository
     if payload.get('_job_id') and payload.get('_job_lease_token'):
         from .repository import ReviewRepository
@@ -196,6 +197,8 @@ def execute_auto_revision(service, payload):
     if not routing.get('auto_routing_enabled') or not routing.get('auto_revise_enabled'):
         return repository.escalate_failed_revision_to_manual_review(candidate['candidate_id'], candidate['revision'],
             task['baseline_row_version'], task['task_id'], ['AUTOMATIC_ROUTE_DISABLED'])
+    direct_apply = (routing.get('direct_apply_auto_revision') is True and
+        (task['payload']['context'].get('admission_policy') or {}).get('direct_apply_auto_revision') is True)
     case = repository.ensure_case(candidate['candidate_id'], service.config.get('case_budget'))
     budget = CaseBudget(service.config.get('budget') or {}, repository, [case],
                         task_type='auto_revise', task_id=task['task_id'])
@@ -207,7 +210,6 @@ def execute_auto_revision(service, payload):
             from .orchestrator import ReviewOrchestrator
             from .ontology_guard import OntologyGuard, load_snapshot
             from .cli import _configured_validators
-            from .model_settings import create_planner_client
             orchestrator = ReviewOrchestrator(repository, OntologyGuard(load_snapshot(release.ontology)),
                 _configured_validators(service.config), config=service.config,
                 planner_client=create_planner_client(service.config))
@@ -235,7 +237,10 @@ def execute_auto_revision(service, payload):
             draft_payload['output_schema']=draft_schema()
             planner_timeout=float((service.config.get('planner') or {}).get('http_timeout_seconds',
                 (service.config.get('budget') or {}).get('planner_timeout_seconds',120)))
-            record = model_task(repository, orchestrator.planner_client, candidate, task['task_id'], 'revision_draft',
+            draft_client = orchestrator.planner_client
+            if draft_client is None:
+                draft_client = create_auto_revision_client(service.config, orchestrator.validators)
+            record = model_task(repository, draft_client, candidate, task['task_id'], 'revision_draft',
                 draft_payload,budget,timeout_seconds=planner_timeout)
             if record.get('response_status') != 'ok':
                 raise ValueError('automatic draft unavailable: ' + str(record.get('error', 'unknown response')))
@@ -253,12 +258,11 @@ def execute_auto_revision(service, payload):
                 field_evidence=field_map, qualifier_verification={'checked_scopes':checked_scopes,
                     'reviewed_scopes':args.get('reviewed_scopes',{}),'field_notes':args.get('field_notes',{})},
                 protected_ids=parent.get('consensus', {}).get('counter_evidence_ids', []))
-            repository.update_auto_revision_task(task['task_id'], 'auto_revision_approving',
-                                                draft_id=draft['draft_id'], draft_hash=draft['draft_hash'],parent_audit_id=task['parent_audit_id'])
+            if not direct_apply:
+                repository.update_auto_revision_task(task['task_id'], 'auto_revision_approving',
+                    draft_id=draft['draft_id'], draft_hash=draft['draft_hash'], parent_audit_id=task['parent_audit_id'])
         else:
             draft = revision.draft(task['draft_id'])
-        direct_apply=(routing.get('direct_apply_auto_revision') is True and
-            (task['payload']['context'].get('admission_policy') or {}).get('direct_apply_auto_revision') is True)
         if not direct_apply:
             approval = revision.review(draft['draft_id'], orchestrator.validators, orchestrator.committee, budget)
             if approval['status'] != 'approved':

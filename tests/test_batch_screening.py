@@ -118,16 +118,94 @@ class BatchScreeningTests(unittest.TestCase):
         self.assertEqual(calls, [[first["candidate_id"], second["candidate_id"]], [second["candidate_id"]]])
         self.assertEqual(report["split_requests"], 1)
 
-    def test_high_risk_forces_second_review_and_falls_back_with_review_trace(self):
+    def test_resume_reuses_valid_receipt_after_candidate_commit_fails(self):
+        first, second = self.install(self.candidate(0), self.candidate(1, head="C", tail="D"))
+        def respond(payload):
+            return {"results": [vote(c["candidate_id"], quote="A relates B." if c["head"] == "A" else "C relates D.")
+                                for c in payload["candidates"]]}
+        with patch.object(self.repo, "record_batch_screening", side_effect=RuntimeError("interrupted after provider response")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted after provider response"):
+                self.screen([first, second], self.voters([respond] * 3))
+
+        self.config["_resume_batch_namespace"] = "batch_fixture"
+        voters = self.voters([respond] * 3)
+        remaining, report = run_screening(self.repo, self.repo, self.manifest, self.config, settings(self.config),
+            voters, [first], execution_id="resume_fixture", job_binding=None, force=True,
+            cancelled=lambda: False, on_result=lambda *_: None)
+        self.assertEqual(remaining, [])
+        self.assertEqual(report["cached_rows"], 1)
+        self.assertEqual(report["model_calls"], 0)
+        self.assertEqual(self.repo.latest_decision(first["candidate_id"])["screening_verdict"], "valid")
+
+    def test_high_risk_goes_directly_to_single_review(self):
         item, = self.install(self.candidate(0))
         self.config["cascade_routing"]["high_risk_relation_ids"] = ["R"]
         respond = lambda payload: {"results": [vote(candidate["candidate_id"]) for candidate in payload["candidates"]]}
         voters = self.voters([respond] * 3)
         remaining, report = self.screen([item], voters)
-        self.assertEqual([len(v["client"].calls) for v in voters], [1, 0, 1])
+        self.assertEqual([len(v["client"].calls) for v in voters], [0, 0, 0])
         self.assertEqual(report["settled"], 0)
-        self.assertEqual(len(remaining[0]["_batch_screening"]["observations"]), 2)
+        self.assertEqual(report["low_risk_bypassed"], 1)
+        self.assertEqual(remaining[0]["_batch_screening"]["reason"], "BATCH_LOW_RISK_GATE")
         self.assertIsNone(self.repo.latest_decision(item["candidate_id"]))
+
+    def test_duplicate_needing_revision_keeps_its_own_review(self):
+        parent, child = self.install(self.candidate(0), self.candidate(1))
+        with self.repo.transaction(immediate=True) as connection:
+            connection.execute("UPDATE candidates SET workflow_state='revision_required' WHERE candidate_id=?",
+                               (child["candidate_id"],))
+        child = self.repo.get_candidate(child["candidate_id"])
+
+        def respond(payload):
+            self.assertEqual([item["candidate_id"] for item in payload["candidates"]], [parent["candidate_id"]])
+            return {"results": [vote(parent["candidate_id"], "invalid")]}
+
+        remaining, report = self.screen([parent, child], self.voters([respond] * 3))
+        self.assertEqual(report["settled"], 1)
+        self.assertEqual(report["low_risk_bypassed"], 1)
+        self.assertEqual([item["candidate_id"] for item in remaining], [child["candidate_id"]])
+        self.assertIsNone(self.repo.latest_decision(child["candidate_id"]))
+
+    def test_follow_up_seats_regroup_and_both_must_confirm_missing_support(self):
+        items = self.install(*(self.candidate(i, head=f"A{i}") for i in range(20)))
+        def initial(payload):
+            return {"results": [
+                vote(c["candidate_id"]) if int(c["head"][1:]) % 2 == 0
+                else {**vote(c["candidate_id"], "invalid", quote=None),
+                      "source_status": "insufficient", "expression_status": "revise"}
+                for c in payload["candidates"]
+            ]}
+
+        def follow_up(payload):
+            return {"results": [{**vote(c["candidate_id"], "invalid", quote=None),
+                "source_status": "insufficient", "expression_status": "revise"} for c in payload["candidates"]]}
+
+        voters = self.voters([follow_up, follow_up, initial])
+        remaining, report = self.screen(items, voters)
+        self.assertEqual(remaining, [])
+        self.assertEqual(report["settled"], 20)
+        self.assertEqual([report["tiers"][f"tier{t}"]["model_calls"] for t in (1, 2, 3)], [2, 1, 1])
+        self.assertEqual(report["tiers"]["tier2"]["average_candidates_per_call"], 10)
+        self.assertEqual(report["tiers"]["tier3"]["average_candidates_per_call"], 10)
+        for item in items[1::2]:
+            self.assertEqual(self.repo.latest_decision(item["candidate_id"])["review_tier"], "tier3_agreement")
+
+    def test_admission_fallback_keeps_representative_and_observations(self):
+        from review_agent.repository import UnprocessableEntityError
+        self.config["ontology_guard"] = {"enabled": False}
+        self.config["routing"].update(auto_routing_enabled=True, auto_accept_enabled=True)
+        parent, child = self.install(self.candidate(0), self.candidate(1))
+        def respond(payload):
+            return {"results": [{**vote(c["candidate_id"]), "suggested_fix": "无需修改"}
+                                for c in payload["candidates"]]}
+
+        with patch.object(self.repo, "prepare_batch_admission", side_effect=UnprocessableEntityError("QUALIFIER_STATUS_UNKNOWN")):
+            remaining, report = self.screen([parent, child], self.voters([respond] * 3))
+        self.assertEqual([item["candidate_id"] for item in remaining], [parent["candidate_id"]])
+        self.assertEqual(remaining[0]["_dedup_children"], [child])
+        self.assertEqual(report["fallback"], 2)
+        self.assertEqual(report["admission_fallback_reasons"], {"QUALIFIER_STATUS_UNKNOWN": 1})
+        self.assertEqual(len(remaining[0]["_batch_screening"]["observations"]), 1)
 
     def test_sample_disagreement_is_reported_and_falls_back(self):
         item, = self.install(self.candidate(0))
@@ -150,6 +228,12 @@ class BatchScreeningTests(unittest.TestCase):
             candidate["triple"].update(relation_id=None, relation_semantic_hash=None, surface_relation=surface)
             candidate["fact_key"] = fact_key_for(candidate)
         candidates = self.install(first, second)
+        with self.repo.transaction(immediate=True) as connection:
+            connection.executemany("UPDATE candidates SET workflow_state=? WHERE candidate_id=?", [
+                ("reaudit_required", first["candidate_id"]),
+                ("awaiting_ontology_review", second["candidate_id"]),
+            ])
+        candidates = [self.repo.get_candidate(item["candidate_id"]) for item in candidates]
 
         def respond(payload):
             self.assertNotIn("ontology", payload)
@@ -221,7 +305,10 @@ class BatchScreeningTests(unittest.TestCase):
         candidate["triple"].update(relation_id=None, relation_semantic_hash=None, surface_relation=" ＲＥＬＡＴＥＳ ")
         candidate["fact_key_state"] = "provisional"
         candidate["fact_key"] = fact_key_for(candidate)
-        item, = self.install(candidate)
+        duplicate = self.candidate(1)
+        duplicate.update(triple=deepcopy(candidate["triple"]), fact_key_state="provisional")
+        duplicate["fact_key"] = fact_key_for(duplicate)
+        item, child = self.install(candidate, duplicate)
         def respond(payload):
             from review_agent.input_delivery import unpack
             payload = unpack(payload)
@@ -230,7 +317,7 @@ class BatchScreeningTests(unittest.TestCase):
             self.assertNotIn("ontology_check", payload)
             self.assertNotIn("relation_id", payload["candidate"]["triple"])
             self.assertNotIn("relation_id", payload["field_standardization"]["original_expression"])
-            self.assertNotIn("mapping", {t["check"] for t in payload["claim_review_context"]["targets"]})
+            self.assertNotIn("mapping", {t["check"] for t in payload.get("claim_review_context", {}).get("targets", [])})
             eid = payload["evidence"][0]["evidence_id"]
             dimensions = {check: {"status": "pass", "evidence_ids": [eid], "note": "Source confirms the claim."}
                           for check in CHECK_NAMES if check != "mapping"}
@@ -259,6 +346,24 @@ class BatchScreeningTests(unittest.TestCase):
         state = self.repo.current_admitted_contributions(item["candidate_id"])
         self.assertEqual(state["admission_reasons"], [])
         self.assertEqual(state["desired"][0]["candidate"]["triple"]["normalized_relation"], "relates")
+        from review_agent.duplicate_review import reuse_single_review
+        parent = self.repo.latest_decision(item["candidate_id"])
+        child_audit = reuse_single_review(self.repo, child, self.repo.get_revision(item["candidate_id"]),
+            parent, job_binding=None, execution_id="duplicate_reuse_fixture")
+        self.assertTrue(child_audit)
+        self.assertEqual(self.repo.get_audit(child["candidate_id"], child_audit)["votes"], [])
+        child_state = self.repo.current_admitted_contributions(child["candidate_id"])
+        self.assertEqual(child_state["admission_reasons"], [])
+        self.assertEqual(child_state["desired"][0]["candidate"]["fact_key"],
+                         state["desired"][0]["candidate"]["fact_key"])
+
+    def test_quote_matching_reanchors_whitespace_but_rejects_ambiguity(self):
+        row = vote("candidate", quote="A relates B.")
+        payload = {"sources": [{"source_id": "s", "text": "A\r\n  relates B."}],
+                   "candidates": [{"candidate_id": "candidate", "source_id": "s"}]}
+        self.assertEqual(accepted_rows([row], payload)["candidate"]["evidence_quote"], "A\r\n  relates B.")
+        payload["sources"][0]["text"] += " A\trelates B."
+        self.assertEqual(accepted_rows([row], payload), {})
 
     def test_manual_acceptance_of_open_relation_preserves_the_source_revision(self):
         from review_agent.feedback import FeedbackService

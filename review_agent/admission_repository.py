@@ -142,7 +142,7 @@ class AdmissionRepository:
         voters = set()
         if any(o["row"]["source_status"] == "contradicted" or o["row"]["scope_status"] == "exclude"
                for o in observations):
-            raise UnprocessableEntityError("batch observations conflict on source or scope")
+            raise UnprocessableEntityError("BATCH_SOURCE_OR_SCOPE_CONFLICT")
         for observation in observations:
             row = observation["row"]
             if batch_screening_verdict(row, policy["cascade"]) != "valid":
@@ -161,7 +161,7 @@ class AdmissionRepository:
                 "scope_status": row["scope_status"], "expression_status": row["expression_status"]})
         minimum = 1 if decision["review_tier"] == "tier1_fast_accept" else 2
         if len(voters) < minimum:
-            raise UnprocessableEntityError("batch source approval is incomplete")
+            raise UnprocessableEntityError("BATCH_SOURCE_APPROVAL_INCOMPLETE")
         evidence = verify_evidence_bundle(make_evidence_bundle(items, ["batch_screening"]), document, candidate)
         fields = self.reviewed_relation_fields(candidate, policy)
         result = validate_admission(candidate, decision, None, document, evidence, assessments, "active", fields=fields)
@@ -175,6 +175,39 @@ class AdmissionRepository:
         bundle["bundle_hash"] = sha256_json(bundle)
         bundle["bundle_id"] = "auto_" + bundle["bundle_hash"]
         return {"bundle": bundle, "result": result.to_dict(), "candidate_hash": bundle["candidate_hash"],
+                "input_row_version": candidate["row_version"]}
+
+    def prepare_duplicate_admission(self, candidate, parent_candidate, decision):
+        """Authorize an exact duplicate from the representative's stored evidence."""
+        from .repository import UnprocessableEntityError
+
+        with self.connect() as connection:
+            row = connection.execute("SELECT bundle_id FROM admission_authorizations WHERE decision_id=?",
+                                     (decision["dedup_parent_decision_id"],)).fetchone()
+        if not row:
+            raise UnprocessableEntityError("BATCH_DUPLICATE_PARENT_HAS_NO_ADMISSION")
+        parent = self.admission_bundle(row["bundle_id"])
+        if (parent["kind"] != "automatic" or parent["candidate_id"] != parent_candidate["candidate_id"]
+                or parent["revision"] != parent_candidate["revision"]
+                or parent["candidate_hash"] != sha256_json(parent_candidate)):
+            raise UnprocessableEntityError("BATCH_DUPLICATE_PARENT_BINDING_MISMATCH")
+        policy = parent["admission_policy"]
+        fields = self.reviewed_relation_fields(candidate, policy)
+        release, document = load_admission_artifacts(self, candidate, open_schema=allows_open_relations(policy))
+        evidence, assessments = parent["evidence_bundle"], parent["assessments"]
+        result = validate_admission(candidate, {**decision, "admission_policy": policy}, release, document,
+                                    evidence, assessments, "active", fields=fields)
+        if not result.allowed:
+            raise UnprocessableEntityError(", ".join(result.reason_codes))
+        candidate_hash = sha256_json(self.get_revision(candidate["candidate_id"], candidate["revision"]))
+        bundle = {"kind": "automatic_duplicate", "candidate_id": candidate["candidate_id"],
+                  "revision": candidate["revision"], "input_row_version": candidate["row_version"],
+                  "candidate_hash": candidate_hash, "evidence_bundle": evidence, "assessments": assessments,
+                  "admission_policy": policy, "relation_normalization": fields,
+                  "parent_decision_id": decision["dedup_parent_decision_id"], "parent_bundle_hash": parent["bundle_hash"]}
+        bundle["bundle_hash"] = sha256_json(bundle)
+        bundle["bundle_id"] = "auto_" + bundle["bundle_hash"]
+        return {"bundle": bundle, "result": result.to_dict(), "candidate_hash": candidate_hash,
                 "input_row_version": candidate["row_version"]}
 
     def record_admission(self, connection, decision_id, prepared):
@@ -217,7 +250,10 @@ class AdmissionRepository:
                     if bundle["bundle_hash"] != authorization["bundle_hash"] or sha256_json(self.get_revision(candidate_id, candidate["revision"])) != authorization["candidate_hash"]: raise ValueError("admission authorization binding mismatch")
                     policy = bundle.get("admission_policy", {})
                     fields = bundle.get("relation_normalization", {})
-                    if decision["decision"] == "auto_accept" and bundle["kind"] != "automatic_batch":
+                    if (bundle["kind"] == "automatic_duplicate"
+                            and bundle["parent_decision_id"] != decision.get("dedup_parent_decision_id")):
+                        raise ValueError("duplicate admission provenance mismatch")
+                    if decision["decision"] == "auto_accept" and bundle["kind"] not in {"automatic_batch", "automatic_duplicate"}:
                         self.prepare_automatic_admission(candidate_id, candidate["revision"], decision, fields=fields)
                     release, document = load_admission_artifacts(self, candidate, open_schema=allows_open_relations(policy))
                     effective = {**decision, "human_bundle_id": bundle["bundle_id"], "admission_policy": policy}

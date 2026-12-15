@@ -54,6 +54,14 @@ def ontology_vote(payload):
 
 class OntologyExtensionTests(unittest.TestCase):
     def setUp(self):
+        self.prepare_source_fixture()
+        self.candidate, self.source_result = self.source_candidate()
+        self.extension_id = self.source_result["pending_extension_id"]
+        self.voters = [{"id": v, "model_id": "ontology_model_" + v, "model_family": v,
+            "client": MockLLMClient(ontology_vote, model_id="ontology_model_" + v, model_family=v)} for v in "abc"]
+
+    def prepare_source_fixture(self):
+        """Build a verified source and release without executing an extension audit."""
         self.folder = getattr(self, "output_folder", ROOT / "runs" / "_test_ontology_extension" / uuid4().hex)
         self.folder.mkdir(parents=True)
         self.addCleanup(shutil.rmtree, self.folder)
@@ -72,16 +80,12 @@ class OntologyExtensionTests(unittest.TestCase):
             "consensus": {"committee_size": 3, "required_votes": 3, "minimum_distinct_families": 3},
             "budget": {"max_planner_steps": 6, "max_tool_calls": 8, "max_llm_calls_per_candidate": 24, "max_retries_per_request": 0, "total_timeout_seconds": 60},
             "ontology_extension": {"enabled": True, "auto_publish_enabled": False, "budget": {"per_call_timeout_seconds": 1, "total_timeout_seconds": 90, "max_retries_per_request": 0}}}
-        self.candidate, self.source_result = self.source_candidate()
-        self.extension_id = self.source_result["pending_extension_id"]
-        self.voters = [{"id": v, "model_id": "ontology_model_" + v, "model_family": v,
-            "client": MockLLMClient(ontology_vote, model_id="ontology_model_" + v, model_family=v)} for v in "abc"]
 
     def artifact(self, schema):
         return OntologyArtifact(copy.deepcopy(schema), {"method": "fixture"}, {}, {"errors": [], "unsupported_axioms": []},
                                 copy.deepcopy(schema["application_profile"]), source_json=copy.deepcopy(schema))
 
-    def source_candidate(self, ordinal=0):
+    def add_source_candidate(self, ordinal=0):
         raw = {"head": "A", "tail": "B", "surface_relation": "regulates", "head_type_candidate": "C", "tail_type_candidate": "C",
             "evidence_quotes": ["A regulates B."], "qualifiers": {"polarity": "positive", "condition": None, "time_scope": None,
                 "applicability": None, "modality": "asserted", "quantifier": None},
@@ -89,6 +93,10 @@ class OntologyExtensionTests(unittest.TestCase):
         candidate = normalize_candidate(raw, index=self.index, scope=source_scope(self.index, self.index["chunks"][0]),
             ontology=self.base.ontology, release_binding=self.base.binding(), run_id="run", ordinal=ordinal, prompt_hash="fixture")
         self.repo.add_candidate(candidate)
+        return candidate
+
+    def source_candidate(self, ordinal=0):
+        candidate = self.add_source_candidate(ordinal)
         def vote(payload):
             eid = payload["allowed_evidence_ids"][0]
             known = payload["ontology_check"].get("relation_known")

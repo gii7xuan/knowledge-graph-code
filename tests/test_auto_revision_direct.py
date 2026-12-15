@@ -20,8 +20,9 @@ class DirectRevisionTests(unittest.TestCase):
         with patch.object(self.fixture,'review',side_effect=configured):
             if direct:
                 with patch.object(RevisionService,'review',side_effect=AssertionError('no preliminary committee in direct mode')):
-                    self.fixture.test_automatic_draft_approval_apply_and_fresh_admission()
-            else:self.fixture.test_automatic_draft_approval_apply_and_fresh_admission()
+                    self.fixture.check_automatic_draft(use_review_seat=True)
+            else:
+                self.fixture.check_automatic_draft(enable_live_direct_after_audit=True)
         repo=self.fixture.fixture.fixture.repo
         with repo.connect() as c:
             task_id=c.execute('SELECT task_id FROM auto_revision_tasks').fetchone()[0]

@@ -59,12 +59,26 @@ def _response_rows(content, truncated):
     return content["results"] if isinstance(content, dict) and content.keys() == {"results"} and isinstance(content["results"], list) else []
 
 
+def _unique_start(text, quote):
+    start = text.find(quote)
+    return start if start >= 0 and text.find(quote, start + 1) < 0 else None
+
+
+def _fold_source(text):
+    parts, spans = [], []
+    for match in re.finditer(r"\s+|\S", text):
+        part = match.group()
+        parts.append(" " if part.isspace() else part)
+        spans.append(match.span())
+    return "".join(parts), spans
+
+
 def accepted_rows(rows, payload):
     candidates = {item["candidate_id"]: item for item in payload["candidates"]}
     source = {item["source_id"]: item["text"] for item in payload["sources"]}
     ids = Counter(item["candidate_id"] for item in rows
                   if isinstance(item, dict) and isinstance(item.get("candidate_id"), str))
-    accepted = {}
+    accepted, folded_sources = {}, {}
     for row in rows:
         if schema_errors(row, ITEM_SCHEMA):
             continue
@@ -72,8 +86,23 @@ def accepted_rows(rows, payload):
         if cid not in candidates or ids[cid] != 1 or not 0 <= row["confidence"] <= 1:
             continue
         quote = row["evidence_quote"]
-        if quote is not None and (not quote.strip() or source[candidates[cid]["source_id"]].count(quote) != 1):
-            continue
+        if quote is not None:
+            if not quote.strip():
+                continue
+            source_id = candidates[cid]["source_id"]
+            text = source[source_id]
+            if _unique_start(text, quote) is None:
+                if source_id not in folded_sources:
+                    folded_sources[source_id] = _fold_source(text)
+                folded, spans = folded_sources[source_id]
+                simplified = " ".join(quote.split())
+                start = _unique_start(folded, simplified)
+                if start is None:
+                    continue
+                exact = text[spans[start][0]:spans[start + len(simplified) - 1][1]]
+                if len(exact) > FIELDS["evidence_quote"]["maxLength"]:
+                    continue
+                row = {**row, "evidence_quote": exact}
         accepted[cid] = row
     return accepted
 

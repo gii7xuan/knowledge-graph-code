@@ -241,6 +241,14 @@ progress {appearance:none;border:0;background:#eef2ff;height:8px;border-radius:2
 .review-top { margin-bottom: 16px; }
 .review-top .page-heading { margin-bottom: 8px; }
 .review-top .page-heading h1 { margin: 0; }
+.review-jobs { margin-bottom: 12px; }
+.review-jobs h2 { margin: 0 0 10px; }
+.review-jobs-list { display: grid; gap: 8px 18px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); }
+.review-job { min-width: 0; padding: 8px 0; }
+.review-job .section-toolbar { gap: 6px 10px; margin-bottom: 6px; }
+.review-job .section-toolbar strong { overflow-wrap: anywhere; min-width: 0; }
+.review-job progress { display: block; margin: 0; }
+.review-job .progress-caption { align-items: center; }
 .review-layout {
   display: grid;
   grid-template-columns: minmax(280px, 340px) minmax(0, 1fr);

@@ -24,10 +24,10 @@
   "validator_prompt_version": "triple_validator_v8_three_axes_v1",
   "request_pool": {
     "enabled": true,
-    "max_workers": 16,
+    "max_workers": 24,
     "max_requests_per_worker": 128,
     "max_in_flight_per_host": {"default": 16, "43.143.151.41:3000": 4},
-    "max_in_flight_per_slot": {"judge_c": 12}
+    "max_in_flight_per_slot": {"judge_c": 16, "judge_a": 4, "judge_b": 4}
   },
   "prefilter": {
     "enabled": true,
@@ -37,8 +37,8 @@
   },
   "batch_review": {
     "enabled": true,
-    "group_by": "source_chunk_id",
-    "max_candidates_per_batch": 10,
+    "group_by": "section_id",
+    "max_candidates_per_batch": 15,
     "max_evidence_chars_per_batch": 3000,
     "contract_version": "validator_batch_v2",
     "fallback_split_on_partial_failure": true,
@@ -49,9 +49,9 @@
     "tier1_slot": "judge_c",
     "tier2_slot": "judge_a",
     "tier3_slot": "judge_b",
-    "fast_accept_min_confidence": 0.85,
-    "fast_reject_min_confidence": 0.85,
-    "audit_sample_rate": 0.05,
+    "fast_accept_min_confidence": 0.80,
+    "fast_reject_min_confidence": 0.80,
+    "audit_sample_rate": 0.01,
     "audit_min_agreement": 0.95,
     "high_risk_relation_ids": []
   },
@@ -62,7 +62,7 @@
     "max_output_tokens": 1536,
     "max_reserved_tokens_per_candidate_version": 54000,
     "timeout_seconds": 60,
-    "max_initial_attempts_per_seat": 2
+    "max_initial_attempts_per_seat": 1
   },
   "ontology_context_version": "review_ontology_context_v3",
   "ontology_context": {
@@ -75,11 +75,11 @@
     "enabled": false
   },
   "dispute_review": {
-    "enabled": true,
+    "enabled": false,
     "scope_review": true
   },
   "semantic_clarification": {
-    "enabled": true
+    "enabled": false
   },
   "output_structure": {
     "capabilities_path": "config/review_output_capabilities.json"
@@ -221,8 +221,9 @@
     "total_timeout_seconds": 300,
     "max_retries_per_request": 1,
     "max_parallel_validators": 3,
-    "max_parallel_candidates": 2,
-    "max_parallel_batches": 8,
+    "max_parallel_candidates": 4,
+    "max_parallel_batches": 16,
+    "max_parallel_local_batches": 4,
     "batch_per_call_timeout_seconds": 120,
     "batch_total_timeout_seconds": 300
   },
@@ -246,6 +247,7 @@
     "knowledge_value_reject_max_score": 0.35,
     "random_audit_fraction": 0.05,
     "direct_apply_auto_revision": true,
+    "auto_revision_slot": "judge_c",
     "recheck_soft_abstention_enabled": false,
     "targeted_revision_before_scope_resolution": true
   },

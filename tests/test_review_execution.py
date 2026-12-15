@@ -85,6 +85,33 @@ class RequestDeadlineTests(unittest.TestCase):
         self.assertLess(time.monotonic() - began, .3)
 
 
+class AutoRevisionClientTests(unittest.TestCase):
+    def test_disabled_planner_leaves_drafting_on_preferred_or_available_seat(self):
+        from review_agent.model_settings import create_auto_revision_client, create_planner_client
+
+        first, preferred = MockLLMClient([]), MockLLMClient([])
+        slots = [{'id': 'judge_a', 'client': first}, {'id': 'judge_c', 'client': preferred}]
+        config = {'planner': {'enabled': False, 'strategy': 'deterministic'}}
+        self.assertIsNone(create_planner_client(config))
+        self.assertIs(create_auto_revision_client(config, slots), preferred)
+        config['routing'] = {'auto_revision_slot': 'unavailable'}
+        self.assertIs(create_auto_revision_client(config, slots), first)
+        self.assertIsNone(create_auto_revision_client(config))
+
+    def test_explicit_draft_model_overrides_seat_with_120_second_default(self):
+        from review_agent.model_settings import create_auto_revision_client
+
+        config = {'planner': {'enabled': False, 'model_env': 'TEST_DRAFT_MODEL',
+            'family_env': 'TEST_DRAFT_FAMILY', 'base_url_env': 'TEST_DRAFT_URL', 'api_key_env': 'TEST_DRAFT_KEY'}}
+        with patch.dict(os.environ, {'TEST_DRAFT_MODEL': 'mock-drafter', 'TEST_DRAFT_FAMILY': 'draft-family',
+                                    'TEST_DRAFT_URL': 'https://example.test', 'TEST_DRAFT_KEY': 'synthetic-token'}):
+            with patch('review_agent.llm_clients.OpenAICompatibleClient') as factory:
+                self.assertIs(create_auto_revision_client(config, [{'id': 'judge_c', 'client': MockLLMClient([])}]),
+                              factory.return_value)
+        self.assertEqual(factory.call_args.kwargs['model_id'], 'mock-drafter')
+        self.assertEqual(factory.call_args.kwargs['timeout_seconds'], 120)
+
+
 class BatchExecutionTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1] / "runs")
@@ -243,7 +270,7 @@ class BatchExecutionTests(unittest.TestCase):
         """Exercise real SDK, evidence loader and Windows spawn using localhost only."""
         from review_agent.cli import _document_index
         from review_agent.ontology_guard import load_snapshot
-        from review_agent.response_contract import CHECK_NAMES
+        from review_agent.response_contract_v8 import CHECK_NAMES
 
         fixture = json.loads((Path(__file__).parent / "fixtures/review_agent/sensor_demo.json").read_text(encoding="utf-8"))
         index = _document_index("doc", fixture["document"])
@@ -268,7 +295,8 @@ class BatchExecutionTests(unittest.TestCase):
                 if http_status == 402:
                     body = {"error": {"message": "Insufficient Balance", "type": "billing_error"}}
                 else:
-                    payload = json.loads(request["messages"][-1]["content"])
+                    # Compact review appends a separate output instruction after the JSON.
+                    payload, _ = json.JSONDecoder().raw_decode(request["messages"][-1]["content"])
                     if "available_tools" in payload:
                         from tests.test_review_planner import action, ontology, finish
                         vote = ontology() if not payload["ontology_checked"] else (
@@ -278,10 +306,16 @@ class BatchExecutionTests(unittest.TestCase):
                                          "finish_reason": "stop"}]}, http_status)
                         return
                     eid = payload["allowed_evidence_ids"][0]
-                    vote = {"verdict": "valid", "source_support": "supported", "schema_status": "pass", "schema_issue": "none", "schema_change_hint": None,
-                        "supporting_evidence_ids": [eid], "counter_evidence_ids": [], "reason_codes": [],
-                        "checks": [{"check": name, "status": "pass", "evidence_ids": [eid], "note": "checked"}
-                                   for name in CHECK_NAMES], "requested_context": None, "suggested_revision": None}
+                    dimensions = {name: {"status": "pass", "evidence_ids": [eid], "note": "checked"}
+                                  for name in CHECK_NAMES}
+                    dimensions["triple_support"]["status"] = "supported"
+                    dimensions["knowledge_scope"]["status"] = "general"
+                    dimensions["mapping"].update(status="matched", relation_id=scenario["triple"]["relation_id"],
+                                                 competing_relation_ids=[])
+                    vote = {"dimensions": dimensions, "expression_findings": [],
+                        "evidence_assessments": [{"evidence_id": eid, "role": "support", "note": "checked"}],
+                        "primary_evidence_ids": [eid], "counterevidence_reviewed_ids": [],
+                        "requested_context": None, "suggested_revision": None}
                     body = {"id": "local", "object": "chat.completion", "created": 1, "model": "test-model",
                         "choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps(vote)},
                                      "finish_reason": "stop"}]}

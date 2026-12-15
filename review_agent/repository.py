@@ -855,7 +855,8 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
                 connection.execute("UPDATE audit_runs SET status='interrupted',completed_at=? WHERE audit_id=? AND status='running'", (now, audit_id))
                 return False
             if (is_current and current["human_status"] == "pending" and result.get("decision") == "auto_accept"
-                    and (prepared_admission is None or prepared_admission["bundle"]["kind"] != "automatic_batch")):
+                    and (prepared_admission is None or prepared_admission["bundle"]["kind"] not in
+                         {"automatic_batch", "automatic_duplicate"})):
                 prepared_admission = self.prepare_automatic_admission(candidate_id, revision, result)
             connection.execute(
                 """UPDATE audit_runs SET status='completed', features_json=?, calibrated_probability=?,
@@ -940,26 +941,42 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
                                    (int(current["row_version"])+1, result["pending_extension_id"], candidate_id, revision))
         return True
 
-    def record_batch_screening(self, candidate, result, context, *, job_binding=None, prepared_admission=None):
+    def record_batch_screening(self, candidate, result, context, *, job_binding=None, prepared_admission=None,
+                               explain_ineligible=False):
         """Commit one screened revision and its provenance with the candidate CAS."""
         cid, revision = candidate["candidate_id"], candidate["revision"]
         if result["decision"] == "auto_accept":
-            if not prepared_admission or prepared_admission["bundle"]["kind"] != "automatic_batch":
+            if not prepared_admission or prepared_admission["bundle"]["kind"] not in {"automatic_batch", "automatic_duplicate"}:
                 raise ValidationError("batch acceptance requires a verified admission bundle")
         elif result["decision"] not in {"manual_review", "auto_reject"}:
             raise ValidationError("unsupported batch screening decision")
+        def ineligible(reason):
+            if explain_ineligible:
+                raise UnprocessableEntityError(reason)
+            return None
+
         with self.transaction(immediate=True) as connection:
             if job_binding:
                 self.assert_job_lease(connection, **job_binding)
+            if parent_id := result.get("dedup_parent_decision_id"):
+                parent = connection.execute("""
+                    SELECT d.final_decision FROM decisions d JOIN candidates c
+                    ON c.latest_decision_id=d.decision_id AND c.current_revision=d.revision
+                    WHERE d.decision_id=? AND d.active=1 AND d.candidate_id=?
+                """, (parent_id, result["dedup_parent_candidate_id"])).fetchone()
+                if not parent or parent["final_decision"] != result["decision"]:
+                    return ineligible("BATCH_DUPLICATE_PARENT_CHANGED")
             current = connection.execute(
-                """SELECT current_revision,row_version,human_status,workflow_state,import_status
+                """SELECT current_revision,row_version,human_status,workflow_state,import_status,pending_extension_id
                    FROM candidates WHERE candidate_id=?""", (cid,)).fetchone()
             if (not current or current["current_revision"] != revision
                     or current["row_version"] != candidate["row_version"] or current["human_status"] != "pending"):
-                return None
-            if (current["workflow_state"] in {"pending_ontology_alignment", "awaiting_ontology_review", "awaiting_ontology_release"}
-                    or current["import_status"] != "not_queued" or self.has_graph_history(connection, cid)):
-                return None
+                return ineligible("BATCH_CANDIDATE_CHANGED_OR_HUMAN_REVIEWED")
+            if (current["pending_extension_id"] or (context.get("ontology_guard_enabled", True)
+                    and current["workflow_state"] in {"pending_ontology_alignment", "awaiting_ontology_review", "awaiting_ontology_release"})):
+                return ineligible("BATCH_ONTOLOGY_WORKFLOW_ACTIVE")
+            if current["import_status"] != "not_queued" or self.has_graph_history(connection, cid):
+                return ineligible("BATCH_EXISTING_GRAPH_AUTHORITY")
             audit_id = self.start_audit(cid, revision, {**context, "execution_row_version": current["row_version"]},
                                         _connection=connection)
             if context["mode"] == "shadow":

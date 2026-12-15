@@ -691,6 +691,7 @@ class ReviewService:
         progress = job.get('progress') or {}
         done = progress.get('completed', 0)
         total = progress.get('total') or len(job['payload'].get('candidate_ids') or [])
+        preserved = int(job['payload'].get('resumed_completed') or 0)
         policy = self.config.get('consensus') or {}
         run_id = job.get('payload', {}).get('run_id')
         from workbench_catalog import BookCatalog
@@ -702,7 +703,8 @@ class ReviewService:
             job['paused_models'] = [model for _, model in self.paused_audit_models()]
         return {**job, 'running': running, 'run_id': run_id, 'elapsed_sec': seconds,
                 'eta_sec': max(0, total - done) * seconds / done if running and done and total else None,
-                'progress': {**progress, 'total': total, 'completed': done},
+                'progress': {**progress, 'total': total + preserved, 'completed': done + preserved,
+                             'resumed_completed': preserved},
                 'committee_policy': {k: policy.get(k) for k in ('committee_size', 'required_votes', 'minimum_distinct_families')},
                 'counts': counts}
 
@@ -713,27 +715,48 @@ class ReviewService:
                 WITH audit_jobs AS (
                     SELECT job_id, status, updated_at, progress_json,
                            json_extract(payload_json, '$.run_id') AS run_id,
-                           json_array_length(payload_json, '$.candidate_ids') AS requested
+                           json_array_length(payload_json, '$.candidate_ids') AS requested,
+                           json_extract(payload_json, '$.resumed_completed') AS preserved
                     FROM jobs WHERE job_type='audit'
+                      AND COALESCE(json_extract(payload_json,'$.auto_recheck'),0)=0
                 ), ranked AS (
                     SELECT *, row_number() OVER (
                         PARTITION BY run_id
                         ORDER BY (status IN ('running', 'queued')) DESC, updated_at DESC, job_id DESC
                     ) AS position FROM audit_jobs WHERE run_id IS NOT NULL
                 )
-                SELECT job_id, status, run_id, progress_json, requested
+                SELECT job_id, status, run_id, progress_json, requested, preserved
                 FROM ranked WHERE position=1 AND (
                     status IN ('running', 'queued') OR updated_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day')
                 )
                 ORDER BY (status IN ('running', 'queued')) DESC, updated_at DESC
             """).fetchall()
+            active_revisions = {}
+            if rows:
+                run_ids = tuple(row['run_id'] for row in rows)
+                slots = ','.join('?' for _ in run_ids)
+                active_revisions = {
+                    row['run_id']: {key: row[key] for key in ('pending', 'working', 'rechecking')}
+                    for row in connection.execute(f"""
+                        SELECT c.run_id,
+                            sum(t.status='auto_revision_pending') AS pending,
+                            sum(t.status IN ('auto_revision_drafting','auto_revision_approving','auto_revision_ready_to_apply')) AS working,
+                            sum(CASE WHEN j.status IN ('queued','running','paused') THEN 1 ELSE 0 END) AS rechecking
+                        FROM auto_revision_tasks t JOIN candidates c USING(candidate_id)
+                        LEFT JOIN jobs j ON j.job_id=t.recheck_task_id
+                        WHERE c.run_id IN ({slots}) GROUP BY c.run_id
+                    """, run_ids)
+                }
         fields = ('phase', 'scanned', 'selected', 'completed', 'failed', 'interrupted', 'skipped')
         items = []
         for row in rows:
             progress = json.loads(row['progress_json'])
+            preserved = row['preserved'] or 0
             items.append({'job_id': row['job_id'], 'run_id': row['run_id'], 'status': row['status'],
+                          'auto_revision': active_revisions.get(row['run_id'], {}),
                           'progress': {key: progress[key] for key in fields if key in progress} |
-                                      {'total': progress.get('total') or row['requested'] or 0}})
+                                      {'total': (progress.get('total') or row['requested'] or 0) + preserved,
+                                       'completed': progress.get('completed', 0) + preserved}})
         return {'items': items}
 
     def active_job(self, run_id=None):

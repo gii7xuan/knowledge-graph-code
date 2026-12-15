@@ -1,5 +1,6 @@
 """Evidence-bound bulk screening ahead of the standard candidate review."""
 from collections import defaultdict, deque
+import json
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from threading import Event
@@ -39,6 +40,7 @@ def settings(config):
               "ontology_guard": config.get("ontology_guard") or {},
               "synonym_normalization": config.get("synonym_normalization") or {},
               "parallel": budget.get("max_parallel_batches", 8),
+              "local_parallel": budget.get("max_parallel_local_batches", 4),
               "timeout": budget.get("batch_total_timeout_seconds", 300),
               "per_call_timeout": budget.get("batch_per_call_timeout_seconds", 120),
               "allow_model_reject": bool((config.get("routing") or {}).get("semantic_auto_reject_enabled"))}
@@ -48,6 +50,7 @@ def settings(config):
             ("max_evidence_chars_per_batch", batch["max_evidence_chars_per_batch"], 1, 3000),
             ("max_output_tokens", batch["max_output_tokens"], 256, 16384),
             ("max_parallel_batches", policy["parallel"], 1, 32),
+            ("max_parallel_local_batches", policy["local_parallel"], 1, 4),
         ):
             if type(value) is not int or not lower <= value <= upper:
                 raise ValueError(f"{field} must be between {lower} and {upper}")
@@ -70,7 +73,7 @@ def policy_hash(policy, config, members):
     normalization = policy["synonym_normalization"]
     table = read_table(normalization.get("config_path") or DEFAULT_PATH) if normalization.get("enabled") else {}
     routes = config.get("routing") or {}
-    return sha256_json([policy, config.get("mode", "shadow"), signatures, protocol.PROMPT_HASH,
+    return sha256_json(["global_cascade_v1", policy, config.get("mode", "shadow"), signatures, protocol.PROMPT_HASH,
                         protocol.RESPONSE_SCHEMA, table,
                         {key: routes.get(key) for key in ("auto_routing_enabled", "auto_accept_enabled", "manually_disabled")}])
 
@@ -124,8 +127,10 @@ class SourcePackets:
             return None
         triple = candidate["triple"]
         mapped = triple.get("relation_id")
-        routine = (not candidate.get("pending_extension_id") and candidate.get("workflow_state")
-                   not in WAITING | {"revision_required", "auto_revision_pending"})
+        waiting = {"revision_required", "auto_revision_pending", "semantic_revision_required", "normalization_required"}
+        if self.guard is not None:
+            waiting |= WAITING
+        routine = not candidate.get("pending_extension_id") and candidate.get("workflow_state") not in waiting
         guard_passed = self.guard is None or self.guard.check(candidate).get("status") == "pass"
         low_risk = routine and mapped not in self.high_risk and guard_passed
         return Prepared(candidate, start, end, chunk["section_id"], rank, low_risk)
@@ -184,11 +189,63 @@ class Screening:
         self.cancelled = cancelled
         self.paused = Event()
         self.transport = {v["id"]: resolve_profile(v, config, protocol.RESPONSE_SCHEMA) for v in slots}
+        self.receipts = defaultdict(list)
+        if previous := config.get("_resume_batch_namespace"):
+            self.load_receipts(previous)
+
+    def load_receipts(self, namespace):
+        """Recover settled rows from the interrupted execution, even if its cache write failed."""
+        with self.repository.connect() as connection:
+            attempts = connection.execute("""
+                SELECT request_key, metadata_json, result_json FROM request_attempts
+                WHERE state='completed'
+                  AND json_extract(metadata_json,'$.task_type')=?
+                  AND json_extract(metadata_json,'$.proposal.run_id')=?
+                  AND json_extract(metadata_json,'$.proposal.request_cache_namespace')=?
+                ORDER BY started_at DESC
+            """, (protocol.TASK_TYPE, self.source.manifest["run_id"], namespace)).fetchall()
+        for attempt in attempts:
+            packet = json.loads(attempt["metadata_json"])["proposal"]
+            vote = json.loads(attempt["result_json"])
+            tier = packet["tier"]
+            if (vote.get("response_status") != "ok" or tier not in {1, 2, 3}
+                    or any(vote.get(k) != self.slots[tier - 1][k] for k in ("model_id", "model_family", "model_identity"))
+                    or vote.get("voter_id") != self.slots[tier - 1]["id"]):
+                continue
+            payload = packet["input"]
+            if payload.get("version") != protocol.VERSION:
+                continue
+            rows = protocol.accepted_rows(list((vote.get("usable_results") or {}).values()), payload)
+            sources = {source["source_id"]: source["text"] for source in payload["sources"]}
+            for item in payload["candidates"]:
+                cid = item["candidate_id"]
+                if cid in rows:
+                    observation = {"row": rows[cid], "tier": tier, "batch_id": packet["batch_id"],
+                        "request_key": attempt["request_key"],
+                        **{k: vote.get(k) for k in ("response_id", "model_id", "returned_model_id", "model_family", "voter_id")}}
+                    self.receipts[(cid, packet["candidate_revisions"][cid], tier)].append(
+                        ({k: v for k, v in item.items() if k != "source_id"}, sources[item["source_id"]], observation))
+
+    def recovered_row(self, item, tier):
+        receipts = self.receipts.get((item.id, item.candidate["revision"], tier))
+        if not receipts:
+            return None
+        current = self.source.payload([item])
+        expression = {k: v for k, v in current["candidates"][0].items() if k != "source_id"}
+        text = current["sources"][0]["text"]
+        return next((row for saved, source, row in receipts if saved == expression and source == text), None)
 
     def request(self, group, tier, deadline, stats):
         voter = self.slots[tier - 1]
-        pending = deque([group] if group else [])
         results, blocked = {}, {}
+        unseen = []
+        for item in group:
+            if row := self.recovered_row(item, tier):
+                results[item.id] = row
+                stats["cached_rows"] += 1
+            else:
+                unseen.append(item)
+        pending = deque([unseen] if unseen else [])
         while pending and not self.paused.is_set() and not self.cancelled() and time.time() < deadline:
             subset = pending.popleft()
             payload = self.source.payload(subset)
@@ -213,7 +270,9 @@ class Screening:
                 invoke=lambda feedback: protocol.judge_once(actual_voter, proposal, feedback),
                 validate_cached=validate_cached, prompt_hash=protocol.PROMPT_HASH,
                 timeout=self.policy["per_call_timeout"], deadline_epoch=deadline)
-            stats["model_calls"] += vote.get("actual_calls", 0)
+            calls = vote.get("actual_calls", 0)
+            stats["model_calls"] += calls
+            stats["model_candidates"] += calls * len(subset)
             if vote.get("pause_job"):
                 stats["paused"] = True
                 self.paused.set()
@@ -234,46 +293,55 @@ class Screening:
                 stats["split_requests"] += 1
         return results, blocked
 
-    def evaluate(self, group):
-        stats = dict(model_calls=0, split_requests=0, sample_selected=0, sample_checked=0,
-                     sample_agreed=0, paused=False)
-        deadline = time.time() + self.policy["timeout"]
-        cascade = self.policy["cascade"]
-        terminal, history, blocked = {}, defaultdict(list), {}
-        sampled = set()
-        for tier in (1, 2, 3):
-            remaining = [item for item in group if item.id not in terminal and item.id not in blocked]
-            if tier == 3:
-                remaining = [item for item in remaining if item.low_risk]
-            if not remaining or stats["paused"]:
-                break
-            rows, unknown = self.request(remaining, tier, deadline, stats)
-            blocked.update(unknown)
-            for item in remaining:
-                if item.id in rows:
-                    history[item.id].append(rows[item.id])
-                records = history[item.id]
-                directions = [batch_screening_verdict(entry["row"], cascade) for entry in records]
-                direction = directions[-1] if directions and item.id in rows else None
-                if direction == "invalid" and not self.policy["allow_model_reject"]:
-                    direction = None
-                if tier == 1 and cascade.get("enabled") and item.low_risk and direction:
-                    probability = int(sha256_json([item.candidate["run_id"], item.id, item.candidate["revision"]])[:12], 16) / 16**12
-                    if probability < cascade["audit_sample_rate"]:
-                        sampled.add(item.id)
-                        stats["sample_selected"] += 1
-                    else:
-                        terminal[item.id] = (direction, "tier1_fast_accept" if direction == "valid" else "tier1_fast_reject", records)
-                if tier == 3 and item.id in sampled and len(records) == 3:
-                    stats["sample_checked"] += 1
-                    stats["sample_agreed"] += len(set(directions)) == 1 and direction is not None
-                if tier >= 2 and item.low_risk and direction and (cascade.get("enabled") or tier == 3):
-                    if tier == 2 and item.id in sampled:
-                        continue
-                    agrees = directions.count(direction)
-                    if agrees >= 2 and (item.id not in sampled or agrees == 3):
-                        terminal[item.id] = (direction, f"tier{tier}_agreement", records)
-        return terminal, history, blocked, stats
+    def evaluate_tier(self, group, tier):
+        stats = dict(model_calls=0, model_candidates=0, cached_rows=0, split_requests=0, paused=False)
+        rows, blocked = self.request(group, tier, time.time() + self.policy["timeout"], stats)
+        return rows, blocked, stats
+
+
+def _tier_results(screen, items, tier, workers, cancelled):
+    """Limit queued work and yield each group as soon as it settles."""
+    groups = iter(screen.source.groups(items))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"review-tier{tier}") as executor:
+        active = {}
+
+        def submit():
+            if not cancelled() and not screen.paused.is_set() and (group := next(groups, None)):
+                active[executor.submit(screen.evaluate_tier, group, tier)] = group
+
+        for _ in range(workers):
+            submit()
+        while active:
+            done, _ = wait(active, return_when=FIRST_COMPLETED)
+            for future in done:
+                group = active.pop(future)
+                yield group, *future.result()
+                submit()
+
+
+def _settled_direction(history, tier, sampled, policy):
+    """An insufficient-source rejection always needs both follow-up seats."""
+    cascade = policy["cascade"]
+    latest = history.get(tier)
+    if latest is None:
+        return None
+    direction = batch_screening_verdict(latest["row"], cascade)
+    if direction == "invalid" and not policy["allow_model_reject"]:
+        return None
+    if tier == 1:
+        return direction if cascade.get("enabled") and not sampled else None
+    if tier == 2 and (sampled or not cascade.get("enabled")):
+        return None
+    votes = [batch_screening_verdict(entry["row"], cascade) for entry in history.values()]
+    if direction and votes.count(direction) >= (3 if sampled else 2):
+        return direction
+    if (tier == 3 and not sampled and policy["allow_model_reject"]
+            and {2, 3} <= history.keys()
+            and all(history[seat]["row"]["source_status"] == "insufficient"
+                    and batch_screening_verdict(history[seat]["row"], cascade, allow_insufficient_reject=True) == "invalid"
+                    for seat in (2, 3))):
+        return "invalid"
+    return None
 
 
 def run_screening(repository, request_repository, manifest, config, policy, configured, candidates,
@@ -295,8 +363,28 @@ def run_screening(repository, request_repository, manifest, config, policy, conf
         "auto_accept_enabled": bool(routing.get("auto_accept_enabled")),
         "cascade": policy["cascade"],
     }
-    totals = dict(model_calls=0, split_requests=0, sample_selected=0, sample_checked=0, sample_agreed=0,
-                  prefilter_rejected=0, deduplicated=0, settled=0, paused=False)
+    totals = dict(model_calls=0, cached_rows=0, split_requests=0, sample_selected=0, sample_checked=0, sample_agreed=0,
+                  prefilter_rejected=0, deduplicated=0, settled=0, paused=False,
+                  fallback=0, low_risk_bypassed=0, admission_fallback_reasons={}, tiers={})
+
+    def queue_fallback(candidate, history=(), *, reason=None, error=None, parent=None, children=()):
+        entry = dict(candidate)
+        if reason:
+            entry["_batch_screening"] = {"observations": list(history),
+                "representative_candidate_id": parent or candidate["candidate_id"], "reason": reason}
+            if error:
+                entry["_batch_screening"]["admission_error"] = error
+        if children:
+            entry["_dedup_children"] = list(children)
+        fallback.append(entry)
+        totals["fallback"] += 1 + len(children)
+
+    def admission_fallback(candidate, history, error, *, parent=None, children=()):
+        reasons = totals["admission_fallback_reasons"]
+        for code in error.split(", "):
+            reasons[code] = reasons.get(code, 0) + 1
+        queue_fallback(candidate, history, reason="BATCH_ADMISSION_REJECTED", error=error,
+                       parent=parent, children=children)
 
     def interrupted(candidate, blocking_request):
         reason = "BATCH_PROVIDER_OUTCOME_UNKNOWN"
@@ -307,13 +395,14 @@ def run_screening(repository, request_repository, manifest, config, policy, conf
         on_result({"candidate_id": candidate["candidate_id"], "revision": candidate["revision"],
                    "audit_id": audit_id, "status": "interrupted", "reason_code": reason}, totals)
 
-    def persist(candidate, direction, tier, history, *, issues=(), parent=None, parent_audit=None, span=None):
+    def persist(candidate, direction, tier, history, *, issues=(), parent=None, parent_audit=None, span=None,
+                children=()):
         cid = candidate["candidate_id"]
         decision = "auto_reject" if direction == "invalid" and mode == "active" else "manual_review"
         context = {"mode": mode, "job_id": (job_binding or {}).get("job_id"), "execution_id": execution_id,
                    "batch_screening_policy_hash": fingerprint, "response_contract_version": protocol.VERSION,
                    "review_completion_status": "batch_screening_completed", "independent_review_completed": False,
-                   "review_tier": tier}
+                   "review_tier": tier, "ontology_guard_enabled": admission_policy["ontology_guard_enabled"]}
         annotation = {"candidate_id": cid, "revision": candidate["revision"], "review_tier": tier,
                       "screening_verdict": direction, "batch_id": history[-1]["batch_id"] if history else None,
                       "batch_observations": history, "dedup_parent_candidate_id": parent,
@@ -332,12 +421,16 @@ def run_screening(repository, request_repository, manifest, config, policy, conf
             try:
                 prepared = repository.prepare_batch_admission(candidate, result, history, screen.source.index,
                                                                admission_policy, span)
-            except UnprocessableEntityError:
-                fallback.append(candidate)
+            except UnprocessableEntityError as exc:
+                admission_fallback(candidate, history, str(exc) or "ADMISSION_REJECTED", parent=parent, children=children)
                 return None
             result["admission"] = prepared["result"]
-        audit_id = repository.record_batch_screening(candidate, result, {**context, **annotation},
-                                                      job_binding=job_binding, prepared_admission=prepared)
+        try:
+            audit_id = repository.record_batch_screening(candidate, result, {**context, **annotation},
+                job_binding=job_binding, prepared_admission=prepared, explain_ineligible=True)
+        except UnprocessableEntityError as exc:
+            admission_fallback(candidate, history, str(exc) or "BATCH_COMMIT_NOT_APPLIED", parent=parent, children=children)
+            return None
         if audit_id:
             totals["settled"] += 1
             totals["deduplicated"] += parent is not None
@@ -345,7 +438,7 @@ def run_screening(repository, request_repository, manifest, config, policy, conf
             on_result({"candidate_id": cid, "revision": candidate["revision"], "audit_id": audit_id,
                        "status": "screened", "review_tier": tier}, totals)
         else:
-            fallback.append(candidate)
+            admission_fallback(candidate, history, "BATCH_COMMIT_NOT_APPLIED", parent=parent, children=children)
         return audit_id
 
     for candidate, issues in rejected:
@@ -353,14 +446,18 @@ def run_screening(repository, request_repository, manifest, config, policy, conf
             return candidates, totals
         persist(candidate, "invalid", "prefilter", [], issues=issues)
     if not policy["batch"].get("enabled") or not reps or cancelled():
-        return fallback + reps + [c for children in duplicates.values() for c in children], totals
+        for candidate in reps:
+            queue_fallback(candidate, children=duplicates.get(candidate["candidate_id"], ()))
+        return fallback, totals
     by_slot = {v["id"]: v for v in configured}
     slot_ids = [policy["cascade"][f"tier{i}_slot"] for i in (1, 2, 3)]
     if (len(set(slot_ids)) != 3 or not all(slot in by_slot for slot in slot_ids)
             or len({by_slot[slot]["model_family"] for slot in slot_ids}) != 3):
         raise ValueError("batch cascade requires three distinct configured model families")
     if manifest.get("candidate_contract_version") != "extraction_candidate_v4":
-        return fallback + reps + [c for children in duplicates.values() for c in children], totals
+        for candidate in reps:
+            queue_fallback(candidate, children=duplicates.get(candidate["candidate_id"], ()))
+        return fallback, totals
     screen = Screening(request_repository, manifest, config, policy, [by_slot[x] for x in slot_ids],
                        execution_id if force else "batch_default", cancelled)
     with repository.connect() as connection:
@@ -375,55 +472,93 @@ def run_screening(repository, request_repository, manifest, config, policy, conf
     prepared = []
     for candidate in reps:
         cid, revision = candidate["candidate_id"], candidate["revision"]
+        children = []
+        for child in duplicates.get(cid, []):
+            if request := unresolved.get((child["candidate_id"], child["revision"])):
+                interrupted(child, request)
+                continue
+            child_item = screen.source.prepare(child)
+            if child_item and child_item.low_risk:
+                children.append(child)
+            elif child_item:
+                totals["low_risk_bypassed"] += 1
+                queue_fallback(child, reason="BATCH_LOW_RISK_GATE")
+            else:
+                queue_fallback(child)
+        duplicates[cid] = children
         if (cid, revision) in unresolved:
-            for row in (candidate, *duplicates.get(cid, [])):
+            for row in (candidate, *children):
                 interrupted(row, unresolved[(cid, revision)])
-        elif (candidate.get("human_status") == "pending" and candidate.get("import_status") == "not_queued"
-                and (item := screen.source.prepare(candidate))):
-            prepared.append(item)
-        else:
-            fallback.extend([candidate, *duplicates.get(candidate["candidate_id"], [])])
-    groups = iter(screen.source.groups(prepared))
-    with ThreadPoolExecutor(max_workers=policy["parallel"], thread_name_prefix="review-screen") as executor:
-        active = {}
-        for _ in range(policy["parallel"]):
-            if cancelled() or not (group := next(groups, None)):
-                break
-            active[executor.submit(screen.evaluate, group)] = group
-        while active:
-            done, _ = wait(active, return_when=FIRST_COMPLETED)
-            for task in done:
-                group = active.pop(task)
-                terminal, history, blocked, stats = task.result()
-                for key in stats.keys() - {"paused"}:
-                    totals[key] += stats[key]
-                totals["paused"] |= stats["paused"]
-                for item in group:
-                    related = duplicates.get(item.id, [])
-                    if cancelled():
-                        fallback.extend([item.candidate, *related])
-                    elif item.id in terminal:
-                        direction, tier, observations = terminal[item.id]
-                        if parent_audit := persist(item.candidate, direction, tier, observations, span=(item.start, item.end)):
-                            for child in related:
-                                persist(child, direction, tier, observations, parent=item.id, parent_audit=parent_audit,
-                                        span=(item.start, item.end))
-                        else:
-                            fallback.extend(related)
-                    elif item.id in blocked:
-                        for candidate in (item.candidate, *related):
-                            interrupted(candidate, blocked[item.id])
-                    else:
-                        fallback.extend({**candidate, "_batch_screening": {
-                            "observations": history.get(item.id, []),
-                            "representative_candidate_id": item.id,
-                            "reason": "STAGGERED_REVIEW_REQUIRES_STANDARD_AUDIT"}}
-                            for candidate in (item.candidate, *related))
-                on_result(None, totals)
-                if not totals["paused"] and not cancelled() and (group := next(groups, None)):
-                    active[executor.submit(screen.evaluate, group)] = group
-    fallback.extend(candidate for group in groups for item in group
-                    for candidate in (item.candidate, *duplicates.get(item.id, [])))
+            continue
+        if candidate.get("human_status") == "pending" and candidate.get("import_status") == "not_queued":
+            item = screen.source.prepare(candidate)
+            if item and item.low_risk:
+                prepared.append(item)
+                continue
+            if item:
+                totals["low_risk_bypassed"] += 1
+                queue_fallback(candidate, reason="BATCH_LOW_RISK_GATE", children=children)
+                continue
+        queue_fallback(candidate, children=children)
+
+    history = defaultdict(dict)
+    sampled, finished = set(), set()
+    remaining = prepared
+    for tier in (1, 2, 3):
+        if not remaining or totals["paused"] or cancelled():
+            break
+        label = f"tier{tier}"
+        stage = dict(groups=0, model_calls=0, model_candidates=0, average_candidates_per_call=None)
+        totals["tiers"][label] = stage
+        workers = policy["parallel"] if tier == 1 else policy["local_parallel"]
+        for group, rows, blocked, stats in _tier_results(screen, remaining, tier, workers, cancelled):
+            for key in ("model_calls", "cached_rows", "split_requests"):
+                totals[key] += stats[key]
+            stage["groups"] += 1
+            for key in ("model_calls", "model_candidates"):
+                stage[key] += stats[key]
+            if stage["model_calls"]:
+                stage["average_candidates_per_call"] = stage["model_candidates"] / stage["model_calls"]
+            totals["paused"] |= stats["paused"]
+            for item in group:
+                children = duplicates.get(item.id, [])
+                if cancelled():
+                    continue
+                if item.id in blocked:
+                    for candidate in (item.candidate, *children):
+                        interrupted(candidate, blocked[item.id])
+                    finished.add(item.id)
+                    continue
+                if item.id in rows:
+                    history[item.id][tier] = rows[item.id]
+                records = history[item.id]
+                cascade = policy["cascade"]
+                if tier == 1 and _settled_direction(records, tier, False, policy):
+                    probability = int(sha256_json([item.candidate["run_id"], item.id, item.candidate["revision"]])[:12], 16) / 16**12
+                    if probability < cascade["audit_sample_rate"]:
+                        sampled.add(item.id)
+                        totals["sample_selected"] += 1
+                direction = _settled_direction(records, tier, item.id in sampled, policy)
+                if tier == 3 and item.id in sampled and len(records) == 3:
+                    totals["sample_checked"] += 1
+                    totals["sample_agreed"] += direction is not None
+                if direction:
+                    finished.add(item.id)
+                    review_tier = (f"tier1_fast_{'accept' if direction == 'valid' else 'reject'}"
+                                   if tier == 1 else f"tier{tier}_agreement")
+                    observations = list(records.values())
+                    span = (item.start, item.end)
+                    if parent_audit := persist(item.candidate, direction, review_tier, observations, span=span,
+                                               children=children):
+                        for child in children:
+                            persist(child, direction, review_tier, observations, parent=item.id,
+                                    parent_audit=parent_audit, span=span)
+            on_result(None, totals)
+        remaining = [item for item in remaining if item.id not in finished]
+
+    for item in remaining:
+        queue_fallback(item.candidate, history[item.id].values(),
+                       reason="STAGGERED_REVIEW_REQUIRES_STANDARD_AUDIT", children=duplicates.get(item.id, ()))
     checked = totals["sample_checked"]
     totals["sample_agreement"] = totals["sample_agreed"] / checked if checked else None
     totals["sample_alert"] = checked > 0 and totals["sample_agreement"] < policy["cascade"]["audit_min_agreement"]

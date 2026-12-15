@@ -1,6 +1,6 @@
 <script setup>
 import { computed } from 'vue';
-import { buckets, duration, percent } from '../workbench';
+import { auditProgressLabel, buckets, duration, percent } from '../workbench';
 
 const props = defineProps({
   job: Object, counts: Object, busy: Boolean, runId: String, elapsed: Number,
@@ -19,15 +19,7 @@ const preparing = computed(() => running.value && progress.value.phase === 'prep
 const screening = computed(() => progress.value.screening);
 const displayedBuckets = computed(() => Object.fromEntries(Object.entries(buckets)
   .filter(([key]) => props.resultBucketsEnabled || !key.startsWith('human_'))));
-const statusLabels = {
-  queued: '排队中', pending: '排队中', running: '审核中',
-  paused: '已暂停', completed: '已完成', failed: '任务失败', cancelled: '已取消',
-};
-const status = computed(() => {
-  if (preparing.value) return '正在筛选待审核候选';
-  if (running.value && progress.value.phase === 'batch_screening') return '分段批量初审';
-  return statusLabels[props.job?.status] || '空闲';
-});
+const status = computed(() => auditProgressLabel(props.job));
 const blockedModels = computed(() => props.pausedModels.length ? props.pausedModels : props.job?.paused_models ?? []);
 const modelNames = computed(() => blockedModels.value.map(model => {
   const billing = model.http_status === 402 || ['INSUFFICIENT_BALANCE', 'HISTORICAL_INSUFFICIENT_BALANCE'].includes(model.reason_code);
@@ -77,6 +69,21 @@ const deferredCount = computed(() => progress.value.contract_upgrade_deferred?.l
       <p v-if="screening" class="muted">
         批量初审已结算 {{ screening.settled }} 条，去重 {{ screening.deduplicated }} 条，调用模型 {{ screening.model_calls }} 次
       </p>
+      <p v-if="screening?.fallback != null" class="muted">
+        转单条复审 {{ screening.fallback }} 条，其中直接跳过批量筛查 {{ screening.low_risk_bypassed }} 条
+        <template v-if="progress.dedup_reused">；复用代表项结论 {{ progress.dedup_reused }} 条</template>
+      </p>
+      <p v-if="screening?.tiers" class="muted">
+        <span v-for="(stage, name) in screening.tiers" :key="name">
+          {{ { tier1: '初审', tier2: '二审', tier3: '三审' }[name] }} {{ stage.model_calls }} 次
+          <template v-if="stage.average_candidates_per_call != null">（平均 {{ stage.average_candidates_per_call.toFixed(1) }} 条/次）</template>
+          <span aria-hidden="true">　</span>
+        </span>
+      </p>
+      <details v-if="Object.keys(screening?.admission_fallback_reasons || {}).length">
+        <summary>批量准入未通过原因</summary>
+        <ul><li v-for="(count, reason) in screening.admission_fallback_reasons" :key="reason">{{ reason }} · {{ count }} 条</li></ul>
+      </details>
       <p v-if="screening?.sample_checked" :class="screening.sample_alert ? 'alert warning' : 'muted'" role="status">
         抽样复核 {{ screening.sample_checked }} / {{ screening.sample_selected }} 条，结论一致率 {{ (100 * screening.sample_agreed / screening.sample_checked).toFixed(0) }}%
       </p>

@@ -98,7 +98,8 @@ class JobRunner:
             logging.getLogger(__name__).exception("Audit worker failed for %s", job["job_id"])
             latest = self.repository.get_job(job["job_id"])
             try: self.repository.complete_job(
-                job["job_id"], {"error": str(exc), "cancelled": bool(latest.get("cancel_requested"))},
+                job["job_id"], {**(latest.get("progress") or {}), "error": str(exc),
+                                "cancelled": bool(latest.get("cancel_requested"))},
                 failed=not bool(latest.get("cancel_requested")),
                 cancelled=bool(latest.get("cancel_requested")),**fence,
             )

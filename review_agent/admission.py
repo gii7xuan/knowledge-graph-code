@@ -102,6 +102,8 @@ def validate_admission(candidate, decision, ontology_release, source_snapshot, e
     if open_schema:
         blocked_states -= {"pending_ontology_alignment", "awaiting_ontology_review", "awaiting_ontology_release",
                            "schema_unresolved", "mapping_review"}
+        if decision.get("admission_basis") == "batch_screening_v2":
+            blocked_states.discard("reaudit_required")
     if candidate.get("workflow_state") in blocked_states:
         reasons.append("CANDIDATE_WORKFLOW_NOT_ADMITTED")
     triple = candidate.get("triple") or {}
@@ -180,7 +182,7 @@ def validate_admission(candidate, decision, ontology_release, source_snapshot, e
             reasons.append('BATCH_THREE_AXIS_APPROVAL_REQUIRED')
     elif scoped:
         from .scope_policy import DEFAULT_POLICY
-        policy=(decision.get('admission_policy') or {}).get('scope_policy') or DEFAULT_POLICY
+        scope_policy=(decision.get('admission_policy') or {}).get('scope_policy') or DEFAULT_POLICY
         scopes={a.get('knowledge_scope') for a in assessments if a.get('role')=='support'}
         expressions={a.get('expression_status') for a in assessments if a.get('role')=='support'}
         action_scope = (decision.get('consensus') or {}).get('review_axes', {}).get('scope', {})
@@ -195,11 +197,17 @@ def validate_admission(candidate, decision, ontology_release, source_snapshot, e
             and action_scope.get('status') == 'include' and action_scope.get('classification_confirmed'))
         if not scopes or None in scopes or 'unresolved' in scopes or len(scopes)!=1 and not same_include_action:
             reasons.append('KNOWLEDGE_SCOPE_CONFIRMATION_REQUIRED')
-        if scopes & set(policy.get('excluded_scopes',[])): reasons.append('EXCLUDED_BY_SCOPE')
+        if scopes & set(scope_policy.get('excluded_scopes',[])): reasons.append('EXCLUDED_BY_SCOPE')
         if expressions!={'faithful'}: reasons.append('FAITHFUL_EXPRESSION_CONFIRMATION_REQUIRED')
     if any(a.get("role") == "counter" for a in assessments): reasons.append("UNRESOLVED_COUNTEREVIDENCE")
     final = decision.get("decision")
-    if final == "auto_accept" and batch:
+    duplicate = decision.get("admission_basis") == "duplicate_review_v1"
+    if final == "auto_accept" and duplicate:
+        if mode != "active" or not policy.get("auto_accept_enabled"):
+            reasons.append("AUTOMATIC_ADMISSION_DISABLED")
+        if not decision.get("dedup_parent_decision_id") or not decision.get("dedup_parent_audit_id"):
+            reasons.append("EXACT_DUPLICATE_APPROVAL_REQUIRED")
+    elif final == "auto_accept" and batch:
         if mode != "active" or not open_schema or not policy.get("auto_routing_enabled") or not policy.get("auto_accept_enabled"):
             reasons.append("AUTOMATIC_ADMISSION_DISABLED")
         if not decision.get("batch_screening_policy_hash") or not decision.get("batch_id"):

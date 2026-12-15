@@ -193,9 +193,14 @@ class FourAxisRoutingTests(unittest.TestCase):
 
 
 class FourAxisIntegrationTests(unittest.TestCase):
-    def setUp(self):
-        self.fixture=integration_fixtures.OntologyExtensionTests(methodName='runTest');self.fixture.setUp()
+    def setUp(self, *, source_audit=True):
+        self.fixture=integration_fixtures.OntologyExtensionTests(methodName='runTest')
         self.addCleanup(self.fixture.doCleanups)
+        if source_audit:
+            self.fixture.setUp()
+        else:
+            self.fixture.prepare_source_fixture()
+            self.fixture.candidate = self.fixture.add_source_candidate()
 
     def run_case(self, semantic=False, scope='general', frequency=False, missing=False, invalid_planner=False, mapping_preflight=False, model_mapping='unassigned', missing_mapping_definition=False, version=v7.CONTRACT_VERSION, dispute_review=False, opinion_override=None, weighting=None, assigned_mapping=False):
         f=self.fixture;c=copy.deepcopy(f.candidate);c['candidate_id']+='_four'

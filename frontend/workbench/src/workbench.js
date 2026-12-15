@@ -18,6 +18,13 @@ export function voteSummary(item) {
   return item.audit_status ? '未产生投票' : '待投票';
 }
 export function percent(done, total) { return total > 0 ? Math.min(100, Math.max(0, Number(done || 0) / total * 100)) : 0; }
+export function auditProgressLabel(job) {
+  const { phase } = job?.progress || {};
+  if (job?.status === 'running' && phase === 'preparing') return '正在筛选待审核候选';
+  if (job?.status === 'running' && phase === 'batch_screening') return '分段批量初审';
+  return { queued: '排队中', pending: '排队中', running: '审核中', paused: '已暂停',
+    completed: '已完成', failed: '任务失败', cancelled: '已取消' }[job?.status] || '空闲';
+}
 export function duration(seconds) {
   if (seconds == null || !Number.isFinite(Number(seconds))) return '—';
   const n = Math.max(0, Math.floor(seconds)); return [Math.floor(n / 3600), Math.floor(n / 60) % 60, n % 60].map(v => String(v).padStart(2, '0')).join(':');

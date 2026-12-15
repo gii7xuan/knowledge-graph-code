@@ -7,8 +7,8 @@ from review_agent.revision_service import RevisionService
 class TieredIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.fixture=test_review_four_axes.FourAxisIntegrationTests(methodName='runTest')
-        self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
+        self.fixture.setUp(source_audit=False)
 
     def review(self, scope='general', mode='active'):
         c,_,orchestrator=self.fixture.run_case(assigned_mapping=True,model_mapping='matched',scope=scope,
@@ -78,6 +78,10 @@ class TieredIntegrationTests(unittest.TestCase):
             self.assertEqual(connection.execute('SELECT COUNT(*) FROM import_outbox').fetchone()[0],outbox_count)
 
     def test_automatic_draft_approval_apply_and_fresh_admission(self):
+        self.check_automatic_draft()
+
+    def check_automatic_draft(self, *, use_review_seat=False, enable_live_direct_after_audit=False):
+        from unittest.mock import patch
         from review_agent.llm_clients import MockLLMClient
         from review_agent.contracts import fact_key_for
         from review_agent.service import ReviewService
@@ -99,10 +103,15 @@ class TieredIntegrationTests(unittest.TestCase):
                     'field_evidence':{'qualifier_status.condition':[eid]},
                     'field_notes':{'qualifier_status.condition':'MOCK inspect full frozen source scope'},
                     'reviewed_scopes':{'condition':{'scope':'current_chunk','evidence_ids':[eid]}}}}
-        orchestrator.planner_client=MockLLMClient(plan,model_id='draft',model_family='draft')
+        orchestrator.planner_client = None if use_review_seat else MockLLMClient(plan, model_id='draft', model_family='draft')
+        if use_review_seat:
+            orchestrator.config['routing']['auto_revision_slot'] = 'c'
         for voter in orchestrator.validators:
             normal=voter['client']._callable
-            def judge(payload, normal=normal):
+            def judge(payload, normal=normal, voter_id=voter['id']):
+                if use_review_seat and 'output_schema' in payload:
+                    self.assertEqual(voter_id, 'c')
+                    return plan(payload)
                 if payload.get('task_type')=='candidate_revision_review':
                     eid=payload['evidence_ids'][0]
                     return {'decision':'approve','field_reviews':[{'field':field,'status':'not_stated_in_scope',
@@ -123,11 +132,20 @@ class TieredIntegrationTests(unittest.TestCase):
         self.assertEqual(initial['decision'],'auto_revise',initial)
         with repository.connect() as connection:
             task_id=connection.execute('SELECT task_id FROM auto_revision_tasks WHERE candidate_id=?',(c['candidate_id'],)).fetchone()[0]
+        if enable_live_direct_after_audit:
+            orchestrator.config['routing']['direct_apply_auto_revision'] = True
         service=ReviewService(repository,config=orchestrator.config,orchestrator=orchestrator)
-        applied=execute_auto_revision(service,{'task_id':task_id})
+        with patch.object(repository, 'update_auto_revision_task',
+                          wraps=repository.update_auto_revision_task) as update:
+            applied=execute_auto_revision(service,{'task_id':task_id})
         self.assertEqual(applied['status'],'revision_applied',applied)
         task=repository.auto_revision_task(task_id)
         self.assertEqual(task['applied_revision'],2)
+        if use_review_seat:
+            self.assertEqual([sum('output_schema' in call for call in voter['client'].calls)
+                              for voter in orchestrator.validators], [0, 0, 1])
+            self.assertEqual([call.args[1] for call in update.call_args_list],
+                             ['auto_revision_drafting', 'auto_revision_ready_to_apply'])
         again=RevisionService(repository).apply(task['draft_id'],task['draft_hash'],parent_task_id=task_id)
         self.assertTrue(again['idempotent'])
         # Simulate an old/incomplete handoff marker after application: the

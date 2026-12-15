@@ -315,6 +315,7 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
              "paused": False, "cancelled": False, "results": [], "review_versions": versions,
              "progress_write_failures": 0, "progress_file_stale": False}
     state['contract_upgrade_deferred']=upgrade_deferred
+    state["dedup_reused"] = 0
     resumed_screening = config.get("_resumed_screening")
     if resumed_screening:
         state.update(phase="candidate_review", resumed_screening=resumed_screening)
@@ -423,6 +424,26 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
             state["interrupted"] += 1
         elif status != "paused":
             state["failed"] += 1
+        children = worker.get("dedup_children") or []
+        if children and status != "paused" and not (should_cancel and should_cancel()):
+            parent = None
+            if status == "completed" and (outcome.get("result") or {}).get("committed") and config.get("mode", "shadow") == "active":
+                latest = repository.latest_decision(payload["candidate_id"])
+                if (latest and latest.get("audit_id") == payload["audit_id"]
+                        and latest.get("decision") in {"auto_accept", "auto_reject"}):
+                    parent = latest
+            from .duplicate_review import reuse_single_review
+            parent_candidate = (repository.get_revision(payload["candidate_id"], payload["revision"]) if parent else None)
+            for child in children:
+                audit_id = reuse_single_review(repository, child, parent_candidate, parent, job_binding=job_binding,
+                                               execution_id=execution_id) if parent else None
+                if not audit_id:
+                    pending.append(child)
+                    continue
+                state["dedup_reused"] += 1
+                state["completed"] += 1
+                state["results"].append({"audit_id": audit_id, "candidate_id": child["candidate_id"],
+                    "revision": child["revision"], "status": "dedup_reused", "dedup_parent_audit_id": payload["audit_id"]})
 
     request_pool = None
     publish()
@@ -468,15 +489,18 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
             while index < len(pending) and len(active) < parallel:
                 candidate = pending[index]
                 index += 1
+                children = candidate.get("_dedup_children") or []
                 current = repository.get_candidate(candidate["candidate_id"])
                 if current.get("human_status") == "confirmed" or waits_for_ontology(current):
                     state["skipped"] += 1
                     state["selected"] -= 1
+                    pending.extend(children)
                     continue
                 # Another job may have finished this candidate since queue selection.
                 if not force and repository.has_healthy_audit(candidate["candidate_id"], candidate["revision"], versions, members):
                     state["skipped"] += 1
                     state["selected"] -= 1
+                    pending.extend(children)
                     continue
                 payload = {"database": str(repository.database_path.resolve()), "run_id": run_id,
                     "candidate_id": candidate["candidate_id"], "revision": candidate["revision"],
@@ -522,7 +546,7 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
                         slot = _start_persistent_slot()
                         slot["task_tx"].send(payload)
                     active[slot["result_rx"]] = {"process": slot["process"], "payload": payload,
-                                                 "started": began, "slot": slot}
+                                                 "started": began, "slot": slot, "dedup_children": children}
                 else:
                     receiver, sender = ctx.Pipe(duplex=False)
                     process = ctx.Process(target=_worker_target or _candidate_worker, args=(sender, payload),
@@ -535,6 +559,7 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
                         raise
                     sender.close()
                     active[receiver] = {"process": process, "payload": payload, "started": began}
+                    active[receiver]["dedup_children"] = children
             ready = wait(list(active), timeout=.1) if active else []
             outcomes = []
             for connection in ready:

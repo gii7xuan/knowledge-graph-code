@@ -66,17 +66,39 @@ def validator_settings(slot, *, root=ROOT):
 
 def configured_planner(config):
     """Same explicit connection resolution, separate role and model identity."""
-    slot = {"id": "planner", 'request_timeout_seconds':(config.get('budget') or {}).get('per_call_timeout_seconds',45), **(config.get("planner") or {})}
+    slot = {
+        "id": "planner",
+        "request_timeout_seconds": (config.get("budget") or {}).get(
+            "per_call_timeout_seconds", DEFAULT_VALIDATOR_TIMEOUT
+        ),
+        **(config.get("planner") or {}),
+    }
     return validator_settings(slot)
 
 
-def create_planner_client(config):
-    from .llm_clients import OpenAICompatibleClient
-    settings = configured_planner(config)
-    if not (config.get("planner") or {}).get("enabled", False):
-        return None
+def _client_from_settings(settings):
     if not all(settings[k] for k in ("model", "family", "api_key", "base_url")):
         return None
+    from .llm_clients import OpenAICompatibleClient
+
     return OpenAICompatibleClient(api_key=settings["api_key"], base_url=settings["base_url"],
         model_id=settings["model"], model_family=settings["family"], verify_ssl=settings["verify_ssl"],
         timeout_seconds=settings['http_timeout_seconds'], thinking_mode=settings['thinking_mode'],stream_responses=settings['stream_responses'])
+
+
+def create_planner_client(config):
+    if not (config.get("planner") or {}).get("enabled", False):
+        return None
+    return _client_from_settings(configured_planner(config))
+
+
+def create_auto_revision_client(config, validators=None):
+    """Resolve a draft client independently of the ReAct planning loop."""
+    client = _client_from_settings(configured_planner(config))
+    if client is not None:
+        return client
+
+    preferred = (config.get("routing") or {}).get("auto_revision_slot") or "judge_c"
+    available = [slot for slot in validators or () if slot.get("client") is not None]
+    return next((slot["client"] for slot in available if slot.get("id") == preferred),
+                available[0]["client"] if available else None)

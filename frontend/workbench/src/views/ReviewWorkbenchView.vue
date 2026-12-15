@@ -5,7 +5,7 @@ import { usePolling } from '../composables/usePolling';
 import { useToast } from '../composables/useToast';
 import { acceptanceErrorMessage } from '../manualAcceptance';
 import { withReviewAudit, startAuditBatch, submitReviewDecision } from '../reviewActions';
-import { queryString } from '../workbench';
+import { auditProgressLabel, percent, queryString } from '../workbench';
 import ReviewCandidateQueue from '../components/ReviewCandidateQueue.vue';
 import ReviewProgressBar from '../components/ReviewProgressBar.vue';
 import ReviewCandidateDetail from '../components/ReviewCandidateDetail.vue';
@@ -18,9 +18,27 @@ const { toast } = useToast(); let sequence = 0, detailSequence = 0, clock;
 const actionError = ref(''), pausedModels = ref([]);
 const decisionError = ref(''), decisionMessage = ref('');
 const factConfirmationEnabled = ref(false);
+const reviewJobs = ref([]), overviewError = ref('');
 let jobGeneration = 0;
 const runOptions = computed(() => runs.value.filter(r => !book.value || r.book_id === book.value || books.value.find(b => b.book_id === book.value)?.markdown_path === (r.markdown_path || r.metadata?.markdown_path)));
 const activeJobId = computed(() => job.value?.job_id || job.value?.id);
+const runLabel = id => runs.value.find(run => run.run_id === id)?.name || id;
+const overview = usePolling(async () => {
+  try {
+    const response = await api('/api/triplets/audit-jobs/overview');
+    reviewJobs.value = response.items || [];
+    overviewError.value = '';
+    const latestForRun = reviewJobs.value.find(item => item.run_id === runId.value);
+    if (latestForRun && latestForRun.job_id !== activeJobId.value && !busy.value) {
+      jobGeneration++;
+      job.value = latestForRun;
+      elapsed.value = 0;
+      poll.refresh();
+    }
+  } catch (e) {
+    overviewError.value = e.message;
+  }
+}, 4000);
 async function fetchPage() {
   const query = queryString({ run_id: runId.value, book_id: book.value, decision_filter: filter.value || 'all', page: page.value, page_size: 40, compact: 1 });
   const summaryQuery = queryString({ run_id: runId.value, book_id: book.value });
@@ -116,6 +134,7 @@ async function action(kind) {
     pausedModels.value = [];
     toast(kind === 'cancel' ? '已请求取消审核' : '审核任务已提交：' + result.job_id);
     await poll.refresh();
+    overview.refresh();
   } catch (e) {
     if (generation !== jobGeneration) return;
     if (e.data?.paused_models || kind !== 'check') pausedModels.value = e.data?.paused_models || [];
@@ -159,6 +178,31 @@ async function reaudit() { if (busy.value) return; busy.value = true; decisionEr
         <h1>三元组审核</h1>
         <button :disabled="loading" @click="load()">刷新候选</button>
       </div>
+      <section v-if="reviewJobs.length || overviewError" class="panel section-pad review-jobs" aria-label="最近审核批次">
+        <h2>审核进度</h2>
+        <p v-if="overviewError" class="alert warning" role="status">进度暂时无法刷新：{{ overviewError }}</p>
+        <div class="review-jobs-list">
+          <article v-for="entry in reviewJobs" :key="entry.job_id" class="review-job">
+            <div class="section-toolbar">
+              <strong :title="entry.run_id">{{ runLabel(entry.run_id) }}</strong>
+              <span :class="['badge', { 'error-text': entry.status === 'failed' }]">{{ auditProgressLabel(entry) }}</span>
+            </div>
+            <progress :aria-label="runLabel(entry.run_id) + '审核进度'"
+              :value="percent(entry.progress.completed, entry.progress.total)" max="100" />
+            <div class="progress-caption">
+              <span v-if="entry.progress.total">已完成 {{ entry.progress.completed ?? 0 }} / {{ entry.progress.total }} 条</span>
+              <span v-else>候选总数待统计</span>
+              <span v-if="entry.status === 'running' && entry.progress.phase === 'preparing'">已筛选 {{ entry.progress.scanned ?? 0 }} 条</span>
+              <span v-if="entry.progress.failed || entry.progress.interrupted">失败 {{ entry.progress.failed ?? 0 }} · 中断 {{ entry.progress.interrupted ?? 0 }}</span>
+              <button class="text-button" :disabled="runId === entry.run_id"
+                @click="emit('navigate', '/review?' + queryString({ run_id: entry.run_id }))">查看批次</button>
+            </div>
+            <p v-if="entry.auto_revision?.pending || entry.auto_revision?.working || entry.auto_revision?.rechecking" class="muted">
+              自动修订：待起草 {{ entry.auto_revision.pending }} · 修订中 {{ entry.auto_revision.working }} · 待复审或复审中 {{ entry.auto_revision.rechecking }}
+            </p>
+          </article>
+        </div>
+      </section>
       <ReviewProgressBar
         :job="job" :counts="counts" :result-buckets-enabled="factConfirmationEnabled" :run-id="runId"
         :elapsed="elapsed" :busy="busy" :action-error="actionError" :paused-models="pausedModels"
