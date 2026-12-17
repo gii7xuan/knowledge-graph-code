@@ -9,7 +9,7 @@ const props = defineProps({ query: Object, modelConfigs: Array, selectedModelId:
 const emit = defineEmits(['navigate', 'update:selectedModelId', 'model-created']);
 const books = ref([]), book = ref(props.query?.book || ''), job = ref({}), elapsed = ref(0);
 const error = ref(''), statusError = ref(''), busy = ref(false);
-const form = reactive({ chunk_size: 600, max_workers: 4, max_output_tokens: 4096, split_depth: 2, stream: true, resume_from_checkpoint: true, partial_keep: true, enable_thinking: false });
+const form = reactive({ chunk_size: 1600, max_workers: 4, max_output_tokens: 8192, split_depth: 1, stream: true, resume_from_checkpoint: true, partial_keep: true, enable_thinking: false });
 const selected = computed(() => books.value.find(b => b.book_id === book.value));
 const metrics = computed(() => extractionMetrics(job.value, elapsed.value));
 const statusLabels = { idle: '空闲', starting: '正在准备抽取', running: '运行中', stopped: '已停止', completed: '已完成', incomplete: '部分完成', failed: '失败' };

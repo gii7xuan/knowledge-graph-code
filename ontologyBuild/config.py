@@ -40,14 +40,14 @@ class OntologyPipelineConfig:
     timeout_seconds: int = 180
     max_retries: int = 4
     context_max_chars: int = 8000
-    chunk_size: int = 600
-    chunk_overlap: int = 80
+    chunk_size: int = 2400
+    chunk_overlap: int = 150
     max_output_tokens: int = 8192
     stream_responses: bool = True
     thinking_mode: str = 'disabled'
     compact_output: bool = True
-    adaptive_retry_chunk_size: int = 400
-    adaptive_retry_chunk_overlap: int = 40
+    adaptive_retry_chunk_size: int = 1000
+    adaptive_retry_chunk_overlap: int = 80
     base_policy: str = "strict"
     enable_shacl: bool = False
     enable_owl: bool = False
@@ -104,14 +104,14 @@ class OntologyPipelineConfig:
             "timeout_seconds": int_env("ONTOLOGY_TIMEOUT_SECONDS", 180),
             "max_retries": int_env("ONTOLOGY_MAX_RETRIES", 4),
             "context_max_chars": int_env("ONTOLOGY_CONTEXT_MAX_CHARS", 8000),
-            "chunk_size": int_env("ONTOLOGY_CHUNK_SIZE", 600),
-            "chunk_overlap": int_env("ONTOLOGY_CHUNK_OVERLAP", 80),
+            "chunk_size": int_env("ONTOLOGY_CHUNK_SIZE", cls.chunk_size),
+            "chunk_overlap": int_env("ONTOLOGY_CHUNK_OVERLAP", cls.chunk_overlap),
             "max_output_tokens": int_env("ONTOLOGY_MAX_OUTPUT_TOKENS", 8192),
             "stream_responses": boolean(env.get('ONTOLOGY_STREAM_RESPONSES', 'true')),
             "thinking_mode": env.get('ONTOLOGY_THINKING_MODE', 'disabled').strip().lower(),
             "compact_output": boolean(env.get('ONTOLOGY_COMPACT_OUTPUT', 'true')),
-            "adaptive_retry_chunk_size": int_env("ONTOLOGY_ADAPTIVE_RETRY_CHUNK_SIZE", 400),
-            "adaptive_retry_chunk_overlap": int_env("ONTOLOGY_ADAPTIVE_RETRY_CHUNK_OVERLAP", 40),
+            "adaptive_retry_chunk_size": int_env("ONTOLOGY_ADAPTIVE_RETRY_CHUNK_SIZE", cls.adaptive_retry_chunk_size),
+            "adaptive_retry_chunk_overlap": int_env("ONTOLOGY_ADAPTIVE_RETRY_CHUNK_OVERLAP", cls.adaptive_retry_chunk_overlap),
             "base_policy": env.get("ONTOLOGY_BASE_POLICY", "strict").strip().lower(),
             "enable_shacl": bool_env("ONTOLOGY_ENABLE_SHACL", False),
             "enable_owl": bool_env("ONTOLOGY_ENABLE_OWL", False),

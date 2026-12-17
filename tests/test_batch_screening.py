@@ -12,7 +12,7 @@ from extract_triplets.candidate_contract import normalize_candidate
 from extract_triplets.pipeline_v4 import source_scope
 from review_agent.batch import run_review_batch
 from review_agent.batch_protocol import accepted_rows, _response_rows
-from review_agent.batch_review import run_screening, settings
+from review_agent.batch_review import Prepared, SourcePackets, run_screening, settings
 from review_agent.contracts import fact_key_for, sha256_json
 from review_agent.llm_clients import LLMResponse, MockLLMClient
 from review_agent.repository import ReviewRepository
@@ -206,6 +206,129 @@ class BatchScreeningTests(unittest.TestCase):
         self.assertEqual(report["fallback"], 2)
         self.assertEqual(report["admission_fallback_reasons"], {"QUALIFIER_STATUS_UNKNOWN": 1})
         self.assertEqual(len(remaining[0]["_batch_screening"]["observations"]), 1)
+
+    def test_batch_projection_normalizes_field_defaults_with_frozen_revisions(self):
+        from schema.entity_registry import local_entity_id
+        from to_neo4j.fact_projection import prepare
+
+        self.config["ontology_guard"] = {"enabled": False}
+        self.config["routing"].update(auto_routing_enabled=True, auto_accept_enabled=True)
+        entity = self.candidate(0)
+        literal = self.candidate(1, head="C", tail="D")
+        for item, kind in ((entity, "unknown"), (literal, "literal")):
+            item.update(fact_key_state="provisional", fact_key=f"provisional:{item['candidate_id']}:1")
+            triple = item["triple"]
+            triple.update(tail_kind=kind, tail_entity_id=None, datatype=None, value=None)
+            triple["qualifiers"].update(polarity="unknown", modality="unknown", condition=" 无 ")
+            triple["qualifier_status"].update(polarity="unknown", modality="unknown", condition="unknown")
+        literal["triple"]["qualifiers"].update(polarity="negative", condition=" under load ")
+        candidates = self.install(entity, literal)
+
+        def respond(payload):
+            return {"results": [vote(row["candidate_id"], quote="A relates B." if row["head"] == "A" else "C relates D.")
+                                for row in payload["candidates"]]}
+
+        remaining, report = self.screen(candidates, self.voters([respond] * 3))
+        self.assertEqual(remaining, [])
+        self.assertEqual(report["settled"], 2)
+        for raw in (entity, literal):
+            cid = raw["candidate_id"]
+            self.assertEqual(self.repo.get_revision(cid, 1)["triple"], raw["triple"])
+            desired = self.repo.current_admitted_contributions(cid)["desired"][0]
+            triple = desired["candidate"]["triple"]
+            graph = prepare(desired)
+            self.assertEqual(graph["fact_key"], desired["admission"]["canonical_fact_key"])
+            self.assertIsNone(triple["qualifiers"]["modality"])
+            self.assertEqual(triple["qualifier_status"]["modality"], "not_stated")
+            self.assertEqual(triple["qualifier_status"]["polarity"], "extracted")
+            if raw is entity:
+                self.assertEqual(graph["tail_kind"], "entity")
+                self.assertEqual(graph["tail_key"], local_entity_id(raw["document_id"], raw["document_version"], "B"))
+                self.assertEqual(triple["qualifiers"]["polarity"], "positive")
+                self.assertEqual(triple["qualifier_status"]["condition"], "not_stated")
+            else:
+                self.assertEqual(graph["tail_kind"], "literal")
+                self.assertEqual(json.loads(graph["literal_json"])["value"], "D")
+                self.assertEqual(triple["qualifiers"]["polarity"], "negative")
+                self.assertEqual(triple["qualifiers"]["condition"], "under load")
+
+    def test_batch_projection_preserves_explicit_unsupported_modality(self):
+        self.config["ontology_guard"] = {"enabled": False}
+        self.config["routing"].update(auto_routing_enabled=True, auto_accept_enabled=True)
+        item = self.candidate(0)
+        item.update(fact_key_state="provisional", fact_key=f"provisional:{item['candidate_id']}:1")
+        item["triple"].update(tail_kind="proposition", tail_entity_id=None)
+        item["triple"]["qualifiers"]["modality"] = "must_not"
+        item["triple"]["qualifier_status"]["modality"] = "unknown"
+        candidate, = self.install(item)
+        respond = lambda payload: {"results": [vote(row["candidate_id"]) for row in payload["candidates"]]}
+
+        remaining, report = self.screen([candidate], self.voters([respond] * 3))
+        self.assertEqual(len(remaining), 1)
+        self.assertNotIn("TAIL_KIND_UNSUPPORTED", report["admission_fallback_reasons"])
+        self.assertNotIn("ENTITY_IDENTITY_UNVERIFIED", report["admission_fallback_reasons"])
+        self.assertEqual(report["admission_fallback_reasons"]["MODALITY_UNKNOWN_OR_UNSUPPORTED"], 1)
+        self.assertIsNone(self.repo.latest_decision(item["candidate_id"]))
+
+    def test_batch_admits_event_and_proposition_tails_without_changing_source_revisions(self):
+        from review_agent.admission import admitted_candidate
+        from schema.entity_registry import local_entity_id
+        from to_neo4j.fact_projection import prepare
+
+        self.config["ontology_guard"] = {"enabled": False}
+        self.config["routing"].update(auto_routing_enabled=True, auto_accept_enabled=True)
+        event, proposition = self.candidate(0), self.candidate(1, head="C", tail="D")
+        for item, kind in ((event, "event"), (proposition, "proposition")):
+            item["triple"].update(tail_kind=kind, tail_entity_id=None)
+            item["fact_key_state"] = "provisional"
+            item["fact_key"] = fact_key_for(item)
+        candidates = self.install(event, proposition)
+
+        def respond(payload):
+            return {"results": [vote(row["candidate_id"], quote="A relates B." if row["head"] == "A" else "C relates D.")
+                                for row in payload["candidates"]]}
+
+        remaining, report = self.screen(candidates, self.voters([respond] * 3))
+        self.assertEqual(remaining, [])
+        self.assertEqual(report["settled"], 2)
+        for item in (event, proposition):
+            cid = item["candidate_id"]
+            state = self.repo.current_admitted_contributions(cid)
+            self.assertEqual(state["admission_reasons"], [])
+            desired = state["desired"][0]
+            graph = prepare(desired)
+            self.assertEqual(graph["tail_kind"], item["triple"]["tail_kind"])
+            self.assertEqual(graph["tail_key"], local_entity_id(item["document_id"], item["document_version"], item["triple"]["tail"]))
+            self.assertIsNone(graph["literal_key"])
+            self.assertFalse(graph["direct_edge"])
+            self.assertEqual(self.repo.get_revision(cid, 1)["triple"], item["triple"])
+
+        # Project immutable rows through the single-review path with the same subject and predicate.
+        policy = {"ontology_guard_enabled": False}
+        fields = {"normalized_relation": "relates"}
+        other_event = {**event, "triple": {**event["triple"], "tail": "D"}}
+        same_text_proposition = {**event, "triple": {**event["triple"], "tail_kind": "proposition"}}
+        projected = [admitted_candidate(item, policy, fields) for item in (event, other_event, same_text_proposition)]
+        self.assertTrue(all(item["triple"]["tail_entity_id"] for item in projected))
+        self.assertEqual(len({item["fact_key"] for item in projected}), 3)
+
+    def test_packed_groups_keep_distinct_sources_and_the_character_limit(self):
+        first, second = self.candidate(0), self.candidate(1, head="C", tail="D")
+        items = [Prepared(first, 0, 12, "section1", 0, True),
+                 Prepared(second, 13, 25, "section2", 1, True)]
+        self.config["batch_review"].update(group_by="section_id", max_evidence_chars_per_batch=8000)
+        source = SourcePackets(self.manifest, settings(self.config))
+        self.assertEqual(source.groups(items), [[items[0]], [items[1]]])
+        self.assertEqual(source.groups(items, cross_section=True), [items])
+        self.config["batch_review"]["group_by"] = "packed"
+        source = SourcePackets(self.manifest, settings(self.config))
+        self.assertEqual(source.groups(items), [items])
+        packet = source.payload(items)
+        self.assertEqual(len({row["source_id"] for row in packet["candidates"]}), 2)
+        self.assertEqual(set(accepted_rows([vote(first["candidate_id"]), vote(second["candidate_id"])], packet)),
+                         {first["candidate_id"]})
+        source.limit = 23
+        self.assertEqual(source.groups(items), [[items[0]], [items[1]]])
 
     def test_sample_disagreement_is_reported_and_falls_back(self):
         item, = self.install(self.candidate(0))

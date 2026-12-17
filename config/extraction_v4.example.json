@@ -1,10 +1,11 @@
 {
   "extraction": {
+    "chunk_size": 1600,
     "max_model_calls": 64,
     "request_attempts": 2,
-    "max_split_depth": 3,
+    "max_split_depth": 1,
     "min_scope_chars": 80,
-    "max_tokens": 4096,
+    "max_tokens": 8192,
     "filter_policy": {"exercise_sections": "defer"}
   }
 }

@@ -11,6 +11,22 @@ from llm_runtime import fingerprint
 
 
 class CompactOntologyTests(unittest.TestCase):
+    def test_chunk_filters_use_heading_ancestry_and_keep_definitions(self):
+        from ontologyBuild.document_preprocessor import classify_chunk
+
+        cases = [
+            ('第3章 事务 > 3.5 课后习题 > 选择题', '选择正确的选项。', 'exercise_section'),
+            ('Chapter > Bibliography > Textbooks', 'Publication details.', 'reference_or_index'),
+            ('调度算法', '~~~python\n' + '    print("item")\n' * 8 + '~~~', 'code_listing'),
+            ('调度算法 > 推导', '代入上式。\n$$' + r'\frac{n}{n+1}' * 12 + '$$', 'math_derivation'),
+            ('调度算法 > 例题', '响应时间是指从提交请求到首次响应的时间。\n$$' + r'\frac{n}{n+1}' * 12 + '$$', 'body'),
+            ('调度算法 > 示例代码', '轮转法是指按时间片依次调度。\n```py\n' + '    print("item")\n' * 8 + '```', 'body'),
+        ]
+        for title, text, reason in cases:
+            with self.subTest(title=title, reason=reason):
+                self.assertEqual(classify_chunk({'breadcrumb_path': title, 'content': text}),
+                                 ('include' if reason == 'body' else 'exclude', reason))
+
     def test_default_prompt_requests_only_three_candidate_arrays(self):
         requests = []
         def create(**request):

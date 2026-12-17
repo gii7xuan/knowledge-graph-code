@@ -184,12 +184,50 @@ class SpeedupTests(unittest.TestCase):
         self.assertEqual(len(result['candidates']), 1)
         self.assertEqual(result['status'], 'incomplete')
 
-    def test_default_all_malformed_split_is_bounded_at_two_levels(self):
+    def test_default_all_malformed_split_is_bounded_at_one_level(self):
         client = Client(lambda _: {'triplets': [{'head': 'broken'}], 'coverage_status': 'complete_for_supplied_scope'})
         result = extract_candidates(self.index('A relates B. ' * 80), ONTOLOGY, {}, llm_client=client,
             model='fixture', run_id='fixture', settings={'min_scope_chars': 1})
-        self.assertEqual(len(client.calls), 7)
-        self.assertEqual(max(r['depth'] for r in result['requests']), 2)
+        self.assertEqual(len(client.calls), 3)
+        self.assertEqual(max(r['depth'] for r in result['requests']), 1)
+
+    def test_sparse_qualifiers_materialize_without_overwriting_explicit_uncertainty(self):
+        from extract_triplets.candidate_contract import QUALIFIER_FIELDS, SPARSE_QUALIFIER_WIRE
+        from review_agent.repository import ReviewRepository
+
+        raw = []
+        for head, tail, qualifiers in [('A', 'B', None), ('C', 'D', {'polarity': 'negative', 'condition': 'under load'}),
+                                       ('E', 'F', {'polarity': 'unknown', 'modality': 'unknown'})]:
+            item = valid(head, tail, f'{head} relates {tail}.')
+            item.pop('qualifier_status')
+            if qualifiers is None:
+                item.pop('qualifiers')
+            else:
+                item['qualifiers'] = qualifiers
+            raw.append(item)
+        client = Client(lambda _: {'triplets': raw, 'coverage_status': 'complete_for_supplied_scope'})
+        index = self.index('A relates B. C relates D. E relates F.')
+        binding = dict.fromkeys(('ontology_release_id', 'ontology_version', 'profile_hash'), 'fixture')
+        result = extract_candidates(index, ONTOLOGY, binding,
+                                    llm_client=client, model='fixture', run_id='fixture')
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(client.calls[0]['max_tokens'], 8192)
+        self.assertEqual(len(result['candidates']), 3)
+        repo = ReviewRepository(self.root / 'review.sqlite3')
+        repo.initialize()
+        repo.register_v4_run({'run_id': 'fixture', 'source_index_hash': index['index_content_hash'],
+                              'source_hash': index['document_version'], 'ontology_hash': binding['ontology_version']},
+                             result['candidates'])
+        for candidate, polarity in zip(result['candidates'], ('positive', 'negative', 'unknown')):
+            item = repo.get_revision(candidate['candidate_id'], 1)
+            self.assertEqual(item['extraction_qualifier_wire_version'], SPARSE_QUALIFIER_WIRE)
+            triple = item['triple']
+            self.assertEqual(set(triple['qualifiers']), set(QUALIFIER_FIELDS))
+            self.assertEqual(set(triple['qualifier_status']), set(QUALIFIER_FIELDS))
+            self.assertEqual(triple['qualifiers']['polarity'], polarity)
+            self.assertEqual(triple['qualifier_status']['polarity'], 'unknown' if polarity == 'unknown' else 'extracted')
+            self.assertEqual(triple['qualifier_status']['modality'], 'unknown' if polarity == 'unknown' else 'not_stated')
+        self.assertEqual(result['candidates'][1]['triple']['qualifiers']['condition'], 'under load')
 
     def test_legacy_success_reuse_is_explicit_and_does_not_call_provider(self):
         index = self.index()

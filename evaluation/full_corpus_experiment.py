@@ -476,7 +476,7 @@ class Experiment:
 
     def extract_triples(self, release):
         from extract_triplets.pipeline_v4 import extract_source_scope, source_scope
-        from extract_triplets.candidate_contract import normalize_candidate
+        from extract_triplets.candidate_contract import SPARSE_QUALIFIER_WIRE, normalize_candidate
         candidates, fingerprints = [], set()
         adapter = SDKAdapter(self.builder)
         run_id = 'full_' + self.directory.name
@@ -497,7 +497,8 @@ class Experiment:
                 try:
                     candidate = normalize_candidate(raw, index=self.index, scope=scope, ontology=release.ontology,
                         release_binding=release.binding(), run_id=run_id, ordinal=len(candidates),
-                        prompt_hash=response['prompt_hash'], require_semantic_context=True)
+                        prompt_hash=response['prompt_hash'], require_semantic_context=True,
+                        sparse_qualifiers=response.get('qualifier_wire_version') == SPARSE_QUALIFIER_WIRE)
                     anchors = candidate['evidence_items']
                     if anchors and not scope['core_start'] <= anchors[0]['start'] < scope['core_end']:
                         raise ValueError('Context-only candidate outside source ownership')

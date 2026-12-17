@@ -4,6 +4,8 @@ from review_agent.contracts import canonical_json
 from review_agent.synonym_normalizer import normalize_entity, open_relation_hash
 from schema.fact_identity import literal_identity
 
+TAIL_NODE_LABELS = {"event": "Event", "proposition": "Proposition"}
+
 
 def direct_edge_eligible(triple):
     q = triple["qualifiers"]
@@ -59,7 +61,8 @@ class Neo4jImporter:
                 for label, key in (("Entity", "entity_key"), ("Fact", "fact_key"), ("Evidence", "evidence_key"),
                                    ("CandidateProjection", "candidate_id"), ("FactProjectionLock", "fact_key"),
                                    ("CandidateContribution", "contribution_key"), ("EvidenceAssessment", "assessment_key"),
-                                   ("ReviewDecision", "decision_id"), ("LiteralValue", "literal_key")):
+                                   ("ReviewDecision", "decision_id"), ("LiteralValue", "literal_key"),
+                                   *((label, "tail_key") for label in TAIL_NODE_LABELS.values())):
                     session.run(f"CREATE CONSTRAINT IF NOT EXISTS FOR (n:{label}) REQUIRE n.{key} IS UNIQUE").consume()
 
     def close(self): self.driver.close()
@@ -91,16 +94,21 @@ class Neo4jImporter:
         old = list(tx.run("""MATCH (c:CandidateContribution {candidate_id:$cid})-[:CONTRIBUTES_TO|SUPPORTS_FACT]->(f:Fact)
             OPTIONAL MATCH (f)-[:HEAD]->(h:Entity) OPTIONAL MATCH (f)-[:TAIL]->(t:Entity)
             OPTIONAL MATCH (lh:Entity)-[:FACT_SUBJECT]->(f) OPTIONAL MATCH (f)-[:FACT_OBJECT]->(lt:Entity)
-            RETURN DISTINCT f.fact_key AS key, coalesce(f.head_key,h.entity_key,lh.entity_key) AS head, coalesce(f.tail_key,t.entity_key,lt.entity_key) AS tail""", cid=cid))
+            RETURN DISTINCT f.fact_key AS key, coalesce(f.head_key,h.entity_key,lh.entity_key) AS head,
+                CASE WHEN coalesce(f.tail_kind,'entity')='entity' THEN coalesce(f.tail_key,t.entity_key,lt.entity_key) END AS tail""", cid=cid))
         fact_keys = sorted({r["key"] for r in old} | {v["fact_key"] for v, _ in desired})
         for key in fact_keys:
             tx.run("MERGE (l:FactProjectionLock {fact_key:$key}) SET l._lock=coalesce(l._lock,0)+1", key=key).consume()
         entity_keys = {k for r in old for k in (r["head"], r["tail"]) if k}
-        entity_keys.update(k for v, _ in desired for k in (v["head_key"], v["tail_key"]) if k)
+        entity_keys.update(v["head_key"] for v, _ in desired if v["head_key"])
+        entity_keys.update(v["tail_key"] for v, _ in desired if v["tail_kind"] == "entity" and v["tail_key"])
         for key in sorted(entity_keys):
             tx.run("MERGE (e:Entity {entity_key:$key}) SET e._lock=coalesce(e._lock,0)+1", key=key).consume()
         for key in sorted({v["literal_key"] for v, _ in desired if v["literal_key"]}):
             tx.run("MERGE (l:LiteralValue {literal_key:$key}) SET l._lock=coalesce(l._lock,0)+1",key=key).consume()
+        for kind, label in TAIL_NODE_LABELS.items():
+            for key in sorted({v["tail_key"] for v, _ in desired if v["tail_kind"] == kind}):
+                tx.run(f"MERGE (t:{label} {{tail_key:$key}}) SET t._lock=coalesce(t._lock,0)+1", key=key).consume()
         for key in sorted({anchor_key(e) for _,c in desired for e in c["evidence_bundle"]["items"]}):
             tx.run("MERGE (e:Evidence {evidence_key:$key}) SET e._lock=coalesce(e._lock,0)+1",key=key).consume()
         tx.run("MATCH (c:CandidateContribution {candidate_id:$cid}) SET c.active=false", cid=cid).consume()
@@ -117,6 +125,10 @@ class Neo4jImporter:
             tx.run("MATCH (c:CandidateContribution {contribution_key:$ck})-[r:CITES]->(:Evidence) DELETE r",ck=values["contribution_key"]).consume()
             if values["tail_kind"] == "entity":
                 tx.run("""MATCH (f:Fact {fact_key:$v.fact_key}) MERGE (t:Entity {entity_key:$v.tail_key})
+                    SET t.display_name=$v.tail MERGE (f)-[:TAIL]->(t)""", v=values).consume()
+            elif values["tail_kind"] in TAIL_NODE_LABELS:
+                label = TAIL_NODE_LABELS[values["tail_kind"]]
+                tx.run(f"""MATCH (f:Fact {{fact_key:$v.fact_key}}), (t:{label} {{tail_key:$v.tail_key}})
                     SET t.display_name=$v.tail MERGE (f)-[:TAIL]->(t)""", v=values).consume()
             else:
                 tx.run("""MATCH (f:Fact {fact_key:$v.fact_key}) MERGE (l:LiteralValue {literal_key:$v.literal_key})

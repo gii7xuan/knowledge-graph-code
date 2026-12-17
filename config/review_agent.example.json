@@ -1,7 +1,9 @@
 {
   "schema_version": "review_config_v1",
   "extraction": {
-    "chunk_size": 1000,
+    "chunk_size": 1600,
+    "max_tokens": 8192,
+    "max_split_depth": 1,
     "chunk_overlap": 120
   },
   "mode": "active",
@@ -21,7 +23,7 @@
     "max_clusters_per_task": 8
   },
   "validator_contract_version": "validator_response_v8",
-  "validator_prompt_version": "triple_validator_v8_three_axes_v1",
+  "validator_prompt_version": "triple_validator_v8_three_axes_v2",
   "request_pool": {
     "enabled": true,
     "max_workers": 24,
@@ -37,9 +39,9 @@
   },
   "batch_review": {
     "enabled": true,
-    "group_by": "section_id",
+    "group_by": "packed",
     "max_candidates_per_batch": 15,
-    "max_evidence_chars_per_batch": 3000,
+    "max_evidence_chars_per_batch": 8000,
     "contract_version": "validator_batch_v2",
     "fallback_split_on_partial_failure": true,
     "fallback_validation_rounds": 1

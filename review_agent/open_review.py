@@ -2,18 +2,19 @@
 from copy import deepcopy
 from pathlib import Path
 
-PROMPT_VERSION = "triple_validator_v8_three_axes_v1"
-PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / (PROMPT_VERSION + ".txt")
+PROMPT_VERSION = "triple_validator_v8_three_axes_v2"
+PROMPT_VERSIONS = {"triple_validator_v8_three_axes_v1", PROMPT_VERSION}
+PROMPT_DIR = Path(__file__).resolve().parents[1] / "prompts"
 MAPPING_PLACEHOLDER = {"status": "unassigned", "relation_id": None, "competing_relation_ids": [],
                        "evidence_ids": [], "note": "Ontology review disabled"}
 
 
-def prompt():
-    return PROMPT_PATH.read_text(encoding="utf-8")
+def prompt(version=PROMPT_VERSION):
+    return (PROMPT_DIR / (version + ".txt")).read_text(encoding="utf-8")
 
 
 def response_schema(schema, proposal):
-    if proposal.get("prompt_version") != PROMPT_VERSION:
+    if proposal.get("prompt_version") not in PROMPT_VERSIONS:
         return schema
     schema = deepcopy(schema)
     dimensions = schema["properties"]["dimensions"]

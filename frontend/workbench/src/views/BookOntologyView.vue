@@ -8,7 +8,7 @@ import { duration, ontologyLabels, percent } from '../workbench';
 const props = defineProps({ bookId: String, modelConfigs: Array, selectedModelId: String });
 const emit = defineEmits(['navigate', 'changed', 'update:selectedModelId', 'model-created']);
 const data = ref(null), job = ref({}), error = ref(''), busy = ref(false), showBuild = ref(false), release = ref(''), search = ref('');
-const workers = ref(4), tokens = ref(4096), mode = ref('auto'), autoPublish = ref(true);
+const workers = ref(4), tokens = ref(8192), mode = ref('auto'), autoPublish = ref(true);
 const { toast } = useToast();
 const status = computed(() => job.value.running ? 'building' : data.value?.current_release_id ? 'published' : 'unbuilt');
 const stageLabels = { preparing: '准备语料', candidate_extraction: '抽取候选', failed: '失败', completed: '已结束' };

@@ -1060,6 +1060,7 @@ ArtilleryProcessor = OntologyProcessor
 def call_qwen_traditional(chunk, breadcrumb_path, retry_count=3, ontology=None, sub_schema=None,
                           *, document_index=None, source_chunk=None, extraction_settings=None):
     from document.hierarchy_index import split_markdown_text, build_document_index
+    from extract_triplets.candidate_contract import SPARSE_QUALIFIER_WIRE, normalize_qualifiers
     from extract_triplets.pipeline_v4 import extract_source_scope, source_scope
     if document_index is not None and source_chunk is not None:
         index, chunks = document_index, [source_chunk]
@@ -1071,7 +1072,15 @@ def call_qwen_traditional(chunk, breadcrumb_path, retry_count=3, ontology=None, 
     for source in chunks:
         response = extract_source_scope(source_scope(index, source), index=index, ontology=ontology or {}, llm_client=client,
             model=MODEL, settings={**(extraction_settings or {}), 'request_attempts': retry_count, 'sub_schema': sub_schema})
-        result.extend(response['triplets'])
+        for raw in response['triplets']:
+            if response.get('qualifier_wire_version') == SPARSE_QUALIFIER_WIRE and isinstance(raw, dict):
+                try:
+                    values, states, _ = normalize_qualifiers(raw, sparse=True)
+                except ValueError:
+                    pass  # Keep malformed rows for the compatibility consumer's existing rejection path.
+                else:
+                    raw = {**raw, 'qualifiers': values, 'qualifier_status': states}
+            result.append(raw)
     return result
 
 

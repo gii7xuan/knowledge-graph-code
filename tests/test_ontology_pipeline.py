@@ -93,9 +93,11 @@ class OntologyPipelineTests(unittest.TestCase):
 
         self.assertEqual(config.timeout_seconds, 180)
         self.assertEqual(config.context_max_chars, 8000)
-        self.assertEqual(config.chunk_size, 600)
-        self.assertEqual(config.chunk_overlap, 80)
-        self.assertEqual(config.max_output_tokens, 1500)
+        self.assertEqual(config.chunk_size, 2400)
+        self.assertEqual(config.chunk_overlap, 150)
+        self.assertEqual(config.adaptive_retry_chunk_size, 1000)
+        self.assertEqual(config.adaptive_retry_chunk_overlap, 80)
+        self.assertEqual(config.max_output_tokens, 8192)
 
     def test_retry_backoff_is_exponential_and_capped(self):
         with patch.object(ontology_candidate.random, "uniform", return_value=0.0):

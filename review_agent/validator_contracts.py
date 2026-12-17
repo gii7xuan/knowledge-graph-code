@@ -76,8 +76,8 @@ def versions_for(config):
             fields.update(dispute_policy=policy,dispute_policy_hash=sha256_json(policy))
     from .compact_review import PROMPT_VERSION as COMPACT_PROMPT_VERSION, prompt as compact_prompt_text
     requested_prompt = config.get('validator_prompt_version') or COMPACT_PROMPT_VERSION
-    from .open_review import PROMPT_VERSION as OPEN_PROMPT_VERSION
-    if requested_prompt not in {COMPACT_PROMPT_VERSION, OPEN_PROMPT_VERSION}:
+    from .open_review import PROMPT_VERSIONS as OPEN_PROMPT_VERSIONS
+    if requested_prompt not in OPEN_PROMPT_VERSIONS | {COMPACT_PROMPT_VERSION}:
         raise ValueError(f'legacy validator prompt disabled for new audits: {requested_prompt}; use {COMPACT_PROMPT_VERSION}')
     import hashlib
     if open_schema:
@@ -143,9 +143,9 @@ def prompt_for(proposal):
             or proposal.get('summary_policy_hash')!=sha256_json(contract.SUMMARY_POLICY)):
         raise ValueError('frozen summary policy hash/version mismatch')
     version = proposal.get('prompt_version')
-    from .open_review import PROMPT_VERSION as open_version, prompt as open_prompt
-    if version == open_version:
-        prompt = open_prompt()
+    from .open_review import PROMPT_VERSIONS as open_versions, prompt as open_prompt
+    if version in open_versions:
+        prompt = open_prompt(version)
         if (proposal.get('ontology_check', {}).get('mode') != 'disabled'
                 or hashlib.sha256(prompt.encode()).hexdigest() != proposal.get('prompt_hash')):
             raise ValueError('frozen open review prompt mismatch')
@@ -168,8 +168,8 @@ def prompt_for(proposal):
 def raw_from_vote(vote,version=None):
     """Read stored model fields for every supported frozen response contract."""
     contract=contract_for(version or vote.get('response_contract_version'))
-    from .open_review import PROMPT_VERSION as open_version, restore_mapping
-    if vote.get('prompt_version') == open_version:
+    from .open_review import PROMPT_VERSIONS as open_versions, restore_mapping
+    if vote.get('prompt_version') in open_versions:
         return restore_mapping(contract.raw_from_vote(vote))
     return contract.raw_from_vote(vote) if hasattr(contract,'raw_from_vote') else {k:vote[k] for k in contract.RESPONSE_SCHEMA['properties'] if k in vote}
 
@@ -181,8 +181,18 @@ def validate_vote(vote,version=None):
     if not errors and hasattr(contract,'validate_correction_trace'):errors+=contract.validate_correction_trace(vote)
     if not errors and hasattr(contract,'normalize'):
         normalized=contract.normalize(raw)
-        from .open_review import PROMPT_VERSION as open_version, normalized_vote
-        if vote.get("prompt_version") == open_version:
+        from .open_review import PROMPT_VERSIONS as open_versions, normalized_vote, restore_mapping
+        if vote.get("prompt_version") in open_versions:
+            if 'counter_evidence_repair' in vote or 'repaired_counter_ids' in vote:
+                from .counter_evidence_repair import replay
+                from .response_contract_v6 import canonicalize
+                from .validators import _parse_content
+                try:
+                    original = restore_mapping(_parse_content(vote['raw_response']))
+                    if canonicalize(replay(original, vote, raw))[0] != canonicalize(raw)[0]:
+                        errors.append('counterevidence repair differs from stored model fields')
+                except (KeyError, ValueError, TypeError):
+                    errors.append('invalid counterevidence repair provenance')
             normalized = normalized_vote(normalized)
         fields=getattr(contract,'NORMALIZED_COMPARE_FIELDS',('schema_status','schema_issue','checks'))
         if any(vote.get(k)!=normalized.get(k) for k in fields):

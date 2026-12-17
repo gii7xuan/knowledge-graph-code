@@ -260,7 +260,9 @@ class AdmissionRepository:
                     result = validate_admission(candidate, effective, release, document, bundle["evidence_bundle"], bundle["assessments"], (self.get_audit(candidate_id, decision["audit_id"])["mode"] if decision["decision"] == "auto_accept" else "human"), fields=fields)
                     reasons = result.reason_codes
                     if result.allowed:
-                        desired = [{"candidate": admitted_candidate(self.get_revision(candidate_id, candidate["revision"]), policy, fields), "decision": effective,
+                        projected = admitted_candidate(self.get_revision(candidate_id, candidate["revision"]), policy, fields,
+                                                       admission_basis=effective.get("admission_basis"))
+                        desired = [{"candidate": projected, "decision": effective,
                                     "evidence_bundle": result.evidence_bundle, "assessments": result.assessments,
                                     "admission": result.to_dict(), "bundle_hash": bundle["bundle_hash"]}]
                 except (ValueError, KeyError, OSError) as exc: reasons = ["ADMISSION_REVALIDATION_FAILED", str(exc)]

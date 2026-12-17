@@ -15,6 +15,7 @@ import shutil
 import sys
 import time
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -428,6 +429,22 @@ def run_ontology_pipeline(
     from document.corpus_registry import ensure_model_source
     ensure_model_source(markdown_path, PROJECT_ROOT, book_source=book_source)
 
+    frozen_filter_report = None
+    prior = None
+    if retry_failed_run_path or resume_successes_path:
+        if retry_failed_run_path:
+            if resume_successes_path or config.max_chunks is not None:
+                raise ValueError('failed-only recovery cannot combine other scope limits or checkpoint receipts')
+            previous_dir = Path(retry_failed_run_path).resolve()
+        else:
+            receipt = json.loads(Path(resume_successes_path).read_text(encoding='utf-8'))
+            previous_dir = RUNS_DIR / receipt['previous_run_id']
+        prior = json.loads((previous_dir / 'manifest.json').read_text(encoding='utf-8'))
+        if prior['input_snapshot']['markdown']['sha256'] != sha256_file(markdown_path):
+            raise ValueError('ontology recovery source changed')
+        config = replace(config, chunk_size=prior['config']['chunk_size'], chunk_overlap=prior['config']['chunk_overlap'])
+        frozen_filter_report = json.loads((previous_dir / 'chunk_filter_report.json').read_text(encoding='utf-8'))
+
     run_id = f"{now_stamp()}_{hashlib.sha1(str(markdown_path).encode('utf-8')).hexdigest()[:8]}"
     run_dir = create_run_dir(run_id)
     manifest: dict[str, Any] = {
@@ -480,6 +497,7 @@ def run_ontology_pipeline(
             chunk_overlap=config.chunk_overlap,
             ontology_name=config.ontology_name,
             module_rules=config.module_rules,
+            frozen_filter_report=frozen_filter_report,
         )
         write_preprocess_artifacts(preprocess, run_dir)
         manifest["stage_status"]["document_preprocess"] = "passed"
@@ -489,13 +507,8 @@ def run_ontology_pipeline(
 
         extraction_chunks, inherited_rows, inherited_candidates = chunks, [], None
         if retry_failed_run_path:
-            if resume_successes_path or config.max_chunks is not None:
-                raise ValueError('failed-only recovery cannot combine other scope limits or checkpoint receipts')
-            previous_dir = Path(retry_failed_run_path).resolve()
-            previous = json.loads((previous_dir / 'manifest.json').read_text(encoding='utf-8'))
+            previous = prior
             previous_rows = json.loads((previous_dir / 'raw_responses/chunk_status.json').read_text(encoding='utf-8'))
-            if previous['input_snapshot']['markdown']['sha256'] != sha256_file(markdown_path):
-                raise ValueError('failed-only recovery source changed')
             by_id = {row['chunk_id']: row for row in previous_rows}
             if len(by_id) != len(previous_rows) or set(by_id) != {c['chunk_id'] for c in chunks}:
                 raise ValueError('failed-only recovery source scopes differ')
@@ -519,8 +532,6 @@ def run_ontology_pipeline(
         ontology = load_ontology(base_path)
         verified_successes = {}
         if resume_successes_path:
-            receipt = json.loads(Path(resume_successes_path).read_text(encoding='utf-8'))
-            prior = json.loads((RUNS_DIR / receipt['previous_run_id'] / 'manifest.json').read_text(encoding='utf-8'))
             if (receipt['source_snapshot'] != prior['input_snapshot']
                     or receipt['source_snapshot']['markdown']['sha256'] != sha256_file(markdown_path)
                     or receipt['source_snapshot']['ontology']['sha256'] != sha256_file(base_path)

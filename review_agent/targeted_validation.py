@@ -22,8 +22,8 @@ def prepare(vote,proposal,policy):
         return None,None,['shape-projected response still has unresolved errors; stacked model corrections are not authorized']
     try:original=_parse_content(vote.get('raw_response'))
     except (ValueError,TypeError):return None,None,['no reliably parsed original judgment; manual review required']
-    from .open_review import PROMPT_VERSION as open_version
-    if proposal.get('prompt_version') == open_version:
+    from .open_review import PROMPT_VERSIONS as open_versions
+    if proposal.get('prompt_version') in open_versions:
         return None, None, ['field patch protocol requires the ontology review schema']
     plan,errors=repairs.make_plan(original,proposal,policy)
     return original,plan,errors
@@ -63,7 +63,8 @@ def judge_repair_once(voter,proposal,feedback):
                 'bounded field correction was empty; original opinion retained','EMPTY_MODEL_RESPONSE')
         patch=_parse_content(patch_response.content)
         merged=repairs.apply_repairs(original,plan,patch)
-        result=_normalize_review_result(voter,proposal,merged,replace(patch_response,content=merged),contract)
+        result=_normalize_review_result(voter,proposal,merged,replace(patch_response,content=merged),contract,
+                                        repair_counterevidence=False)
         result.update(raw_response=deepcopy(feedback['original_raw_response']),corrected_response=deepcopy(merged),
             raw_correction_response=deepcopy(patch_response.content),response_origin='field_patch_merge',
             correction_trace={'plan':deepcopy(plan),'patch':deepcopy(patch),'original_attempt_id':feedback.get('original_attempt_id'),

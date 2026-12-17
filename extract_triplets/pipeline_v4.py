@@ -18,12 +18,16 @@ from document.snapshot import read_snapshot, json_hash
 from document.hierarchy_index import split_markdown_text, build_document_index
 from document.index_integrity import validate_document_index
 from schema.subontology_retriever import SubOntologyRetriever
-from .candidate_contract import RESPONSE_SCHEMA, CandidateNormalizationContext, normalize_candidate
+from .candidate_contract import (LEGACY_RESPONSE_SCHEMA, RESPONSE_SCHEMA, SPARSE_QUALIFIER_WIRE,
+                                 CandidateNormalizationContext, normalize_candidate)
 from llm_runtime import (CallBudget, JsonCheckpoint, RequestGate, fingerprint,
                          performance_options, retryable_error, retry_delay, atomic_write_json, boolean,
                          error_chain, ModelServiceError as ExtractionModelError, model_service_error)
 
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "extraction_v5.txt"
+DEFAULT_CHUNK_SIZE = 1600
+DEFAULT_MAX_TOKENS = 8192
+DEFAULT_SPLIT_DEPTH = 1
 
 
 def prompt_template():
@@ -33,11 +37,10 @@ def prompt_template():
 
 def compact_contract():
     """A wire example, rather than a full repeated JSON Schema."""
-    fields = ('polarity', 'condition', 'time_scope', 'applicability', 'modality', 'quantifier')
     item = {'head': '主体原文', 'surface_relation': '谓词原文', 'tail': '客体原文',
         'head_type_candidate': None, 'tail_type_candidate': None, 'relation_id_candidate': None,
         'schema_hint': 'needs_full_schema_lookup', 'tail_kind': 'entity',
-        'qualifiers': dict.fromkeys(fields), 'qualifier_status': dict.fromkeys(fields, 'not_stated'),
+        'qualifiers': {},
         'semantic_context': {'entity_mentions': {side: {'entity_surface': None,
             'canonical_entity': None, 'referent_scope': None} for side in ('head', 'tail')},
             'relation_meaning': {'semantic_equivalence': 'unresolved', 'note': '核心语义差异'},
@@ -46,6 +49,8 @@ def compact_contract():
     return '\n输出结构示例（填入实际事实，不要照抄占位值；tail 始终是字符串）：\n' + json.dumps(
         {'triplets': [item], 'coverage_status': 'complete_for_supplied_scope'}, ensure_ascii=False,
         separators=(',', ':')) + (
+        '\n只输出原文明确出现的限定词；无额外限定的正向陈述可省略 qualifiers。'
+        '原文明示否定时填写 polarity="negative"，极性无法确认时填写 polarity="unknown"；通常省略 qualifier_status。'
         '\nqualifier_attachments 每项字段为 qualifier_kind、attachment、value、scope_id。'
         'qualifier_kind 只能取 polarity、condition、time、applicability、modality、quantity、'
         'approximation、degree、discourse、unresolved。时间用time，数量/量词用quantity；'
@@ -241,7 +246,7 @@ def extract_source_scope(scope, *, index, ontology, llm_client, model, settings=
         source['output_schema'] = RESPONSE_SCHEMA
     user_prompt = json.dumps(source, ensure_ascii=False, separators=(",", ":"))
     checkpoint = settings.get("_checkpoint")
-    generation = {"temperature": 0.0, "max_tokens": int(settings.get("max_tokens", 8192))}
+    generation = {"temperature": 0.0, "max_tokens": int(settings.get("max_tokens", DEFAULT_MAX_TOKENS))}
     extra_body = settings.get('request_extra_body') or {}
     if extra_body:
         generation['extra_body'] = extra_body
@@ -252,13 +257,15 @@ def extract_source_scope(scope, *, index, ontology, llm_client, model, settings=
     if cached is None and checkpoint and boolean(settings.get('reuse_legacy_successes', False)):
         # Explicit continuation consent: keep prior complete responses under their original hashes.
         old_template, _ = settings.get('_prompt') or prompt_template()
-        legacy_key = fingerprint(['source_scope_v2', old_template, {**source, 'output_schema': RESPONSE_SCHEMA},
-            {k: generation[k] for k in ('temperature', 'max_tokens')}, model,
-            str(getattr(llm_client, 'base_url', '')), index['index_content_hash'],
-            settings.get('legacy_checkpoint_namespace', settings.get('checkpoint_namespace', ''))])
-        cached = checkpoint.get(legacy_key)
-        if cached is not None:
-            cached = {**cached, 'checkpoint_reuse_source': legacy_key, 'legacy_generation_reused': True}
+        for schema in (RESPONSE_SCHEMA, LEGACY_RESPONSE_SCHEMA):
+            legacy_key = fingerprint(['source_scope_v2', old_template, {**source, 'output_schema': schema},
+                {k: generation[k] for k in ('temperature', 'max_tokens')}, model,
+                str(getattr(llm_client, 'base_url', '')), index['index_content_hash'],
+                settings.get('legacy_checkpoint_namespace', settings.get('checkpoint_namespace', ''))])
+            cached = checkpoint.get(legacy_key)
+            if cached is not None:
+                cached = {**cached, 'checkpoint_reuse_source': legacy_key, 'legacy_generation_reused': True}
+                break
     if cached is not None:
         if cached.get('coverage_status') != 'complete_for_supplied_scope':
             cached = None
@@ -273,7 +280,8 @@ def extract_source_scope(scope, *, index, ontology, llm_client, model, settings=
                     normalize_candidate(raw, index=index, scope=scope, ontology=ontology,
                         release_binding=settings.get('release_binding') or {}, run_id='checkpoint_validation',
                         ordinal=0, prompt_hash=cached['prompt_hash'], require_semantic_context=True,
-                        normalization_context=settings.get('_normalization_context'))
+                        normalization_context=settings.get('_normalization_context'),
+                        sparse_qualifiers=cached.get('qualifier_wire_version') == SPARSE_QUALIFIER_WIRE)
                     usable = True
                     break
                 except (ValueError, TypeError, KeyError):
@@ -387,6 +395,7 @@ def extract_source_scope(scope, *, index, ontology, llm_client, model, settings=
         if outcome is not None:
             break
     if outcome is not None:
+        outcome['qualifier_wire_version'] = SPARSE_QUALIFIER_WIRE
         from review_agent.schema_validation import schema_errors
         cacheable_items = (not outcome['triplets'] or any(not schema_errors(raw,
             RESPONSE_SCHEMA['properties']['triplets']['items']) for raw in outcome['triplets']))
@@ -412,6 +421,7 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
     validate_document_index(index)
     settings = {**(settings or {}), "release_binding": release_binding}
     normalization_context = CandidateNormalizationContext(ontology)
+    split_depth = int(settings.get('max_split_depth', DEFAULT_SPLIT_DEPTH))
     settings['_normalization_context'] = normalization_context
     options = performance_options(settings)
     budget = CallBudget(settings.get("max_model_calls", 64))
@@ -510,7 +520,7 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
                     'attempts': response['attempts'], 'cached': True,
                     'retained_from_run_id': response['retained_from_run_id']}}
             continue
-        if json_hash(scope) in pre_split and int(settings.get('max_split_depth', 2)) > 0:
+        if json_hash(scope) in pre_split and split_depth > 0:
             children = ((ordinal, 0), (ordinal, 1))
             nodes[(ordinal,)] = {'scope': scope, 'complete': False, 'children': children,
                 'entry': {'scope': scope, 'depth': 0, 'status': 'truncated', 'attempts': [],
@@ -547,7 +557,8 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
                             raise ValueError('; '.join(map(str, errors[:6])))
                         normalize_candidate(raw, index=index, scope=scope, ontology=ontology, release_binding=release_binding,
                                             run_id=run_id, ordinal=0, prompt_hash=response["prompt_hash"], require_semantic_context=True,
-                                            normalization_context=normalization_context)
+                                            normalization_context=normalization_context,
+                                            sparse_qualifiers=response.get('qualifier_wire_version') == SPARSE_QUALIFIER_WIRE)
                         valid_count += 1
                     except (ValueError, TypeError, KeyError):
                         malformed_count += 1
@@ -561,7 +572,7 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
                                      "complete": response["coverage_status"] == "complete_for_supplied_scope" and not malformed}
                 if ((response['coverage_status'] in {'truncated', 'failed'} or malformed)
                         and response.get("can_split", True)
-                        and len(path)-1 < int(settings.get("max_split_depth", 2))
+                        and len(path)-1 < split_depth
                         and scope["core_end"]-scope["core_start"] > int(settings.get("min_scope_chars", 80))):
                     node["children"] = (path+(0,), path+(1,))
                     left, right = bisect_source_scope(index, scope)
@@ -601,7 +612,8 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
                     raise ValueError('; '.join(map(str, errors[:6])))
                 candidate = normalize_candidate(raw, index=index, scope=scope, ontology=ontology, release_binding=release_binding,
                     run_id=run_id, ordinal=len(candidates), prompt_hash=response["prompt_hash"], require_semantic_context=True,
-                    normalization_context=normalization_context)
+                    normalization_context=normalization_context,
+                    sparse_qualifiers=response.get('qualifier_wire_version') == SPARSE_QUALIFIER_WIRE)
             except (ValueError, TypeError, KeyError) as exc:
                 rejected_outputs.append({"scope": scope, "raw": raw, "error": str(exc)})
                 continue
@@ -688,7 +700,7 @@ def run_v4_extraction(args, bridge):
         chunks = index['chunks']
     else:
         chunks = split_markdown_text(snapshot["canonical_text"], document_id=snapshot["document_id"],
-                                    chunk_size=int(extraction_config.get("chunk_size", 1000)),
+                                    chunk_size=int(extraction_config.get("chunk_size", DEFAULT_CHUNK_SIZE)),
                                     chunk_overlap=int(extraction_config.get("chunk_overlap", 120)), snapshot=snapshot)
         index = build_document_index(chunks)
     release = bridge.ONTOLOGY_RELEASE
@@ -697,7 +709,7 @@ def run_v4_extraction(args, bridge):
     settings = {**extraction_config, "max_chunks": args.max_chunks}
     if boolean(os.environ.get('KG_WORKBENCH_FULL_BOOK_EXTRACTION', 'false')):
         attempts = max(1, int(settings.get('request_attempts', 2)))
-        split_depth = int(settings.get('max_split_depth', 2))
+        split_depth = int(settings.get('max_split_depth', DEFAULT_SPLIT_DEPTH))
         # Allow each root and its possible retry subscopes to run. Explicit
         # budgets used by other extraction modes still take precedence.
         settings.setdefault('max_model_calls', len(settings.get('retry_scopes') or chunks)

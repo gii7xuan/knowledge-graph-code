@@ -103,6 +103,9 @@ def assess_vote(vote,proposal,*,frozen_request=None):
     if global_ok:
         try:
             prompt_for(proposal)
+            from .open_review import PROMPT_VERSIONS as open_versions, restore_mapping
+            if proposal.get('prompt_version') in open_versions:
+                raw = restore_mapping(raw)
             if (vote.get('response_origin')=='field_patch_merge' or vote.get('response_shape_projection') is not None
                     or vote.get('shape_projected_response') is not None
                     or vote.get('prompt_version')=='triple_validator_v8_consistency_v6' and vote.get('response_status')=='ok'):
@@ -112,6 +115,9 @@ def assess_vote(vote,proposal,*,frozen_request=None):
                 from .response_projection import validate
                 trace_errors=validate(vote,proposal)
                 if trace_errors:raise ValueError('; '.join(trace_errors))
+            if vote.get('response_status') == 'ok' and vote.get('counter_evidence_repair'):
+                from .counter_evidence_repair import replay
+                raw = replay(raw, vote, raw_from_vote(vote, version), proposal)
         except (ValueError,KeyError,TypeError) as exc:
             errors.append(error_item('provenance',exc));global_ok=False
     if global_ok and raw.get('response_contract_version') not in (None,version):
@@ -156,7 +162,9 @@ def assess_vote(vote,proposal,*,frozen_request=None):
                 if not isinstance(part,dict):blocked[axis].append('dimension missing: '+name);continue
                 refs=part.get('evidence_ids') or []
                 if not isinstance(refs,list) or any(not isinstance(e,str) or e not in available for e in refs):blocked[axis].append('unverified evidence: '+name)
-                if part.get('status') not in {'unknown','unresolved','unassigned','context_incomplete'} and not refs:blocked[axis].append('missing reviewed source citations: '+name)
+                if (part.get('status') not in {'unknown','unresolved','unassigned','context_incomplete','insufficient'}
+                        and not refs):
+                    blocked[axis].append('missing reviewed source citations: '+name)
         from evidence.units import can_support
         support={a.get('evidence_id') for a in raw.get('evidence_assessments',[]) if isinstance(a,dict) and a.get('role')=='support'} if isinstance(raw.get('evidence_assessments'),list) else set()
         if support-available or any(e['evidence_id'] in support and not can_support(e) for e in proposal['evidence_bundle']['items']):blocked['source'].append('support references invalid or non-substantive source')

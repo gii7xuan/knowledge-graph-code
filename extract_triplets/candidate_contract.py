@@ -11,6 +11,7 @@ from schema.relation_registry import RelationRegistry
 from review_agent.contracts import candidate_id_for
 
 CONTRACT_VERSION = "extraction_candidate_v4"
+SPARSE_QUALIFIER_WIRE = "sparse_qualifiers_v1"
 QUALIFIER_FIELDS = ("polarity", "condition", "time_scope", "applicability", "modality", "quantifier")
 STATUS_VALUES = {"extracted", "not_stated", "unknown"}
 MODALITIES = {"asserted", "assumed", "can", "may", "must", "usually", "possible", "necessary", "unknown"}
@@ -24,9 +25,9 @@ ITEM_PROPERTIES = {
     "tail_kind": {"enum": ["entity", "literal", "event", "proposition"]}, "value": {"type": ["string", "number", "boolean", "null"]},
     **{key: {"type": ["string", "null"]} for key in ("datatype", "unit", "language")},
     "qualifiers": {"type": "object", "additionalProperties": False,
-                   "properties": {key: {"type": ["string", "null"]} for key in QUALIFIER_FIELDS}, "required": list(QUALIFIER_FIELDS)},
+                   "properties": {key: {"type": ["string", "null"]} for key in QUALIFIER_FIELDS}},
     "qualifier_status": {"type": "object", "additionalProperties": False,
-                         "properties": {key: {"enum": sorted(STATUS_VALUES)} for key in QUALIFIER_FIELDS}, "required": list(QUALIFIER_FIELDS)},
+                         "properties": {key: {"enum": sorted(STATUS_VALUES)} for key in QUALIFIER_FIELDS}},
     "evidence_quotes": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1},
 }
 from .semantic_context import SCHEMA as SEMANTIC_SCHEMA
@@ -34,14 +35,22 @@ ITEM_PROPERTIES['semantic_context'] = deepcopy(SEMANTIC_SCHEMA)
 RESPONSE_SCHEMA = {"type": "object", "additionalProperties": False,
                    "properties": {"triplets": {"type": "array", "items": {"type": "object", "properties": ITEM_PROPERTIES,
                        "required": ["head", "surface_relation", "tail", "head_type_candidate", "tail_type_candidate",
-                                    "relation_id_candidate", "tail_kind", "qualifiers", "qualifier_status", "evidence_quotes"],
+                                    "relation_id_candidate", "tail_kind", "evidence_quotes"],
                        "additionalProperties": False}},
                        "coverage_status": {"enum": ["complete_for_supplied_scope", "partial", "truncated", "unknown"]}},
                    "required": ["triplets", "coverage_status"]}
 
+LEGACY_RESPONSE_SCHEMA = deepcopy(RESPONSE_SCHEMA)
+_legacy_item = LEGACY_RESPONSE_SCHEMA["properties"]["triplets"]["items"]
+_legacy_item["required"][-1:-1] = ["qualifiers", "qualifier_status"]
+for _key in ("qualifiers", "qualifier_status"):
+    _legacy_item["properties"][_key]["required"] = list(QUALIFIER_FIELDS)
 
-def normalize_qualifiers(raw):
-    supplied, status = raw.get("qualifiers") or {}, raw.get("qualifier_status") or {}
+
+def normalize_qualifiers(raw, *, sparse=False):
+    supplied, status = raw.get("qualifiers"), raw.get("qualifier_status")
+    supplied = {} if supplied is None else supplied
+    status = {} if status is None else status
     if not isinstance(supplied, dict) or not isinstance(status, dict):
         raise ValueError("qualifiers and qualifier_status must be objects")
     values, states, issues = {}, {}, []
@@ -51,14 +60,28 @@ def normalize_qualifiers(raw):
         if value is not None and not isinstance(value, str):
             issues.append("INVALID_QUALIFIER_" + field.upper())
             value, state = None, "unknown"
+        elif sparse:
+            if isinstance(value, str):
+                value = value.strip()
+                if value.casefold() in ABSENCE_PLACEHOLDERS:
+                    value = None
+            if value == "unknown":
+                value, state = ("unknown" if field == "polarity" else None), "unknown"
+            elif field not in status:
+                if value is None:
+                    value, state = ("positive", "extracted") if field == "polarity" else (None, "not_stated")
+                else:
+                    state = "extracted"
         if state not in STATUS_VALUES:
             state = "unknown"
         if state == 'not_stated' and (value is None or isinstance(value, str) and value.strip().casefold() in ABSENCE_PLACEHOLDERS):
             value = None
-        if state == "extracted" and not value or state == "not_stated" and value not in (None, "", "unspecified"):
+        if (state == "extracted" and not value) or (state == "not_stated" and value not in (None, "", "unspecified")):
             issues.append("INCONSISTENT_QUALIFIER_" + field.upper())
             state = "unknown"
         if field == "polarity" and value not in {"positive", "negative"}:
+            if sparse and value not in (None, "unknown"):
+                issues.append("INVALID_QUALIFIER_POLARITY")
             value, state = "unknown", "unknown"
         elif field == "modality" and value and value not in MODALITIES:
             issues.append("INVALID_MODALITY")
@@ -118,7 +141,8 @@ class CandidateNormalizationContext:
 
 
 def normalize_candidate(raw, *, index, scope, ontology, release_binding, run_id, ordinal, prompt_hash,
-                        require_semantic_context=False, qualifier_wire_policy=None, normalization_context=None):
+                        require_semantic_context=False, qualifier_wire_policy=None, normalization_context=None,
+                        sparse_qualifiers=False):
     if not isinstance(raw,dict): raise ValueError('candidate must be an object')
     raw=deepcopy(raw)
     wire_trace=None
@@ -132,7 +156,7 @@ def normalize_candidate(raw, *, index, scope, ontology, release_binding, run_id,
     if not isinstance(raw, dict) or not all(isinstance(raw.get(k), str) and raw[k].strip()
                                            for k in ("head", "surface_relation", "tail")):
         raise ValueError("candidate requires nonempty head, surface_relation and tail")
-    qualifiers, states, issues = normalize_qualifiers(raw)
+    qualifiers, states, issues = normalize_qualifiers(raw, sparse=sparse_qualifiers)
     if raw.get("tail_kind", "entity") not in {"entity", "literal", "event", "proposition"}:
         issues.append("INVALID_TAIL_KIND")
     if raw.get("tail_kind") == "literal" and (not raw.get("datatype") or raw.get("value") is None):
@@ -167,7 +191,7 @@ def normalize_candidate(raw, *, index, scope, ontology, release_binding, run_id,
                  "extraction_quote": quotes[0] if quotes else None, "evidence_quotes": quotes,
                  "extraction_hints": {key: raw.get(key) for key in ("relation_id_candidate", "head_type_candidate", "tail_type_candidate", "schema_hint")},
                  "contract_issues": issues, "extraction_prompt_version": "extraction_v5_semantic_scope_v2",
-                 "extraction_contract_hash": json_hash(RESPONSE_SCHEMA),
+                 "extraction_contract_hash": json_hash(RESPONSE_SCHEMA if sparse_qualifiers else LEGACY_RESPONSE_SCHEMA),
                  "extraction_prompt_hash": prompt_hash, "fact_identity_version": "source_local_fact_v1",
                  "fact_key_state": "provisional", **release_binding}
     if not anchors:
@@ -181,6 +205,8 @@ def normalize_candidate(raw, *, index, scope, ontology, release_binding, run_id,
     candidate["triple"]["relation_semantic_hash"] = semantic_hash(triple.get('relation_id'))
     candidate["fact_key"] = fact_key_for(candidate)
     if wire_trace is not None:candidate['extraction_format_normalization']=wire_trace
+    if sparse_qualifiers:
+        candidate['extraction_qualifier_wire_version'] = SPARSE_QUALIFIER_WIRE
     return candidate
 
 

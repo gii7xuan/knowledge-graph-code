@@ -9,7 +9,7 @@ import time
 from document.hierarchy_index import load_document_index
 from . import batch_protocol as protocol
 from .contracts import sha256_json
-from .admission import allows_open_relations
+from .admission import BATCH_PROJECTION_NORMALIZATION, allows_open_relations
 from .repository import UnprocessableEntityError
 from .ontology_guard import OntologyGuard, load_snapshot
 from .output_structure import resolve_profile
@@ -47,14 +47,14 @@ def settings(config):
     if batch.get("enabled"):
         for field, value, lower, upper in (
             ("max_candidates_per_batch", batch["max_candidates_per_batch"], 8, 15),
-            ("max_evidence_chars_per_batch", batch["max_evidence_chars_per_batch"], 1, 3000),
+            ("max_evidence_chars_per_batch", batch["max_evidence_chars_per_batch"], 1, 12000),
             ("max_output_tokens", batch["max_output_tokens"], 256, 16384),
             ("max_parallel_batches", policy["parallel"], 1, 32),
             ("max_parallel_local_batches", policy["local_parallel"], 1, 4),
         ):
             if type(value) is not int or not lower <= value <= upper:
                 raise ValueError(f"{field} must be between {lower} and {upper}")
-        if (batch["group_by"] not in {"source_chunk_id", "section_id", "document_section_id"}
+        if (batch["group_by"] not in {"source_chunk_id", "section_id", "document_section_id", "packed"}
                 or batch["contract_version"] != protocol.VERSION):
             raise ValueError("unsupported batch review grouping or contract")
         for key in ("fast_accept_min_confidence", "fast_reject_min_confidence", "audit_sample_rate", "audit_min_agreement"):
@@ -73,7 +73,8 @@ def policy_hash(policy, config, members):
     normalization = policy["synonym_normalization"]
     table = read_table(normalization.get("config_path") or DEFAULT_PATH) if normalization.get("enabled") else {}
     routes = config.get("routing") or {}
-    return sha256_json(["global_cascade_v1", policy, config.get("mode", "shadow"), signatures, protocol.PROMPT_HASH,
+    return sha256_json(["global_cascade_v2", BATCH_PROJECTION_NORMALIZATION, policy,
+                        config.get("mode", "shadow"), signatures, protocol.PROMPT_HASH,
                         protocol.RESPONSE_SCHEMA, table,
                         {key: routes.get(key) for key in ("auto_routing_enabled", "auto_accept_enabled", "manually_disabled")}])
 
@@ -135,9 +136,10 @@ class SourcePackets:
         low_risk = routine and mapped not in self.high_risk and guard_passed
         return Prepared(candidate, start, end, chunk["section_id"], rank, low_risk)
 
-    def groups(self, prepared):
+    def groups(self, prepared, *, cross_section=False):
         result, current, occupied = [], [], {}
         partition_key = self.policy["batch"]["group_by"]
+        cross_section = cross_section or partition_key == "packed"
         capacity = self.policy["batch"]["max_candidates_per_batch"]
         sizes = defaultdict(int)
         for item in prepared:
@@ -150,7 +152,7 @@ class SourcePackets:
             if current:
                 prev = current[-1]
                 same_section = prev.section == item.section
-                same_group = (prev.chunk_rank == item.chunk_rank or (same_section
+                same_group = (cross_section or prev.chunk_rank == item.chunk_rank or (same_section
                               and (partition_key != "source_chunk_id" or
                                    (item.chunk_rank == prev.chunk_rank + 1 and sizes[item.chunk_rank] <= 2
                                     and sizes[prev.chunk_rank] <= 2))))
@@ -301,7 +303,7 @@ class Screening:
 
 def _tier_results(screen, items, tier, workers, cancelled):
     """Limit queued work and yield each group as soon as it settles."""
-    groups = iter(screen.source.groups(items))
+    groups = iter(screen.source.groups(items, cross_section=tier > 1))
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"review-tier{tier}") as executor:
         active = {}
 
@@ -361,6 +363,7 @@ def run_screening(repository, request_repository, manifest, config, policy, conf
         "synonym_normalization": normalization,
         "auto_routing_enabled": bool(routing.get("auto_routing_enabled") and not routing.get("manually_disabled")),
         "auto_accept_enabled": bool(routing.get("auto_accept_enabled")),
+        "batch_projection_normalization": BATCH_PROJECTION_NORMALIZATION,
         "cascade": policy["cascade"],
     }
     totals = dict(model_calls=0, cached_rows=0, split_requests=0, sample_selected=0, sample_checked=0, sample_agreed=0,

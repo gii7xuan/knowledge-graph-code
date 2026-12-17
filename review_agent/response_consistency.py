@@ -70,6 +70,8 @@ def issues(raw):
         add('COUNTER_DISMISSED_OVERLAP','/counterevidence_reviewed_ids','An unresolved material contradiction cannot also be dismissed.')
     if status('counterevidence')=='pass' and role_ids['counter']:
         add('COUNTER_STATUS_CONFLICT','/dimensions/counterevidence/status','No-unresolved-contradiction conflicts with actual counter-role evidence.')
+    if status('counterevidence') in {'pass','not_applicable'} and dims['counterevidence'].get('evidence_ids') == []:
+        add('COUNTER_CITATION_MISSING','/dimensions/counterevidence/evidence_ids','A resolved check needs citations to the material inspected for contradictions.')
     findings=raw.get('expression_findings');findings=findings if isinstance(findings,list) else []
     allowed=policy()['expression_checks']
     for index,finding in enumerate(findings):

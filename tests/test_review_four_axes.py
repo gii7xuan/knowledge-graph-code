@@ -202,7 +202,7 @@ class FourAxisIntegrationTests(unittest.TestCase):
             self.fixture.prepare_source_fixture()
             self.fixture.candidate = self.fixture.add_source_candidate()
 
-    def run_case(self, semantic=False, scope='general', frequency=False, missing=False, invalid_planner=False, mapping_preflight=False, model_mapping='unassigned', missing_mapping_definition=False, version=v7.CONTRACT_VERSION, dispute_review=False, opinion_override=None, weighting=None, assigned_mapping=False):
+    def run_case(self, semantic=False, scope='general', frequency=False, missing=False, invalid_planner=False, mapping_preflight=False, model_mapping='unassigned', missing_mapping_definition=False, version=v7.CONTRACT_VERSION, dispute_review=False, opinion_override=None, weighting=None, assigned_mapping=False, open_schema=False):
         f=self.fixture;c=copy.deepcopy(f.candidate);c['candidate_id']+='_four'
         if missing_mapping_definition:
             from ontologyBuild.release_catalog import ReleaseCatalog
@@ -238,6 +238,8 @@ class FourAxisIntegrationTests(unittest.TestCase):
             dims={n:{'status':'pass','evidence_ids':[eid],'note':'MOCK independently verified evidence','issue_code':None} for n in v7.CHECK_NAMES}
             dims['triple_support']['status']='supported';dims['knowledge_scope']['status']=scope
             dims['mapping'].update(status=model_mapping,relation_id='R_old' if model_mapping=='matched' else None,competing_relation_ids=[])
+            if open_schema:
+                del dims['mapping']
             findings=[]
             if semantic:
                 dims['qualifiers']['status']='fail'
@@ -262,6 +264,8 @@ class FourAxisIntegrationTests(unittest.TestCase):
         if missing:voters[1]['client']=MockLLMClient([RuntimeError('MOCK service unavailable')],model_id='b',model_family='b')
         config={**f.config,'validator_contract_version':version,'planner':{'enabled':False,'strategy':'deterministic'},
                 'ontology_extension':{'enabled':False},'consensus':{**f.config['consensus'],'max_rounds':1}}
+        if open_schema:
+            config['ontology_guard'] = {'enabled': False}
         if mapping_preflight: config['mapping_preflight']={'enabled':True}
         if dispute_review:config['dispute_review']={'enabled':True}
         if weighting:config['vote_weighting']=weighting
@@ -339,6 +343,87 @@ class FourAxisIntegrationTests(unittest.TestCase):
         self.assertEqual(result['workflow_state'],'review_incomplete')
         self.assertEqual(result['review_axes']['version'],'review_axes_v1')
         self.assertFalse(display_axes(result).get('legacy',False))
+
+
+class OpenCounterEvidenceIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.case = FourAxisIntegrationTests(methodName='runTest')
+        self.addCleanup(self.case.doCleanups)
+        self.case.setUp(source_audit=False)
+
+    def test_open_vote_recovers_cited_contradiction_with_missing_role(self):
+        def contradict(payload, value):
+            value['dimensions']['triple_support']['status'] = 'contradicted'
+            value['evidence_assessments'][0]['role'] = 'context'
+            value['counterevidence_reviewed_ids'] = value['primary_evidence_ids'].copy()
+            return value
+
+        c, result, _ = self.case.run_case(version='validator_response_v8', open_schema=True, opinion_override=contradict)
+        audit = self.case.fixture.repo.get_audit(c['candidate_id'], result['audit_id'])
+        self.assertEqual(result['review_axes']['source']['status'], 'contradicted')
+        for vote in audit['votes']:
+            self.assertEqual(vote['response_status'], 'ok', vote.get('error'))
+            self.assertEqual(validate_vote(vote), [])
+            self.assertEqual(vote['counter_evidence_repair'], 'promoted_counter_role')
+            self.assertEqual(vote['counter_evidence_ids'], vote['repaired_counter_ids'])
+            self.assertEqual(vote['dimensions']['counterevidence']['status'], 'fail')
+            self.assertEqual(vote['primary_evidence_ids'], [])
+            self.assertEqual(vote['counterevidence_reviewed_ids'], [])
+            self.assertEqual(vote['raw_response']['evidence_assessments'][0]['role'], 'context')
+
+    def test_open_vote_keeps_uncertainty_when_counterevidence_has_no_citation(self):
+        def without_counter_citation(payload, value):
+            if payload['fixture_voter_id'] == 'a':
+                value['dimensions']['triple_support'].update(status='contradicted', evidence_ids=[])
+                value['dimensions']['counterevidence'].update(status='fail', evidence_ids=[])
+            else:
+                value['dimensions']['counterevidence'].update(status='pass', evidence_ids=[])
+                if payload['fixture_voter_id'] == 'b':
+                    value['counterevidence_reviewed_ids'] = value['primary_evidence_ids'].copy()
+            return value
+
+        c, result, _ = self.case.run_case(version='validator_response_v8', open_schema=True,
+                                     opinion_override=without_counter_citation)
+        audit = self.case.fixture.repo.get_audit(c['candidate_id'], result['audit_id'])
+        votes = {vote['voter_id']: vote for vote in audit['votes']}
+        for vote in votes.values():
+            self.assertEqual(vote['response_status'], 'ok', vote.get('error'))
+            self.assertEqual(validate_vote(vote), [])
+        self.assertEqual(votes['a']['counter_evidence_repair'], 'downgraded_to_insufficient')
+        self.assertEqual(votes['a']['review_axes']['source']['status'], 'insufficient')
+        self.assertEqual(votes['a']['dimensions']['counterevidence']['status'], 'unknown')
+        self.assertEqual(votes['b']['counter_evidence_repair'], 'reused_reviewed_counterevidence')
+        self.assertEqual(votes['b']['review_axes']['source']['status'], 'supported')
+        self.assertEqual(votes['c']['counter_evidence_repair'], 'downgraded_counterevidence_to_unknown')
+        self.assertEqual(votes['c']['review_axes']['source']['status'], 'unresolved')
+
+    def test_consistency_v6_preserves_both_mapping_and_counterevidence_traces(self):
+        from review_agent.llm_clients import LLMResponse
+        from review_agent.open_review import restore_mapping
+        from review_agent.response_contract_v8 import validate_response
+        from review_agent.response_projection import PROMPT_VERSION, policy
+        from review_agent.validator_contracts import contract_for
+        from review_agent.validators import _normalize_review_result
+
+        c, result, orchestrator = self.case.run_case(version='validator_response_v8', open_schema=True)
+        audit = self.case.fixture.repo.get_audit(c['candidate_id'], result['audit_id'])
+        proposal = {**audit['rounds'][0], 'prompt_version': PROMPT_VERSION,
+                    'response_projection_policy': policy(), 'response_projection_policy_hash': sha256_json(policy())}
+        proposal['proposal_digest'] = proposal_digest(proposal)
+        raw = restore_mapping(audit['votes'][0]['raw_response'])
+        raw['dimensions']['relation_id'] = raw['dimensions']['mapping'].pop('relation_id')
+        raw['dimensions']['counterevidence']['evidence_ids'] = []
+        self.assertTrue(validate_response(raw))
+
+        vote = _normalize_review_result(orchestrator.validators[0], proposal, raw, LLMResponse(raw),
+                                        contract_for('validator_response_v8'))
+
+        self.assertEqual(vote['response_status'], 'ok', vote.get('error'))
+        self.assertEqual(vote['raw_response'], raw)
+        self.assertEqual(vote['shape_projected_response']['dimensions']['counterevidence']['status'], 'pass')
+        self.assertEqual(vote['dimensions']['counterevidence']['status'], 'unknown')
+        self.assertEqual(validate_vote(vote), [])
+        self.assertTrue(validate_vote({**vote, 'counter_evidence_repair': 'promoted_counter_role'}))
 
 
 if __name__=='__main__':unittest.main()

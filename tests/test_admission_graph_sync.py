@@ -131,6 +131,23 @@ class AdmissionTests(unittest.TestCase):
         self.assertNotEqual(literal_identity(a),literal_identity({**a,'unit':'m'}))
         self.assertFalse(Neo4jImporter.__new__(Neo4jImporter).is_importable({'candidate_id':'fake','revision':1,'latest_decision':{'decision':'human_accept','review_event_id':'fake'}}))
 
+    def test_revision_canonicalization_assigns_document_local_semantic_tail_ids(self):
+        from review_agent.admission import canonicalize_revision
+        from schema.entity_registry import local_entity_id
+
+        revisions = []
+        for kind, tail in (('event', 'a connection begins'), ('event', 'a connection ends'),
+                           ('proposition', 'a connection begins')):
+            candidate = copy.deepcopy(self.c)
+            candidate['triple'].update(tail_kind=kind, tail=tail, tail_entity_id=None)
+            revised = canonicalize_revision(self.f.repo, candidate)
+            self.assertEqual(revised['triple']['tail_kind'], kind)
+            self.assertEqual(revised['triple']['tail_entity_id'], local_entity_id(
+                candidate['document_id'], candidate['document_version'], tail))
+            self.assertEqual(revised['fact_key_state'], 'canonical')
+            revisions.append(revised)
+        self.assertEqual(len({item['fact_key'] for item in revisions}), 3)
+
     def test_literal_admission_and_qualified_edges(self):
         c = self.f.candidate(1,literal=True)
         self.f.accept(c['candidate_id'],'A has mass 1.00 kg.')

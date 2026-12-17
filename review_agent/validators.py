@@ -41,8 +41,8 @@ def validator_payload(proposal: Mapping[str, Any], voter=None, *, semantic_ident
     from .validator_contracts import contract_for
     contract=contract_for(proposal.get('response_contract_version'))
     from .ontology_context import frozen_context
-    from .open_review import PROMPT_VERSION as open_version, response_schema
-    open_schema = proposal.get('prompt_version') == open_version
+    from .open_review import PROMPT_VERSIONS as open_versions, response_schema
+    open_schema = proposal.get('prompt_version') in open_versions
     schema = response_schema(contract.RESPONSE_SCHEMA, proposal)
     payload = {
         "task_type": "triple_review", "task_id": candidate.get("candidate_id"), "object_revision": candidate.get("revision"),
@@ -118,7 +118,7 @@ def validator_payload(proposal: Mapping[str, Any], voter=None, *, semantic_ident
         from .validator_contracts import prompt_for
         payload['output_instruction']=prompt_for(proposal).split('\nFINAL_RESPONSE_INSTRUCTION\n',1)[1].strip()
     from .compact_review import PROMPT_VERSION as compact_version, compact_schema
-    if proposal.get('prompt_version') in {compact_version, open_version}:
+    if proposal.get('prompt_version') in open_versions | {compact_version}:
         payload['output_contract'] = compact_schema(schema)
     return payload
 
@@ -193,8 +193,8 @@ def _judge_validator_once(voter: Mapping[str, Any], proposal: Mapping[str, Any],
         system_prompt=prompt_for(proposal)
         if 'output_instruction' in payload:delivery['user_suffix']=payload['output_instruction']
         from .compact_review import PROMPT_VERSION as compact_version
-        from .open_review import PROMPT_VERSION as open_version
-        if proposal.get('prompt_version') in {compact_version, open_version}:
+        from .open_review import PROMPT_VERSIONS as open_versions
+        if proposal.get('prompt_version') in open_versions | {compact_version}:
             system_prompt, suffix = system_prompt.split('\nFINAL_RESPONSE_INSTRUCTION\n', 1)
             delivery.update(user_suffix=suffix.strip(), compact_json=True)
         from .input_delivery import enabled as input_enabled,project
@@ -249,23 +249,29 @@ def _judge_validator_once(voter: Mapping[str, Any], proposal: Mapping[str, Any],
     return _normalize_review_result(voter,proposal,parsed,response,contract)
 
 
-def _normalize_review_result(voter,proposal,parsed,response,contract):
+def _normalize_review_result(voter,proposal,parsed,response,contract, *, repair_counterevidence=True):
     base=vote_binding(voter,proposal)
-    from .open_review import PROMPT_VERSION as open_version, restore_mapping
-    open_schema = proposal.get('prompt_version') == open_version
+    from .open_review import PROMPT_VERSIONS as open_versions, restore_mapping
+    from .response_projection import PROMPT_VERSION as consistency_version
+    prompt_version = proposal.get('prompt_version')
+    open_schema = prompt_version in open_versions
     if open_schema:
         parsed = restore_mapping(parsed)
     projection=None
-    if proposal.get('prompt_version')=='triple_validator_v8_consistency_v6':
+    if prompt_version == consistency_version:
         from .response_projection import project
         parsed,projection=project(parsed,proposal)
+    counter_repair = None
+    if repair_counterevidence and (open_schema or prompt_version == consistency_version):
+        from .counter_evidence_repair import allowed_ids, repair
+        parsed, counter_repair = repair(parsed, allowed_ids(proposal))
     errors = contract.validate_response(parsed)
     if not errors:
         from .validator_contracts import proposal_errors
         errors += proposal_errors(parsed,proposal)
     if errors:
         consistency={}
-        if proposal.get('prompt_version') in {'triple_validator_v8_citations_v5','triple_validator_v8_consistency_v6'}:
+        if open_schema or prompt_version in {'triple_validator_v8_citations_v5', consistency_version}:
             from .response_consistency import issues
             consistency={'consistency_issues':issues(parsed)}
         return {**base, "response_status": "invalid_contract", "verdict": None,
@@ -287,6 +293,8 @@ def _normalize_review_result(voter,proposal,parsed,response,contract):
         parsed['raw_response']=copy.deepcopy(response.content)
     parsed.update(base)
     if projection:parsed.update(projection)
+    if counter_repair:
+        parsed.update(counter_repair)
     parsed["response_status"] = "ok"
     parsed.setdefault("reason_codes", [])
     parsed.setdefault("checks", [])

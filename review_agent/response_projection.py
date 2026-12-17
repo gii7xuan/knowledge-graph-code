@@ -62,15 +62,18 @@ def validate(vote,proposal=None):
                 from .validators import _parse_content
                 from .response_contract_v6 import canonicalize
                 from .response_contract_v8 import raw_from_vote
+                from .counter_evidence_repair import replay
                 raw=_parse_content(vote['raw_response']);_,moves=apply(raw)
                 if moves:return ['required response shape projection trace missing']
-                if canonicalize(raw)[0]!=canonicalize(raw_from_vote(vote))[0]:return ['stored model fields differ from original response']
+                recorded=raw_from_vote(vote)
+                if canonicalize(replay(raw,vote,recorded,proposal))[0]!=canonicalize(recorded)[0]:return ['stored model fields differ from original response']
             except (ValueError,KeyError,TypeError):return ['complete original response required for V6 provenance']
         return []
     try:
         from .validators import _parse_content
         from .response_contract_v6 import canonicalize
         from .response_contract_v8 import raw_from_vote
+        from .counter_evidence_repair import replay
         raw=_parse_content(vote['raw_response']);projected,moves=apply(raw)
         bound=vote.get('cache_source',{}).get('proposal_digest',vote.get('proposal_digest'))
         if (vote.get('prompt_version')!=PROMPT_VERSION or trace.get('version')!=VERSION or trace.get('policy')!=policy()
@@ -83,7 +86,7 @@ def validate(vote,proposal=None):
         if proposal is not None:
             if frozen(proposal)!=trace['policy']:return ['response projection differs from frozen request']
         recorded=raw_from_vote(vote)
-        if recorded and canonicalize(recorded)[0]!=canonicalize(projected)[0]:return ['projection differs from stored model fields']
+        if recorded and canonicalize(recorded)[0]!=canonicalize(replay(projected,vote,recorded,proposal))[0]:return ['projection differs from stored model fields']
     except (ValueError,KeyError,TypeError,AttributeError):return ['invalid response shape projection trace']
     return []
 

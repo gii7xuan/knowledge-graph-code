@@ -16,6 +16,11 @@ from .contracts import canonical_json, sha256_json, fact_key_for
 from .ontology_guard import OntologyGuard, load_snapshot
 
 QUALIFIERS = ("polarity", "condition", "time_scope", "applicability", "modality", "quantifier")
+SEMANTIC_TAIL_KINDS = {"event", "proposition"}
+NODE_TAIL_KINDS = {"entity"} | SEMANTIC_TAIL_KINDS
+SUPPORTED_TAIL_KINDS = NODE_TAIL_KINDS | {"literal"}
+UNKNOWN_PLACEHOLDERS = {"", "unknown", "unspecified", "none", "null", "n/a", "无"}
+BATCH_PROJECTION_NORMALIZATION = "open_schema_batch_v1"
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = "admission_v1"
 
@@ -59,12 +64,74 @@ def relation_fields(candidate, policy, *, ontology_path=None):
     return {}
 
 
-def admitted_candidate(candidate, policy, fields):
+def _normalize_open_schema_triple(candidate, triple):
+    from extract_triplets.candidate_contract import MODALITIES
+
+    qualifiers = dict(triple.get("qualifiers") or {})
+    statuses = dict(triple.get("qualifier_status") or {})
+    for key in QUALIFIERS:
+        value = qualifiers.get(key)
+        text = value.strip() if isinstance(value, str) else value
+        placeholder = text is None or isinstance(text, str) and text.casefold() in UNKNOWN_PLACEHOLDERS
+        if key == "polarity" and placeholder:
+            qualifiers[key], statuses[key] = "positive", "extracted"
+        elif placeholder:
+            qualifiers[key], statuses[key] = None, "not_stated"
+        elif key == "polarity" and text in ("positive", "negative"):
+            qualifiers[key], statuses[key] = text, "extracted"
+        elif key == "modality" and isinstance(text, str) and text in MODALITIES:
+            qualifiers[key], statuses[key] = text, "extracted"
+        elif (key not in {"polarity", "modality"} and isinstance(text, str)
+              and statuses.get(key) in (None, "unknown", "extracted")):
+            qualifiers[key], statuses[key] = text, "extracted"
+
+    normalized = {**triple, "qualifiers": qualifiers, "qualifier_status": statuses}
+    kind = normalized.get("tail_kind")
+    if kind is None or isinstance(kind, str) and kind.strip().casefold() in UNKNOWN_PLACEHOLDERS:
+        normalized["tail_kind"] = "entity"
+    _fill_missing_endpoint_ids(candidate, normalized)
+
+    if normalized["tail_kind"] == "literal":
+        datatype = normalized.get("datatype")
+        if datatype is None or isinstance(datatype, str) and datatype.strip().casefold() in UNKNOWN_PLACEHOLDERS:
+            normalized["datatype"] = "string"
+        if normalized.get("value") is None or isinstance(normalized["value"], (dict, list)):
+            tail = normalized.get("tail")
+            if isinstance(tail, str) and tail.strip():
+                # The literal canonicalizer accepts any non-true token as false.
+                # Only explicit Boolean lexemes can fill a missing Boolean value.
+                if normalized["datatype"] in {"boolean", "http://www.w3.org/2001/XMLSchema#boolean"}:
+                    tail = {"true": "true", "false": "false", "1": "true", "0": "false"}.get(tail.strip())
+                normalized["value"] = tail
+    return normalized
+
+
+def _fill_missing_endpoint_ids(candidate, triple):
+    kind = triple.get("tail_kind")
+    endpoints = ("head", "tail") if isinstance(kind, str) and kind in NODE_TAIL_KINDS else ("head",)
+    for endpoint in endpoints:
+        name, id_key = triple.get(endpoint), f"{endpoint}_entity_id"
+        if isinstance(name, str) and name.strip() and not triple.get(id_key):
+            triple[id_key] = local_entity_id(candidate.get("document_id"), candidate.get("document_version"), name)
+
+
+def admitted_candidate(candidate, policy, fields, *, admission_basis=None):
     """Project the reviewed relation without replacing the immutable source revision."""
     from .synonym_normalizer import open_relation_hash
     triple = {**candidate["triple"], **fields}
+    open_schema = allows_open_relations(policy)
+    normalize_batch = (open_schema and admission_basis == "batch_screening_v2"
+                       and policy.get("batch_projection_normalization") == BATCH_PROJECTION_NORMALIZATION)
+    if normalize_batch:
+        triple = _normalize_open_schema_triple(candidate, triple)
+    kind = triple.get("tail_kind")
+    semantic_tail = isinstance(kind, str) and kind in SEMANTIC_TAIL_KINDS
+    if open_schema and semantic_tail and not normalize_batch:
+        _fill_missing_endpoint_ids(candidate, triple)
     projected = {**candidate, "triple": triple}
-    if allows_open_relations(policy):
+    if open_schema:
+        if (normalize_batch or semantic_tail) and projected.get("fact_identity_version") not in {"fact_identity_v2", "fact_identity_v3"}:
+            projected["fact_identity_version"] = "fact_identity_v3" if triple.get("semantic_context") else "fact_identity_v2"
         relation = triple.get("relation_id") or triple.get("normalized_relation")
         if relation:
             identity_triple = {**triple, "relation_id": relation, "relation_semantic_hash": (
@@ -83,7 +150,7 @@ def validate_admission(candidate, decision, ontology_release, source_snapshot, e
         fields = relation_fields(candidate, policy)
     if fields or open_schema:
         try:
-            candidate = admitted_candidate(candidate, policy, fields)
+            candidate = admitted_candidate(candidate, policy, fields, admission_basis=decision.get("admission_basis"))
         except (KeyError, ValueError, TypeError, ArithmeticError):
             return AdmissionResult(False, ["CANONICAL_FACT_KEY_MISMATCH"])
     if candidate.get("contract_version") != "extraction_candidate_v4": reasons.append("LEGACY_CANDIDATE_REQUIRES_VERIFIED_V4_REVISION")
@@ -132,7 +199,7 @@ def validate_admission(candidate, decision, ontology_release, source_snapshot, e
         if not triple.get(endpoint) or triple.get(endpoint + "_entity_id") != expected: reasons.append("ENTITY_IDENTITY_UNVERIFIED")
     if candidate.get("fact_identity_version") not in {"fact_identity_v2", "fact_identity_v3"}:
         reasons.append("RELATION_SEMANTIC_IDENTITY_UNVERIFIED")
-    if triple.get("tail_kind") not in {"entity", "literal"}:
+    if triple.get("tail_kind") not in SUPPORTED_TAIL_KINDS:
         reasons.append("TAIL_KIND_UNSUPPORTED")
     if open_schema:
         if not str(triple.get("normalized_relation") or "").strip():
@@ -308,7 +375,10 @@ def canonicalize_revision(repository, candidate):
         candidate["fact_identity_version"] = "fact_identity_v3" if triple.get('semantic_context') else "fact_identity_v2"
         triple["relation_semantic_hash"] = relation_semantic_hash(release.ontology, resolved["relation_id"])
         for endpoint in ("head", "tail"):
-            triple[endpoint + "_entity_id"] = local_entity_id(candidate["document_id"], candidate["document_version"], triple[endpoint]) if endpoint == "head" or triple.get("tail_kind") == "entity" else None
+            triple[endpoint + "_entity_id"] = (
+                local_entity_id(candidate["document_id"], candidate["document_version"], triple[endpoint])
+                if endpoint == "head" or triple.get("tail_kind") in NODE_TAIL_KINDS else None
+            )
         statuses = triple.get("qualifier_status") or {}
         complete = set(statuses) == set(QUALIFIERS) and all(v in {"extracted", "not_stated"} for v in statuses.values())
         if resolved["relation_id"] and complete and (triple.get("qualifiers") or {}).get("polarity") in {"positive", "negative"}:

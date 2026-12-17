@@ -44,6 +44,7 @@ from document.hierarchy_index import (
     normalize_document_id,
     split_markdown_text as split_markdown_with_hierarchy,
 )
+from ontologyBuild.config import OntologyPipelineConfig
 from llm_runtime import (JsonCheckpoint, RequestGate, SplitPool, bounded_results,
                          fingerprint, performance_options, retryable_error)
 
@@ -66,8 +67,8 @@ RETRY_BACKOFF_BASE_SECONDS = 2.0
 RETRY_BACKOFF_MAX_SECONDS = 30.0
 RETRY_BACKOFF_JITTER_RATIO = 0.2
 DEFAULT_MAX_OUTPUT_TOKENS = 8192
-DEFAULT_ADAPTIVE_RETRY_CHUNK_SIZE = 400
-DEFAULT_ADAPTIVE_RETRY_CHUNK_OVERLAP = 40
+DEFAULT_ADAPTIVE_RETRY_CHUNK_SIZE = OntologyPipelineConfig.adaptive_retry_chunk_size
+DEFAULT_ADAPTIVE_RETRY_CHUNK_OVERLAP = OntologyPipelineConfig.adaptive_retry_chunk_overlap
 
 # ==============================================
 
@@ -225,6 +226,8 @@ def split_markdown_text(text):
     chunks = split_markdown_with_hierarchy(
         text,
         document_id=normalize_document_id(os.path.basename(MARKDOWN_FILE_PATH)),
+        chunk_size=OntologyPipelineConfig.chunk_size,
+        chunk_overlap=OntologyPipelineConfig.chunk_overlap,
     )
     print(f"统一层级切分后得到 {len(chunks)} 个最终片段")
     return chunks

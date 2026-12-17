@@ -191,8 +191,11 @@ def workbench_summary(query):
 
 def extraction_options(payload):
     from llm_runtime import boolean
+    from extract_triplets.pipeline_v4 import DEFAULT_CHUNK_SIZE, DEFAULT_MAX_TOKENS, DEFAULT_SPLIT_DEPTH
     result = {}
-    for key, default, low, high in (('chunk_size', 1000, 100, 50000), ('max_output_tokens', 4096, 256, 131072), ('split_depth', 2, 0, 2)):
+    for key, default, low, high in (('chunk_size', DEFAULT_CHUNK_SIZE, 100, 50000),
+                                   ('max_output_tokens', DEFAULT_MAX_TOKENS, 256, 131072),
+                                   ('split_depth', DEFAULT_SPLIT_DEPTH, 0, 2)):
         value = int(payload.get(key, default))
         if not low <= value <= high:
             raise ValueError(f'{key} 必须在 {low} 至 {high} 之间')
