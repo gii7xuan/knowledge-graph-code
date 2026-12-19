@@ -11,6 +11,9 @@ test('progress and ETA handle zero throughput, real zero ETA and finished jobs',
   assert.equal(progress.rate, 10);
   assert.equal(progress.eta, 480);
   assert.equal(extractionMetrics({ eta_sec: 0, progress: { chunks_done: 10, chunks_total: 10 } }, 60).eta, 0);
+  const experiment = extractionMetrics({ running: true, progress: { completed_chunks: 20, total_chunks: 80, candidate_count: 120 } }, 90);
+  assert.equal(experiment.percent, 25);
+  assert.equal(experiment.avg_triplets_per_chunk, '6.0');
   assert.equal(duration(null), '—');
   assert.equal(duration(3661), '01:01:01');
 });

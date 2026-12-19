@@ -10,6 +10,7 @@ import ReviewCandidateQueue from '../components/ReviewCandidateQueue.vue';
 import ReviewProgressBar from '../components/ReviewProgressBar.vue';
 import ReviewCandidateDetail from '../components/ReviewCandidateDetail.vue';
 import EditTripleModal from '../components/EditTripleModal.vue';
+import BookExperimentTasks from '../components/BookExperimentTasks.vue';
 const props = defineProps({ query: Object });
 const emit = defineEmits(['navigate', 'changed']);
 const books = ref([]), runs = ref([]), book = ref(props.query?.book || ''), runId = ref(props.query?.run_id || ''), filter = ref('');
@@ -178,6 +179,7 @@ async function reaudit() { if (busy.value) return; busy.value = true; decisionEr
         <h1>三元组审核</h1>
         <button :disabled="loading" @click="load()">刷新候选</button>
       </div>
+      <BookExperimentTasks :book-id="book" review-only @navigate="emit('navigate', $event)" />
       <section v-if="reviewJobs.length || overviewError" class="panel section-pad review-jobs" aria-label="最近审核批次">
         <h2>审核进度</h2>
         <p v-if="overviewError" class="alert warning" role="status">进度暂时无法刷新：{{ overviewError }}</p>

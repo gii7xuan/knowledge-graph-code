@@ -3,6 +3,34 @@ from copy import deepcopy
 import math
 from extract_triplets.candidate_contract import QUALIFIER_FIELDS, STATUS_VALUES, MODALITIES
 
+MAPPING_FIELDS = frozenset({'relation_id', 'relation_label', 'head_type', 'tail_type'})
+
+
+def source_expression(triple):
+    from .repository import EDITABLE_TRIPLE_FIELDS
+    return {key: deepcopy(value) for key, value in triple.items()
+            if key in EDITABLE_TRIPLE_FIELDS - MAPPING_FIELDS}
+
+
+def refresh_review_revision(repository, original, updated, *, source_only):
+    from extract_triplets.candidate_contract import refresh_revision
+    refresh_revision(updated)
+    if not source_only:
+        from .admission import canonicalize_revision
+        return canonicalize_revision(repository, updated)
+    before, after = original['triple'], updated['triple']
+    if before.get('surface_relation') != after.get('surface_relation'):
+        for field in ('relation_id', 'relation_label', 'relation_semantic_hash'):
+            after[field] = None
+    for side in ('head', 'tail'):
+        if (before.get(side) != after.get(side) or
+                side == 'tail' and before.get('tail_kind') != after.get('tail_kind')):
+            after[side + '_type'] = None
+            after.pop(side + '_type_source', None)
+    from .contracts import fact_key_for
+    updated['fact_key'] = fact_key_for(updated)
+    return updated
+
 
 def merge_triple_patch(original, patch, *, strict=False):
     from .repository import EDITABLE_TRIPLE_FIELDS, ValidationError

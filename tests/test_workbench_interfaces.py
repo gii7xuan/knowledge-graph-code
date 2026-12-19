@@ -468,6 +468,68 @@ class WorkbenchInterfaces(unittest.TestCase):
         self.assertEqual(result['status'], 'published')
         self.assertEqual(result['release_path'], 'runs/v3/old_run/ontology/release')
 
+    def test_book_experiment_publication_uses_the_bound_filtered_source_and_local_release(self):
+        catalog = self.logical_catalog()
+        experiment = self.root / 'outputs/book_experiments/systems_fixture'
+        preparation = experiment / 'preparation'
+        preparation.mkdir(parents=True)
+        source = experiment / 'source' / 'filtered.md'
+        run = self.root / 'runs/ontology/fixture'
+        frozen = run / 'releases/release_fixture'
+        frozen.mkdir(parents=True)
+        (frozen / 'release_manifest.json').write_text('{}', encoding='utf-8')
+        (frozen / 'ontology_snapshot.json').write_text(json.dumps({'classes': {'Device': {}}}), encoding='utf-8')
+        (experiment / 'status.json').write_text(json.dumps({'book_id': 'systems', 'ontology_run_id': 'fixture',
+                                                            'stage': 'triple_extraction', 'status': 'running'}), encoding='utf-8')
+        (preparation / 'source_manifest.json').write_text(json.dumps({'merged_path': str(source), 'merged_sha256': 'bound'}), encoding='utf-8')
+        manifest = {'status': 'succeeded', 'markdown_path': str(source), 'input_snapshot': {'markdown': {'sha256': 'bound'}},
+                    'ontology_release_id': 'release_fixture', 'ontology_release_path': str(frozen)}
+        (run / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+
+        books = {book['book_id']: book['ontology'] for book in catalog.list_books()['books']}
+        self.assertEqual(books['systems']['class_count'], 1)
+        self.assertEqual(books['systems']['status'], 'published')
+        self.assertEqual(books['networks']['status'], 'unbuilt')
+        release = SimpleNamespace(ontology={'classes': {}}, manifest={'release_id': 'release_fixture'})
+        with patch('workbench_catalog.load_release', return_value=release) as load:
+            self.assertEqual(catalog.ontology('systems')['current_release_id'], 'release_fixture')
+        load.assert_called_once_with(frozen)
+
+        manifest['input_snapshot']['markdown']['sha256'] = 'other_source'
+        (run / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+        self.assertEqual(catalog.ontology_summary(catalog.path_for('systems'))['status'], 'unbuilt')
+
+    def test_book_experiment_extraction_progress_is_visible_before_shared_run_registration(self):
+        catalog = self.logical_catalog()
+        experiment = self.root / 'outputs/book_experiments/systems_fixture'
+        pending = self.root / 'runs/v3/run_book_fixture.pending'
+        experiment.mkdir(parents=True)
+        pending.mkdir(parents=True)
+        report = {'book_id': 'systems', 'extraction_run_id': 'run_book_fixture',
+                  'stage': 'triple_extraction', 'status': 'running'}
+        (experiment / 'status.json').write_text(json.dumps(report), encoding='utf-8')
+        receipt = {'book_id': 'systems', 'run_id': 'run_book_fixture', 'status': 'running',
+                   'progress': {'completed_chunks': 20, 'total_chunks': 80, 'candidate_count': 120, 'elapsed_seconds': 90}}
+        (pending / 'status.json').write_text(json.dumps(receipt), encoding='utf-8')
+
+        books = {book['book_id']: book['extraction'] for book in catalog.list_books()['books']}
+        self.assertEqual(books['systems'], {'status': 'running', 'running': True, 'latest_run_id': 'run_book_fixture',
+                                           'chunks_done': 20, 'chunks_total': 80, 'triplet_count': 120})
+        self.assertEqual(books['networks']['status'], 'idle')
+        with patch.object(app, 'ROOT', self.root), patch.object(app, 'triplet_job', None):
+            job = app.triplet_monitor_status('systems')
+            self.assertTrue(job['running'])
+            self.assertFalse(job['can_stop'])
+            self.assertEqual(job['elapsed_sec'], 90)
+            self.assertEqual(app.triplet_monitor_status('networks')['status'], 'idle')
+
+            final = self.root / 'runs/v3/run_book_fixture'
+            final.mkdir()
+            (final / 'manifest.json').write_text(json.dumps({'book_id': 'systems', 'run_id': 'run_book_fixture',
+                'extraction_status': 'completed_for_selected_policy', 'extraction_candidate_count': 240}), encoding='utf-8')
+            self.assertEqual(app.triplet_monitor_status('systems')['status'], 'completed')
+            self.assertEqual(app.triplet_monitor_status('systems')['counts']['candidates'], 240)
+
     def test_global_paging_can_cross_a_run_boundary_without_duplicates(self):
         service = Mock()
         service.repository.count_candidates.return_value = 3

@@ -16,6 +16,7 @@ from ontologyBuild.release_service import load_release
 from ontologyBuild.ontology_adapter import iter_classes
 from ontologyBuild.auto_publish import property_rows
 from review_agent.repository import NotFoundError, ConflictError
+from workbench_experiments import experiments, monitor_sources, valid_id
 
 UPLOAD_LIMIT = 20 * 1024 * 1024
 upload_lock = threading.Lock()
@@ -36,6 +37,72 @@ def elapsed(start, end=None):
         return max(0, (parse(end) if end else datetime.now(timezone.utc)).timestamp() - parse(start).timestamp())
     except (ValueError, TypeError):
         return 0
+
+def experiment_extractions(root):
+    """Project isolated book experiments from their own durable extraction receipts."""
+    root = Path(root)
+    runs = root / 'runs' / 'v3'
+    jobs = []
+    review_sources = {source['run_id']: source['id'] for source in monitor_sources(root)}
+    for folder, experiment in experiments(root):
+        experiment_file = folder / 'status.json'
+        stage = experiment.get('stage')
+        book_id, run_id = experiment.get('book_id'), experiment.get('extraction_run_id')
+        if stage == 'triple_extraction_gap_recovery' and experiment.get('status') == 'running':
+            run_id = experiment.get('gap_recovery_run_id') or run_id
+        if not book_id or not isinstance(run_id, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', run_id):
+            continue
+        receipt_file = runs / (run_id + '.pending') / 'status.json'
+        receipt = read_json(receipt_file)
+        manifest_file = runs / run_id / 'manifest.json'
+        manifest = read_json(manifest_file)
+        if any(record and (record.get('run_id') != run_id or record.get('book_id') != book_id)
+               for record in (receipt, manifest)):
+            continue
+
+        raw_status = manifest.get('extraction_status') or receipt.get('status') or experiment.get('extraction_status')
+        progress = receipt.get('progress') or {}
+        original_run = experiment.get('extraction_original_run_id')
+        if not progress and valid_id(original_run) and raw_status == 'completed_for_selected_policy':
+            original = read_json(runs / (original_run + '.pending') / 'status.json')
+            if original.get('run_id') == original_run and original.get('book_id') == book_id:
+                original_total = (original.get('progress') or {}).get('total_chunks')
+                progress = {'completed_chunks': original_total, 'total_chunks': original_total}
+        if raw_status == 'completed_for_selected_policy':
+            status = 'completed'
+        elif raw_status in {'failed', 'interrupted_or_failed', 'persistence_failed'}:
+            status = 'failed'
+        elif raw_status == 'incomplete' or experiment.get('status') == 'incomplete':
+            status = 'incomplete'
+        elif experiment.get('status') == 'running' and stage in {'triple_extraction', 'triple_extraction_gap_recovery'}:
+            status = 'running' if progress else 'starting'
+        else:
+            continue
+
+        stamp_file = manifest_file if manifest else receipt_file if receipt else experiment_file
+        try:
+            updated_at = datetime.fromtimestamp(stamp_file.stat().st_mtime, timezone.utc).isoformat()
+        except OSError:
+            continue
+        done = progress.get('chunks_done', progress.get('completed_chunks', 0))
+        total = progress.get('chunks_total', progress.get('total_chunks', 0))
+        job = {'exists': True, 'running': status in {'running', 'starting'}, 'status': status,
+               'can_stop': False, 'review_available': False, 'source': 'book_experiment',
+               'book_id': book_id, 'run_id': run_id, 'updated_at': updated_at,
+               'elapsed_sec': progress.get('elapsed_seconds', 0),
+               'progress': {**progress, 'chunks_done': done, 'chunks_total': total},
+               'counts': {'candidates': manifest.get('extraction_candidate_count', progress.get('candidate_count', 0)),
+                          'rejected': (receipt.get('counts') or {}).get('rejected', progress.get('malformed_count', 0))},
+               'failure': receipt.get('failure'), 'ontology_release_id': receipt.get('ontology_release_id') or manifest.get('ontology_release_id')}
+        if run_id in review_sources:
+            job['review_monitor_source_id'] = review_sources[run_id]
+        jobs.append(job)
+    return sorted(jobs, key=lambda job: (job['running'], job['updated_at']), reverse=True)
+
+def latest_extraction_job(*jobs):
+    return max((job for job in jobs if job and job.get('exists')),
+               key=lambda job: (job.get('running', False), job.get('updated_at') or job.get('started_at') or ''),
+               default={})
 
 @lru_cache(maxsize=256)
 def text_metadata(path, mtime, size):
@@ -118,15 +185,43 @@ class BookCatalog:
             return any(self.relative(run.get(key)) in [relative, *(entry or {}).get('aliases', [])] for key in ('markdown_path', 'source_path'))
         return bool(metadata and run.get('raw_file_hash') == metadata['raw_file_hash'])
 
+    def experiment_ontology_sources(self, path):
+        book_id = self.book_id(path)
+        sources = set()
+        for status_path in (self.root / 'outputs' / 'book_experiments').glob('*/status.json'):
+            status = read_json(status_path)
+            if status.get('book_id') != book_id or not status.get('ontology_run_id'):
+                continue
+            source = read_json(status_path.parent / 'preparation' / 'source_manifest.json')
+            markdown = self.relative(source.get('merged_path'))
+            source_dir = self.relative(status_path.parent / 'source')
+            sha256 = source.get('merged_sha256')
+            if markdown and source_dir and Path(source_dir) in Path(markdown).parents and sha256:
+                sources.add((status['ontology_run_id'], markdown, sha256))
+        return sources
+
     def publications(self, path):
         relative = self.relative(path)
+        aliases = [name for name in (self.entry_for(path) or {}).get('aliases', []) if '/parts/' not in name]
+        experiment_sources = self.experiment_ontology_sources(path)
         matches = []
         # Historical manifests bind publication to source; never assume global current belongs to a book.
         for manifest_path in (self.root / 'runs' / 'ontology').glob('*/manifest.json'):
             manifest = read_json(manifest_path)
-            aliases = [name for name in (self.entry_for(path) or {}).get('aliases', []) if '/parts/' not in name]
-            if self.relative(manifest.get('markdown_path')) in [relative, *aliases] and manifest.get('ontology_release_id'):
-                matches.append({'release_id': manifest['ontology_release_id'], 'published_at': manifest.get('finished_at') or manifest.get('updated_at') or manifest.get('created_at') or '', 'summary': manifest.get('auto_publish_summary', {})})
+            identity = manifest.get('ontology_release_id')
+            if not identity:
+                continue
+            markdown = self.relative(manifest.get('markdown_path'))
+            source_hash = (manifest.get('input_snapshot') or {}).get('markdown', {}).get('sha256')
+            experiment = (manifest.get('status') in {'succeeded', 'succeeded_empty'}
+                          and (manifest_path.parent.name, markdown, source_hash) in experiment_sources)
+            if markdown in [relative, *aliases] or experiment:
+                record = {'release_id': identity, 'published_at': manifest.get('finished_at') or manifest.get('updated_at') or manifest.get('created_at') or '',
+                          'summary': manifest.get('auto_publish_summary', {})}
+                local = self.relative(manifest.get('ontology_release_path'))
+                if local and (self.root / local / 'release_manifest.json').is_file():
+                    record['release_path'] = local
+                matches.append(record)
         # Older books may only retain their immutable release inside an extraction run.
         for run in self.runs():
             identity = run.get('ontology_release_id')
@@ -197,6 +292,9 @@ class BookCatalog:
 
     def list_books(self, active_path=None):
         runs, books = self.runs(), []
+        experiments = {}
+        for job in experiment_extractions(self.root):
+            experiments.setdefault(job['book_id'], job)
         for path in self.paths():
             stat = path.stat()
             meta = self.metadata(path)
@@ -207,8 +305,14 @@ class BookCatalog:
             progress = state.get('progress', {})
             review = self.review_counts([r['run_id'] for r in matched])
             extraction = {'status': latest.get('extraction_status', 'idle'), 'latest_run_id': latest.get('run_id'), 'chunks_done': progress.get('chunks_done', progress.get('completed_chunks', 0)), 'chunks_total': progress.get('chunks_total', progress.get('total_chunks', 0)), 'triplet_count': review['total']}
-            if self.relative(self.extraction_job.get('markdown_path')) == self.relative(path):
-                extraction.update(status=self.extraction_job.get('status'), latest_run_id=self.extraction_job.get('run_id'), chunks_done=self.extraction_job.get('progress', {}).get('chunks_done', 0), chunks_total=self.extraction_job.get('progress', {}).get('chunks_total', 0))
+            local = self.extraction_job if self.matches(self.extraction_job, path, meta) else {}
+            experiment = experiments.get(self.book_id(path), {})
+            job = latest_extraction_job(local, experiment)
+            if job:
+                live = job.get('progress') or {}
+                extraction.update(status=job['status'], running=job['running'], latest_run_id=job['run_id'],
+                                  chunks_done=live.get('chunks_done', 0), chunks_total=live.get('chunks_total', 0),
+                                  triplet_count=(job.get('counts') or {}).get('candidates', live.get('candidate_count', review['total'])))
             books.append({'book_id': self.book_id(path), 'title': meta['title'], 'markdown_path': self.relative(path), 'char_count': meta['char_count'], 'estimated_chunks': math.ceil(meta['char_count'] / 600), 'updated_at': datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(), 'is_active_corpus': bool(active_path and path.resolve() == Path(active_path).resolve()), 'ontology': ontology, 'extraction': extraction, 'review': review})
         totals = self.review_counts([run['run_id'] for run in runs])
         return {'books': books, 'summary': {'total_books': len(books), 'published_ontologies': sum(b['ontology']['status'] == 'published' for b in books), 'total_triplets': totals['total'], 'manual_review_pending': totals['manual_review']}}

@@ -57,7 +57,9 @@ class DirectRevisionTests(unittest.TestCase):
         with self.assertRaises(ConflictError):
             RevisionService(repo).apply('missing','missing',skip_approval_check=True)
 
-    def prepared(self):
+    def prepared(self, *, source_only=False):
+        from review_agent.auto_revision import execute_auto_revision
+
         class Stopped(BaseException):pass
         original=self.fixture.review;captured={}
         def configured(*args,**kwargs):
@@ -67,10 +69,40 @@ class DirectRevisionTests(unittest.TestCase):
         def before_apply(service,draft_id,draft_hash,**kwargs):
             captured.update(repo=service.repository,draft_id=draft_id,draft_hash=draft_hash,kwargs=kwargs)
             raise Stopped()
+        def revise(service,payload):
+            if not source_only:
+                return execute_auto_revision(service,payload)
+            service.config['ontology_guard']={'enabled':False}
+            captured.update(service=service,payload=payload)
+            with patch('review_agent.admission.load_release',side_effect=AssertionError('ontology loaded')), \
+                 patch.object(service.orchestrator.ontology_guard,'check',side_effect=AssertionError('ontology checked')):
+                return execute_auto_revision(service,payload)
+
         with patch.object(self.fixture,'review',side_effect=configured),patch.object(RevisionService,'apply',before_apply), \
+             patch('review_agent.auto_revision.execute_auto_revision',side_effect=revise), \
              patch.object(RevisionService,'review',side_effect=AssertionError('unexpected preliminary committee')):
             with self.assertRaises(Stopped):self.fixture.test_automatic_draft_approval_apply_and_fresh_admission()
         return captured
+
+    def test_source_only_revision_omits_formal_context_and_applies_without_loading_release(self):
+        from review_agent.auto_revision import execute_auto_revision
+        data=self.prepared(source_only=True)
+        service,repo=data['service'],data['repo']
+        payload=service.orchestrator.planner_client.calls[-1]
+        self.assertTrue(payload['source_only'])
+        self.assertNotIn('ontology_context',payload)
+        self.assertNotIn('mapping_preflight',payload)
+        self.assertNotIn('relation_id',payload['candidate']['triple'])
+        changes=payload['output_schema']['$defs']['propose_revision']['properties']['changes']['properties']
+        self.assertNotIn('relation_id',changes)
+        draft=RevisionService(repo).draft(data['draft_id'])
+        with patch('review_agent.admission.load_release',side_effect=AssertionError('ontology loaded')):
+            result=execute_auto_revision(service,data['payload'])
+        self.assertEqual(result['status'],'revision_applied')
+        self.assertTrue(repo.get_candidate(draft['candidate_id'])['revision_provenance']['source_only'])
+        job=repo.get_job(result['reaudit_job_id'])
+        self.assertTrue(job['payload']['auto_recheck'])
+        self.assertEqual(job['payload']['target_revision'],2)
 
     def test_pending_revision_is_not_admitted_and_stale_cas_cannot_apply(self):
         data=self.prepared();repo=data['repo'];service=RevisionService(repo)

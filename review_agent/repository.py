@@ -704,10 +704,9 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
                 updated.update(_auto_revision_metadata)
             if _revision_provenance: updated['revision_provenance']=_revision_provenance
             if updated.get("contract_version") == "extraction_candidate_v4":
-                from extract_triplets.candidate_contract import refresh_revision
-                refresh_revision(updated)
-                from .admission import canonicalize_revision
-                updated = canonicalize_revision(self, updated)
+                from .revision_patch import refresh_review_revision
+                updated = refresh_review_revision(self, source, updated,
+                    source_only=bool((_revision_provenance or {}).get('source_only')))
             updated["fact_key"] = fact_key_for(updated)
             from .revision_loop import lineage
             updated['revision_lineage']=lineage(source,updated)

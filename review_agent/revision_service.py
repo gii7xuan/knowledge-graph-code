@@ -5,7 +5,7 @@ import json
 from uuid import uuid4
 from contextlib import nullcontext
 from .contracts import canonical_json, sha256_json
-from .revision_patch import merge_triple_patch
+from .revision_patch import MAPPING_FIELDS, merge_triple_patch, refresh_review_revision, source_expression
 from evidence.verification import verify_evidence_bundle
 
 VERSION='candidate_revision_review_v1'
@@ -36,6 +36,9 @@ RESPONSE_SCHEMA={'type':'object','additionalProperties':False,'required':['decis
 def revision_prompt(proposal):
     from .revision_response_delivery import prompt_suffix
     base=PROMPT+PROTECTED_MATERIAL_RULE if proposal.get('semantic_review_version')=='full_expression_v2' else PROMPT
+    if proposal.get('source_only'):
+        base=base.replace('An ontology gap alone does not reject an otherwise source-grounded expression correction.\n','')
+        base=base.replace('deleted conditions or unsupported mappings','or deleted conditions')
     if proposal.get('change_analysis',{}).get('source_validation_mode')=='bounded_preservation':
         return base + '\nThis draft has a source-bound exact duplicate cleanup proof. Verify that proof, the retained qualifier, its attachment and unchanged conditions. Do not infer final ontology validity or admission from this simplified preservation review.' + prompt_suffix(proposal)
     if proposal.get('semantic_review_version')!='full_expression_v2': return PROMPT
@@ -179,7 +182,10 @@ def judge_revision_once(voter, proposal, feedback=None):
     vote=binding(voter,proposal)
     try:
         from .revision_response_delivery import output_contract,request_fields,project
-        response=voter['client'].complete_json({**proposal,**request_fields(proposal),'output_contract':output_contract(proposal,RESPONSE_SCHEMA),
+        delivery=proposal
+        if proposal.get('source_only'):
+            delivery={**proposal, **{side:{'triple':source_expression(proposal[side]['triple'])} for side in ('before','after')}}
+        response=voter['client'].complete_json({**delivery,**request_fields(proposal),'output_contract':output_contract(proposal,RESPONSE_SCHEMA),
             **({'correction_feedback':feedback} if feedback else {})},system_prompt=revision_prompt(proposal)+(
                 '\nAssess mapping_rationale independently. Source evidence must establish each entity identity and type; domain/range compatibility alone is not type evidence. Assess the exact target and every competing-relation exclusion; uncertain is permitted.' if proposal.get('mapping_rationale') else ''),
             max_tokens=int(voter.get('max_output_tokens',4096)))
@@ -234,17 +240,16 @@ class RevisionService:
             if not entry and not vote.get('outcome_unknown'): return True
         return False
 
-    def propose(self, candidate, expected_row_version, changes, evidence_ids, reason, bundle, document, *, protected_ids=(), source_audit_id=None, _connection=None, _split_context=None, mapping_rationale=None, field_evidence=None, qualifier_verification=None):
+    def propose(self, candidate, expected_row_version, changes, evidence_ids, reason, bundle, document, *, protected_ids=(), source_audit_id=None, _connection=None, _split_context=None, mapping_rationale=None, field_evidence=None, qualifier_verification=None, source_only=False):
         from .repository import ConflictError, ValidationError
+        if source_only and (MAPPING_FIELDS.intersection(changes) or mapping_rationale):
+            raise ValidationError('source-only revision cannot propose formal mappings')
         updated=deepcopy(candidate)
         updated['triple']=merge_triple_patch(candidate['triple'],changes,
             strict=candidate.get('contract_version')=='extraction_candidate_v4')
         updated.update(revision=candidate['revision']+1,supersedes_revision=candidate['revision'])
         if candidate.get('contract_version')=='extraction_candidate_v4':
-            from extract_triplets.candidate_contract import refresh_revision
-            from .admission import canonicalize_revision
-            refresh_revision(updated)
-            updated=canonicalize_revision(self.repository,updated)
+            updated=refresh_review_revision(self.repository,candidate,updated,source_only=source_only)
         verified=verify_evidence_bundle(bundle,document,candidate)
         allowed={e['evidence_id'] for e in verified['items']}
         if not evidence_ids or not set(evidence_ids)<=allowed or not set(protected_ids)<=allowed:
@@ -256,8 +261,9 @@ class RevisionService:
             for part in path.split('.'):value=value.get(part) if isinstance(value,dict) else None
             return value
         fields=[field for field in fields if field_value(candidate,field)!=field_value(updated,field)]
-        for field in ('head_type','tail_type','relation_id'):
-            if field_value(candidate,field)!=field_value(updated,field) and field not in fields:fields.append(field)
+        if not source_only:
+            for field in ('head_type','tail_type','relation_id'):
+                if field_value(candidate,field)!=field_value(updated,field) and field not in fields:fields.append(field)
         if not fields or revision_expression(candidate)==revision_expression(updated):raise ValidationError('revision requires a substantive expression or mapping change')
         if _split_context:
             updated.update(candidate_id=_split_context['child_candidate_id'],revision=1)
@@ -271,7 +277,7 @@ class RevisionService:
             updated['fact_key']=fact_key_for(updated)
         from .revision_loop import analyze,lineage
         updated['revision_lineage']=lineage(candidate,updated,operation='split_child' if _split_context else 'revision',bundle=verified)
-        ontology_context=mapping_review_context(self.repository,candidate,updated)
+        ontology_context=None if source_only else mapping_review_context(self.repository,candidate,updated)
         draft={'draft_id':'draft_'+uuid4().hex,'contract_version':VERSION,'candidate_id':candidate['candidate_id'],
             'revision_delivery_version':'revision_field_map_v2',
             'semantic_review_version':'full_expression_v2',
@@ -292,6 +298,7 @@ class RevisionService:
         if qualifier_verification is not None:draft['qualifier_verification']=deepcopy(qualifier_verification)
         if mapping_rationale is not None:draft['mapping_rationale']=deepcopy(mapping_rationale)
         if _split_context: draft.update(operation='split_child',split_context=deepcopy(_split_context))
+        if source_only:draft['source_only']=True
         if ontology_context:draft['ontology_context']=ontology_context
         draft.update(task_type='candidate_revision_review',task_id=draft['draft_id'],object_revision=candidate['revision'])
         draft['draft_hash']=sha256_json(draft)
@@ -303,7 +310,9 @@ class RevisionService:
                             (candidate['candidate_id'],candidate['revision'],expected_row_version,canonical_json(changes),verified['evidence_hash'])).fetchone()
             if prior and not _split_context:
                 existing=self.draft(prior[0])
-                if revision_expression(existing['after'])==revision_expression(updated):return existing
+                if (bool(existing.get('source_only'))==source_only and
+                        revision_expression(existing['after'])==revision_expression(updated)):
+                    return existing
             c.execute('INSERT INTO revision_drafts(draft_id,candidate_id,base_revision,expected_row_version,draft_hash,status,draft_json) VALUES(?,?,?,?,?,\'proposed\',?)',
                       (draft['draft_id'],candidate['candidate_id'],candidate['revision'],expected_row_version,draft['draft_hash'],canonical_json(draft)))
         return {**draft,'status':'proposed'}
@@ -431,6 +440,7 @@ class RevisionService:
                 {'triple':draft['changes']},_connection=c,_revision_provenance={'draft_id':draft_id,'draft_hash':draft_hash,
                     'review_proposal_digest':review_digest,'field_evidence':draft['field_evidence'],
                     'verification_scope':draft['verification_scope'],'change_analysis':draft.get('change_analysis'),
+                    **({'source_only':True} if draft.get('source_only') else {}),
                     **({'application_policy':'direct_auto_recheck_v1','draft_approval_skipped':True,
                         'independent_recheck_required':True} if skip_approval_check else {})},
                     _auto_revision_metadata=metadata)

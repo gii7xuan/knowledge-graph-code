@@ -33,6 +33,9 @@ export function extractionMetrics(job, elapsed = 0) {
   const p = job.progress || {};
   const done = Number(p.chunks_done ?? p.completed_chunks ?? 0), total = Number(p.chunks_total ?? p.total_chunks ?? 0);
   const rate = Number(p.chunks_per_min ?? (elapsed > 0 ? done * 60 / elapsed : 0));
-  return { ...p, done, total, percent: total ? percent(done, total) : Number(p.percent || 0), rate, eta: job.eta_sec ?? (rate > 0 ? Math.max(0, total - done) * 60 / rate : null) };
+  const avg = p.avg_triplets_per_chunk ?? (done > 0 && p.candidate_count != null ? p.candidate_count / done : null);
+  return { ...p, done, total, percent: total ? percent(done, total) : Number(p.percent || 0), rate,
+    eta: job.eta_sec ?? (job.running !== false && rate > 0 ? Math.max(0, total - done) * 60 / rate : null),
+    avg_triplets_per_chunk: avg == null ? null : Number(avg).toFixed(1) };
 }
 export const queryString = values => new URLSearchParams(Object.entries(values).filter(([, v]) => v !== '' && v != null)).toString();

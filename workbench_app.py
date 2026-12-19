@@ -14,7 +14,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 from email.parser import BytesParser
 from email.policy import default as email_policy
-from workbench_catalog import BookCatalog, UploadTooLarge, UPLOAD_LIMIT, elapsed, text_metadata
+from workbench_catalog import (BookCatalog, UploadTooLarge, UPLOAD_LIMIT, elapsed, text_metadata,
+                               experiment_extractions, latest_extraction_job)
+from workbench_experiments import book_experiment_tasks
 from workbench_import import ImportTooLarge
 
 import ontology_build_app as ontology
@@ -422,6 +424,7 @@ def triplet_status():
     return {
         "exists": True,
         "running": returncode is None,
+        "can_stop": returncode is None,
         "status": status,
         "failure": failure,
         "book_id": job.get('book_id'),
@@ -430,6 +433,7 @@ def triplet_status():
         "pid": job["process"].pid,
         "returncode": returncode,
         "started_at": job["started_at"],
+        "updated_at": job.get('finished_at') or job['started_at'],
         "markdown_path": rel_path(job["markdown_path"]),
         "output_stem": job["output_stem"],
         "run_id": job.get("run_id"),
@@ -447,6 +451,14 @@ def triplet_status():
         },
         "log_tail": read_log_tail(job["outputs"]["log"]),
     }
+
+
+def triplet_monitor_status(book_id=None):
+    local = triplet_status()
+    external = next((job for job in experiment_extractions(ROOT) if not book_id or job['book_id'] == book_id), {})
+    selected = latest_extraction_job(local if not book_id or local.get('book_id') == book_id else {}, external)
+    return {**(selected or {'exists': False, 'running': False, 'status': 'idle', 'progress': {}}),
+            'workbench_busy': local['running']}
 
 
 def default_model_certificate_file(model_config):
@@ -956,6 +968,8 @@ class WorkbenchHandler(triplets.ReviewHandler, ontology.OntologyBuildHandler):
                 self.send_json(health_status())
             elif path == '/api/books':
                 self.send_json(book_catalog().list_books(active_corpus_path(ROOT)))
+            elif path == '/api/book-experiments':
+                self.send_json({'items': book_experiment_tasks(ROOT, query.get('book_id', [None])[0])})
             elif re.fullmatch(r'/api/books/[^/]+/ontology', path):
                 self.send_json(book_catalog().ontology(unquote(path.split('/')[-2]), query.get('release_id', [None])[0]))
             elif path == '/api/triplets/audit-jobs/active':
@@ -1033,7 +1047,7 @@ class WorkbenchHandler(triplets.ReviewHandler, ontology.OntologyBuildHandler):
             elif path == "/api/models":
                 self.send_json(list_model_configs())
             elif path == "/api/triplet/status":
-                self.send_json(triplet_status())
+                self.send_json(triplet_monitor_status(query.get('book_id', [None])[0]))
             elif path == "/api/ontology/build-status":
                 self.send_json(ontology_build_status(query.get('book_id', [None])[0]))
             else:

@@ -7,10 +7,11 @@ import MappingPreflight from './MappingPreflight.vue';
 import FieldStandardization from './FieldStandardization.vue';
 import RevisionLoop from './RevisionLoop.vue';
 import DisputeReport from './DisputeReport.vue';
-import { computed, onActivated, onDeactivated, onUnmounted, ref, watch } from 'vue';
+import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RefreshCw } from 'lucide-vue-next';
 import { api } from '../api.js';
 import { filterCandidates, formatTime, label, outcome } from '../reviewMonitor.js';
+import { buckets } from '../workbench';
 import AgentReviewTimeline from './AgentReviewTimeline.vue';
 import ModelVoteMatrix from './ModelVoteMatrix.vue';
 import ReviewOpinionDetail from './ReviewOpinionDetail.vue';
@@ -23,9 +24,16 @@ const opinion = ref(null), opinionLoading = ref(false), opinionError = ref('');
 const error = ref(''), detailError = ref(''), loading = ref(false);
 const lastBatchAt = ref(null), lastDetailAt = ref(null);
 const filter = ref(''), search = ref('');
-const filtered = computed(() => filterCandidates(summary.value?.candidates || [], filter.value, search.value));
+const bucket = ref('');
+const visibleCount = ref(100);
+const filtered = computed(() => filterCandidates(summary.value?.candidates || [], filter.value, search.value)
+  .filter(item => !bucket.value || item.decision_bucket === bucket.value));
+watch([filter, bucket, search, batchId], () => { visibleCount.value = 100; });
+watch(sourceId, () => { bucket.value = ''; });
+const resultLabel = key => key === 'auto_revise' ? '待自动修订' : buckets[key];
 const selectedEntry = computed(() => summary.value?.candidates.find(item => item.candidate_id === candidateId.value));
 const selectedSource = computed(() => sources.value.find(item => item.id === sourceId.value));
+const bookExperiment = computed(() => selectedSource.value?.kind === 'book_experiment');
 const finalOutcome = computed(() => outcome(snapshot.value));
 let active = false, generation = 0, batchTimer, detailTimer, opinionSequence = 0;
 let pendingSelection = props.selection;
@@ -165,7 +173,8 @@ async function bootstrap(target = savedSelection()) {
     const list = await read('/api/review-monitor/batches?' + params(target.candidate_id ? { candidate_id: target.candidate_id } : {}), gen);
     if (!list) return;
     batches.value = list.items;
-    batchId.value = list.items.some(item => item.id === target.batch_id) ? target.batch_id : list.items[0]?.id || '';
+    const latest = source.kind === 'book_experiment' ? list.items.find(item => item.scope === 'latest') : null;
+    batchId.value = list.items.some(item => item.id === target.batch_id) ? target.batch_id : (latest || list.items[0])?.id || '';
     if (!batchId.value) { loading.value = false; summary.value = null; clearDetail(); return; }
     await refreshBatch(gen, target);
   } catch (cause) {
@@ -202,12 +211,19 @@ watch(() => props.selection, value => {
   pendingSelection = value;
   if (active && !document.hidden) { pendingSelection = null; summary.value = null; clearDetail(); bootstrap(value); }
 });
-onActivated(() => {
+function activate() {
+  if (active) return;
   active = true; document.addEventListener('visibilitychange', visibilityChanged);
   const target = pendingSelection || savedSelection(); pendingSelection = null; bootstrap(target);
-});
-onDeactivated(() => { active = false; stop(); document.removeEventListener('visibilitychange', visibilityChanged); });
-onUnmounted(() => { active = false; stop(); document.removeEventListener('visibilitychange', visibilityChanged); });
+}
+function deactivate() {
+  if (!active) return;
+  active = false; stop(); document.removeEventListener('visibilitychange', visibilityChanged);
+}
+onMounted(activate);
+onActivated(activate);
+onDeactivated(deactivate);
+onUnmounted(deactivate);
 </script>
 
 <template>
@@ -223,7 +239,7 @@ onUnmounted(() => { active = false; stop(); document.removeEventListener('visibi
       <label>审核批次<select v-model="batchId" aria-label="审核批次" :disabled="!batches.length" @change="chooseBatch">
         <option v-for="batch in batches" :key="batch.id" :value="batch.id">{{ batch.label }}</option>
       </select></label>
-      <span class="monitor-tag">{{ selectedSource?.kind === 'experiment' ? '实验库 · 只读' : '生产记录 · 只读查看' }}</span>
+      <span class="monitor-tag">{{ ['experiment', 'book_experiment'].includes(selectedSource?.kind) ? '实验库 · 只读' : '生产记录 · 只读查看' }}</span>
       <span class="monitor-muted">概览更新：{{ lastBatchAt ? formatTime(lastBatchAt) : '等待记录' }}</span>
     </div>
     <div v-if="error" class="monitor-alert danger" role="alert">{{ error }}</div>
@@ -236,9 +252,12 @@ onUnmounted(() => { active = false; stop(); document.removeEventListener('visibi
       <div><span>候选总数</span><strong>{{ summary.counts.total }}</strong></div>
       <div><span>已开始</span><strong>{{ summary.counts.started }}</strong></div>
       <div><span>处理结束</span><strong>{{ summary.counts.processing_closed }}</strong></div>
-      <div><span>三席审核齐全</span><strong>{{ summary.counts.three_seats_ready }}</strong></div>
+      <div v-if="summary.counts.three_seats_ready != null"><span>三席审核齐全</span><strong>{{ summary.counts.three_seats_ready }}</strong></div>
       <div><span>运行中</span><strong>{{ summary.counts.running }}</strong></div>
-      <div><span>已有意见分歧</span><strong>{{ summary.counts.disagreements }}</strong></div>
+      <div v-if="summary.counts.disagreements != null"><span>已有意见分歧</span><strong>{{ summary.counts.disagreements }}</strong></div>
+    </div>
+    <div v-if="summary?.results" class="monitor-stats" aria-label="审核结果">
+      <div v-for="(count, key) in summary.results" v-show="count" :key="key"><span>{{ resultLabel(key) }}</span><strong>{{ count.toLocaleString() }}</strong></div>
     </div>
     <ReviewQuality :report="summary?.quality_report" />
     <div v-if="!summary && loading" class="empty-state">正在读取审核记录…</div>
@@ -247,15 +266,18 @@ onUnmounted(() => { active = false; stop(); document.removeEventListener('visibi
       <aside class="monitor-candidates">
         <label class="monitor-search">候选检索<input v-model="search" placeholder="样本ID、实体或关系" /></label>
         <label>状态筛选<select v-model="filter" aria-label="状态筛选"><option value="">全部候选</option><option value="running">运行中</option>
-          <option value="incomplete">审核未完成</option><option value="disagreement">已有分歧</option><option value="semantic">需语义修订</option><option value="legacy">旧版待区分修订</option>
-          <option value="normalization">待无损规范化</option><option value="evidence">证据不足</option><option value="mapping">等待映射</option><option value="scope">范围排除或待确认</option></select></label>
+          <template v-if="!bookExperiment"><option value="incomplete">审核未完成</option><option value="disagreement">已有分歧</option><option value="semantic">需语义修订</option><option value="legacy">旧版待区分修订</option>
+          <option value="normalization">待无损规范化</option><option value="evidence">证据不足</option><option value="mapping">等待映射</option><option value="scope">范围排除或待确认</option></template></select></label>
+        <label v-if="summary.results">审核结果<select v-model="bucket" aria-label="审核结果"><option value="">全部结果</option>
+          <option v-for="(count, key) in summary.results" :key="key" :value="key">{{ resultLabel(key) }}（{{ count }}）</option></select></label>
         <p class="monitor-muted">{{ filtered.length }} / {{ summary.counts.total }} 条</p>
-        <button v-for="item in filtered" :key="item.candidate_id" type="button" class="monitor-candidate"
+        <button v-for="item in filtered.slice(0, visibleCount)" :key="item.candidate_id" type="button" class="monitor-candidate"
           :aria-pressed="candidateId === item.candidate_id" @click="chooseCandidate(item)">
           <strong>{{ item.sample_id || item.candidate_id }}</strong>
           <span>{{ item.head }} — {{ item.relation }} — {{ item.tail }}</span>
-          <small>{{ label(item.status) }} · 有效席位 {{ item.accepted_seats || 0 }}/{{ item.required_seats || '—' }}</small>
+          <small>{{ resultLabel(item.decision_bucket) || label(item.status) }}<template v-if="item.required_seats != null"> · 有效席位 {{ item.accepted_seats || 0 }}/{{ item.required_seats || '—' }}</template></small>
         </button>
+        <button v-if="visibleCount < filtered.length" type="button" @click="visibleCount += 100">显示更多候选</button>
         <p v-if="!filtered.length" class="monitor-muted">没有匹配的候选。</p>
       </aside>
       <main class="monitor-detail">

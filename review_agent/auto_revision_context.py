@@ -23,7 +23,7 @@ def parent_proposal(repository,candidate,task):
     return selected,audit
 
 
-def draft_context(repository,candidate,task,document):
+def draft_context(repository,candidate,task,document,*,source_only=False):
     parent=task['payload']['result']
     material=set(parent.get('consensus',{}).get('counter_evidence_ids',[]))
     material.update(parent.get('consensus',{}).get('supporting_evidence_ids',[]))
@@ -45,6 +45,11 @@ def draft_context(repository,candidate,task,document):
         'issues':[{k:i[k] for k in ('code','description','target','dimensions') if k in i}
                   for i in parent.get('issue_history',[]) if i.get('status','open')!='resolved']}
     proposal,_=parent_proposal(repository,candidate,task)
+    if source_only:
+        from .revision_patch import source_expression
+        payload['candidate']['triple']=source_expression(candidate['triple'])
+        payload['source_only']=True
+        return bundle,checked,payload,proposal
     context=(proposal or {}).get('ontology_context') or {}
     if context:
         payload['ontology_context']={k:[review_record(r,lean=True) for r in context.get(k,[])] for k in ('properties','classes')}

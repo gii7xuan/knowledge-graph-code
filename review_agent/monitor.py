@@ -85,6 +85,8 @@ class ReviewMonitor:
         return path
 
     def _registry(self):
+        from workbench_experiments import monitor_sources
+
         try:
             data = obj(self.registry.read_text(encoding='utf-8-sig'))
         except FileNotFoundError:
@@ -95,7 +97,9 @@ class ReviewMonitor:
         sources = data.get('sources', [])
         if len({s['id'] for s in sources}) != len(sources):
             raise ValueError('重复的监控数据源标识')
-        return data
+        registered = {source['id'] for source in sources}
+        return {**data, 'sources': [*sources, *(source for source in monitor_sources(self.root)
+                                               if source['id'] not in registered)]}
 
     def sources(self):
         data = self._registry()
@@ -178,7 +182,13 @@ class ReviewMonitor:
         return known, False
 
     def _batches(self, c, source):
-        runs = self._rows(c, 'runs', 'ORDER BY created_at DESC')
+        run_id = source.get('run_id')
+        runs = (self._rows(c, 'runs', 'WHERE run_id=?', (run_id,)) if run_id
+                else self._rows(c, 'runs', 'ORDER BY created_at DESC'))
+        if source.get('kind') == 'book_experiment':
+            return [{'id': digest([run_id, 'latest'])[:24], 'run_id': run_id, 'execution_id': None,
+                     'scope': 'latest', 'created_at': run['created_at'], 'label': source['label']}
+                    for run in runs]
         groups = {}
         if runs and c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_runs'").fetchone():
             for row in c.execute("""SELECT candidates.run_id,
@@ -449,11 +459,13 @@ class ReviewMonitor:
             batch = next((b for b in self._batches(c, source) if b['id'] == batch_id), None)
             if not batch:
                 raise NotFoundError('该数据源中不存在此批次')
+            if source.get('kind') == 'book_experiment':
+                return self._book_summary(c, source, batch)
             candidates = self._rows(c, 'candidates', 'WHERE run_id=? ORDER BY created_at, candidate_id', (batch['run_id'],))
             all_audits = self._rows(c, 'audit_runs', 'ORDER BY created_at DESC, rowid DESC')
             audits = [a for a in all_audits if not batch['execution_id'] or obj(a['context_json']).get('execution_id') == batch['execution_id']]
             selected = {a['candidate_id'] for a in audits}
-            progress = self._file(source, 'progress.json')
+            progress = self._file(source, source.get('progress_file', 'progress.json'))
             include_frozen = bool(batch['execution_id'] and progress.get('execution_id') == batch['execution_id'])
             progress_matches = include_frozen or (batch['scope'] == 'latest' and progress.get('run_id') == batch['run_id'])
             bindings = self._file(source, 'sample_bindings.json')
@@ -466,10 +478,12 @@ class ReviewMonitor:
                     sum(b['scope'] == 'execution' and b['run_id'] == batch['run_id'] for b in self._batches(c, source)))
             if batch['execution_id']:
                 candidates = [r for r in candidates if r['candidate_id'] in selected]
+            latest_audits = {}
+            for audit in audits:
+                latest_audits.setdefault((audit['candidate_id'], audit['revision']), audit)
             entries = []
             for candidate in candidates:
-                audit = next((a for a in audits if a['candidate_id'] == candidate['candidate_id']
-                              and a['revision'] == candidate['current_revision']), None)
+                audit = latest_audits.get((candidate['candidate_id'], candidate['current_revision']))
                 revisions = self._rows(c, 'candidate_revisions', 'WHERE candidate_id=? AND revision=?',
                                        (candidate['candidate_id'], candidate['current_revision']))
                 frozen = obj(revisions[0]['candidate_json']) if revisions else {}
@@ -501,6 +515,50 @@ class ReviewMonitor:
                 sorted((e.get('candidate_id'),e.get('revision'),e.get('audit_id')) for e in quality.get('audit_bindings',[]))==expected):
                 payload['quality_report']=quality
             return self._with_cursor(payload)
+
+    def _book_summary(self, c, source, batch):
+        """Project the book queue in bulk. Individual audit endpoints supply detailed votes."""
+        from .auto_review_repository import REVIEW_BUCKET, REVIEW_BUCKETS
+
+        run_id = batch['run_id']
+        latest = {}
+        for audit in c.execute('''SELECT a.candidate_id,a.revision,a.audit_id,a.status
+                FROM audit_runs a JOIN candidates c USING(candidate_id)
+                WHERE c.run_id=? AND a.revision=c.current_revision ORDER BY a.created_at DESC,a.rowid DESC''', (run_id,)):
+            latest.setdefault(audit['candidate_id'], audit)
+        entries = []
+        results = dict.fromkeys(REVIEW_BUCKETS, 0)
+        for row in c.execute('''SELECT c.candidate_id,c.current_revision,c.workflow_state,
+                    json_extract(r.candidate_json,'$.triple.head') AS head,
+                    coalesce(json_extract(r.candidate_json,'$.triple.relation_label'),
+                             json_extract(r.candidate_json,'$.triple.surface_relation')) AS relation,
+                    json_extract(r.candidate_json,'$.triple.tail') AS tail,
+                    ''' + REVIEW_BUCKET + ''' AS decision_bucket
+                FROM candidates c JOIN candidate_revisions r
+                    ON r.candidate_id=c.candidate_id AND r.revision=c.current_revision
+                LEFT JOIN decisions d ON d.decision_id=c.latest_decision_id AND d.active=1
+                WHERE c.run_id=? ORDER BY c.candidate_id''', (run_id,)):
+            audit = latest.get(row['candidate_id'])
+            entry = dict(row)
+            entry['revision'] = entry.pop('current_revision')
+            entry.update(audit_id=audit['audit_id'] if audit else None,
+                         status=audit['status'] if audit else 'not_started')
+            if entry['decision_bucket']:
+                results[entry['decision_bucket']] += 1
+            entries.append(entry)
+        progress = self._file(source, source['progress_file'])
+        if progress.get('run_id') != run_id:
+            progress = {}
+        pause = progress.get('pause_reason') or {}
+        counts = {'total': len(entries), 'started': len(latest),
+                  'processing_closed': sum(entry['status'] in CLOSED for entry in entries),
+                  'running': sum(entry['status'] == 'running' for entry in entries)}
+        return self._with_cursor({'source_id': source['id'], 'batch': batch, 'counts': counts,
+                                  'candidates': entries, 'read_only': True, 'population_complete': True,
+                                  'results': results,
+                                  'batch_status': progress.get('status', 'idle'),
+                                  'paused': bool(progress.get('paused')),
+                                  'pause_reason': pick(pause, ('reason_code',))})
 
     @staticmethod
     def _with_cursor(payload, after=None):
