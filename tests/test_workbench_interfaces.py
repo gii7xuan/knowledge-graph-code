@@ -526,9 +526,19 @@ class WorkbenchInterfaces(unittest.TestCase):
             final = self.root / 'runs/v3/run_book_fixture'
             final.mkdir()
             (final / 'manifest.json').write_text(json.dumps({'book_id': 'systems', 'run_id': 'run_book_fixture',
-                'extraction_status': 'completed_for_selected_policy', 'extraction_candidate_count': 240}), encoding='utf-8')
-            self.assertEqual(app.triplet_monitor_status('systems')['status'], 'completed')
-            self.assertEqual(app.triplet_monitor_status('systems')['counts']['candidates'], 240)
+                'extraction_status': 'completed_for_selected_policy', 'extraction_candidate_count': 240,
+                'chunk_accounting': {'raw_chunk_count': 80, 'effective_chunk_count': 64, 'executed_scope_count': 68,
+                                     'completed_effective_chunks': 64}}), encoding='utf-8')
+            completed = app.triplet_monitor_status('systems')
+            self.assertEqual(completed['status'], 'completed')
+            self.assertEqual(completed['counts']['candidates'], 240)
+            self.assertEqual(completed['progress']['chunks_done'], 64)
+            self.assertEqual(completed['progress']['chunks_total'], 64)
+            book = next(item for item in catalog.list_books()['books'] if item['book_id'] == 'systems')
+            self.assertEqual(book['chunk_count_source'], 'actual')
+            self.assertEqual(book['raw_chunk_count'], 80)
+            self.assertEqual(book['extraction']['effective_chunk_count'], 64)
+            self.assertEqual(book['extraction']['executed_scope_count'], 68)
 
     def test_global_paging_can_cross_a_run_boundary_without_duplicates(self):
         service = Mock()

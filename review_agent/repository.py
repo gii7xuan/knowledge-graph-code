@@ -151,6 +151,8 @@ class ReviewRepository(LifecycleRepository, OntologyReviewRepository, AdmissionR
                 connection.execute("BEGIN")
             if getattr(self,'job_lease_binding',None):
                 self.assert_job_lease(connection,**self.job_lease_binding)
+            if getattr(self, 'parent_job_lease_binding', None):
+                self.assert_job_lease(connection, **self.parent_job_lease_binding)
             yield connection
             connection.commit()
         except Exception:

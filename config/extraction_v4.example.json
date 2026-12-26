@@ -1,6 +1,7 @@
 {
   "extraction": {
     "chunk_size": 1600,
+    "chunk_overlap": 150,
     "max_model_calls": 64,
     "request_attempts": 2,
     "max_split_depth": 1,

@@ -5,14 +5,17 @@ from __future__ import annotations
 import json
 import logging
 import multiprocessing
+import sqlite3
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as wait_futures
 from multiprocessing.connection import wait
 from pathlib import Path
+from threading import Event
 from uuid import uuid4
 
 from .contracts import EVIDENCE_BUNDLE_VERSION, sha256_json
 from .execution import AuditPaused
-from .repository import ReviewRepository
+from .repository import ConflictError, ReviewRepository, sqlite_busy
 from .model_settings import validator_settings, configured_planner, create_planner_client
 from .response_contract import PROMPT_VERSION, CONTRACT_VERSION, PROMPT_HASH, RESPONSE_SCHEMA
 from .progress import write_status_snapshot
@@ -158,6 +161,7 @@ def _execute_candidate_payload(payload, cache=None):
                      "request_cache_namespace": payload.get("request_cache_namespace", "default"),
                      "job_id": payload.get("job_id"),
                      **({"batch_screening": payload["batch_screening"]} if payload.get("batch_screening") else {}),
+                     **({"inline_revision_owner": payload["inline_revision_owner"]} if payload.get("inline_revision_owner") else {}),
                      **({'experiment_id': payload['experiment_id']} if payload.get('experiment_id') else {}),
                      "execution_deadline_epoch": payload["deadline_epoch"]})
         status = repository.get_audit(payload["candidate_id"], payload["audit_id"])["status"]
@@ -252,6 +256,19 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
     if any(c["run_id"] != run_id for c in candidates):
         raise ValueError("candidate does not belong to the audit run")
     versions = versions_for(config)
+    routing = config.get("routing") or {}
+    inline_round_limit = int(routing.get("max_auto_revisions", 1)) if (
+        config.get("mode", "active") == "active"
+        and routing.get("auto_routing_enabled") and routing.get("auto_revise_enabled")
+    ) else 0
+
+    def config_for(candidate):
+        if candidate.get("_inline_auto_recheck") or (
+                inline_round_limit > 0 and candidate.get("revision_source") == "auto_revise"):
+            from .auto_revision import recheck_config
+            return recheck_config(config, candidate)
+        return config
+
     pending, skipped, upgrade_deferred = [], 0, []
     started_at = time.time()
 
@@ -264,6 +281,8 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
         on_progress(preparing(0))
     last_report = time.monotonic()
     with repository.connect() as connection:
+        existing_drafts = (repository.inline_revision_baselines(connection, job_id)
+                           if job_id and inline_round_limit > 0 else set())
         for index, candidate in enumerate(candidates):
             if index % 32 == 0 and should_cancel and should_cancel():
                 return {**preparing(index, "cancelled"), "cancelled": True}
@@ -274,12 +293,17 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
                 skipped += 1
                 continue
             candidate_id, revision = candidate["candidate_id"], candidate["revision"]
-            if screening and (not force or job_id) and repository.has_batch_screening(connection,
+            if (candidate_id, revision, candidate["row_version"]) in existing_drafts:
+                skipped += 1
+                continue
+            candidate_config = config_for(candidate)
+            if screening and candidate_config is config and (not force or job_id) and repository.has_batch_screening(connection,
                     candidate_id, revision, screening_policy_hash, config.get("mode", "active"), job_id=job_id if force else None):
                 skipped += 1
                 continue
             if not force:
-                if repository.has_healthy_audit(candidate_id, revision, versions, members, connection=connection):
+                candidate_versions = versions if candidate_config is config else versions_for(candidate_config)
+                if repository.has_healthy_audit(candidate_id, revision, candidate_versions, members, connection=connection):
                     skipped += 1
                     continue
                 audit_id, context, has_rounds = repository.batch_audit_state(connection, candidate_id, revision)
@@ -307,12 +331,15 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
     from .memory import ReviewMemory
     memory = ReviewMemory(repository).current_version()
     execution_id = "batch_" + uuid4().hex
-    state = {"execution_id": execution_id, "run_id": run_id, "status": "running",
+    inline_owner = execution_id if inline_round_limit > 0 else None
+    state = {"execution_id": execution_id, "run_id": run_id, "status": "running", "phase": "candidate_review",
              "started_at_epoch": started_at, "total": len(candidates), "selected": len(pending),
              "skipped": skipped, "completed": 0, "failed": 0, "interrupted": 0,
              'revised':0,
              "independent_review_completed":0,"review_incomplete":0,
              "paused": False, "cancelled": False, "results": [], "review_versions": versions,
+             "auto_revision_round": 0, "auto_revised_total": 0, "auto_revised_requeued": 0,
+             "auto_revision_failed": 0,
              "progress_write_failures": 0, "progress_file_stale": False}
     state['contract_upgrade_deferred']=upgrade_deferred
     state["dedup_reused"] = 0
@@ -325,6 +352,8 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
     active, index = {}, 0
     last_progress, last_published = None, 0.0
     last_write_warning = None
+    last_inline_renewal = 0.0
+    applied_jobs = []
 
     def _start_persistent_slot():
         task_rx, task_tx = ctx.Pipe(duplex=False)
@@ -355,7 +384,14 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
         _stop_process(slot["process"])
 
     def publish():
-        nonlocal last_progress, last_published, last_write_warning
+        nonlocal last_progress, last_published, last_write_warning, last_inline_renewal
+        if inline_owner and time.monotonic() - last_inline_renewal >= 15:
+            try:
+                repository.renew_inline_revision_jobs(inline_owner)
+                last_inline_renewal = time.monotonic()
+            except sqlite3.OperationalError as exc:
+                if not sqlite_busy(exc):
+                    raise
         progress = {k: v for k, v in state.items() if k != "results"}
         progress.update(active=[{"pid": w["process"].pid,
             "audit_id": w["payload"]["audit_id"], "candidate_id": w["payload"]["candidate_id"]} for w in active.values()],
@@ -445,6 +481,83 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
                 state["results"].append({"audit_id": audit_id, "candidate_id": child["candidate_id"],
                     "revision": child["revision"], "status": "dedup_reused", "dedup_parent_audit_id": payload["audit_id"]})
 
+    def finish_revision_job(item, outcome):
+        try:
+            repository.complete_job(item["job_id"], outcome, owner=inline_owner, lease_token=item["lease_token"])
+        except ConflictError:
+            if not (should_cancel and should_cancel()):
+                raise
+
+    def run_inline_revisions():
+        from .auto_revision import execute_auto_revision
+        from .service import ReviewService
+
+        tasks = repository.inline_revision_jobs(inline_owner, job_id)
+        if not tasks:
+            return []
+        state["auto_revision_round"] += 1
+        state["phase"] = "auto_revision"
+        publish()
+
+        revision_repository = ReviewRepository(repository.database_path, busy_timeout_ms=repository.busy_timeout_ms)
+        if request_pool is not None:
+            revision_repository.request_pool_endpoint = request_pool.endpoint
+        service = ReviewService(revision_repository, config=config)
+        stop = Event()
+        requeued = []
+
+        def revise(item):
+            if stop.is_set() or (should_cancel and should_cancel()):
+                return None
+            outcome = execute_auto_revision(service, {
+                "task_id": item["task_id"], "parent_audit_id": item["parent_audit_id"], "mode": "active",
+                "_job_id": item["job_id"], "_job_owner": inline_owner, "_job_lease_token": item["lease_token"],
+            }, inline_recheck_job_id=job_id or item["job_id"], inline_batch_binding=job_binding)
+            if outcome.get("paused"):
+                stop.set()
+            return outcome
+
+        with ThreadPoolExecutor(max_workers=min(parallel, len(tasks)), thread_name_prefix="inline-revision") as pool:
+            futures = {pool.submit(revise, item): item for item in tasks}
+            while futures:
+                if not state["cancelled"] and should_cancel and should_cancel():
+                    state.update(status="cancelled", cancelled=True)
+                    stop.set()
+                    repository.release_inline_revision_jobs(inline_owner)
+                ready, _ = wait_futures(futures, timeout=.25, return_when=FIRST_COMPLETED)
+                for future in ready:
+                    item = futures.pop(future)
+                    try:
+                        outcome = future.result()
+                    except ConflictError:
+                        if not state["cancelled"]:
+                            raise
+                        continue
+                    if not outcome:
+                        continue
+                    state["auto_revised_total"] += 1
+                    if outcome.get("paused"):
+                        if not state["cancelled"]:
+                            reason = outcome.get("pause_reason")
+                            state.update(status="paused", paused=True, pause_reason={
+                                "reason_code": "AUTO_REVISION_SERVICE_PAUSED",
+                                **(reason if isinstance(reason, dict) else {"error": reason}),
+                            })
+                        continue
+                    if outcome.get("status") == "revision_applied" and outcome.get("inline_requeued"):
+                        applied_jobs.append((item, outcome))
+                        updated = repository.get_candidate(item["candidate_id"])
+                        if (updated["revision"] == outcome["new_revision"]
+                                and updated["row_version"] == outcome["recheck_baseline_row_version"]
+                                and updated["human_status"] == "pending"):
+                            requeued.append({**updated, "_inline_auto_recheck": True})
+                    else:
+                        finish_revision_job(item, outcome)
+                        if outcome.get("status") == "failed_escalated":
+                            state["auto_revision_failed"] += 1
+                publish()
+        return requeued
+
     request_pool = None
     publish()
     try:
@@ -457,7 +570,9 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
                 max_requests_per_worker=int(pool_config.get('max_requests_per_worker',128)),
                 max_in_flight_per_host=pool_config.get('max_in_flight_per_host'),
                 max_in_flight_per_slot=pool_config.get('max_in_flight_per_slot'))
-        if screening and pending:
+        screening_candidates = [candidate for candidate in pending if config_for(candidate) is config] if screening else []
+        if screening_candidates:
+            existing_rechecks = [candidate for candidate in pending if config_for(candidate) is not config]
             state["phase"] = "batch_screening"
             publish()
             request_repository = ReviewRepository(repository.database_path, busy_timeout_ms=repository.busy_timeout_ms)
@@ -474,40 +589,60 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
                     publish()
 
             pending, totals = run_screening(repository, request_repository, manifest, config, screening,
-                configured, pending, execution_id=execution_id, job_binding=job_binding, force=force,
+                configured, screening_candidates, execution_id=execution_id, job_binding=job_binding, force=force,
                 cancelled=should_cancel or (lambda: False), on_result=screened)
+            pending.extend(existing_rechecks)
             state["screening"] = totals
             if totals["paused"]:
                 state.update(status="paused", paused=True, pause_reason={"reason_code": "BATCH_REVIEW_SERVICE_PAUSED"})
             state["phase"] = "candidate_review"
             publish()
-        while not state["paused"] and (index < len(pending) or active):
+        while not state["paused"]:
             if should_cancel and should_cancel():
                 state.update(status="cancelled", cancelled=True)
                 break
+            if index == len(pending) and not active:
+                if state["auto_revision_round"] >= inline_round_limit:
+                    break
+                requeued = run_inline_revisions()
+                if not requeued or state["paused"] or state["cancelled"]:
+                    break
+                pending.extend(requeued)
+                state.update(phase="candidate_review")
+                for key in ("selected", "total", "auto_revised_requeued"):
+                    state[key] += len(requeued)
+                publish()
             # Do not pre-submit the whole book: at most parallel candidates own sockets.
             while index < len(pending) and len(active) < parallel:
                 candidate = pending[index]
                 index += 1
                 children = candidate.get("_dedup_children") or []
                 current = repository.get_candidate(candidate["candidate_id"])
-                if current.get("human_status") == "confirmed" or waits_for_ontology(current):
+                candidate_config = config_for(candidate)
+                inline_recheck = candidate.get("_inline_auto_recheck")
+                stale_recheck = candidate_config is not config and (
+                    current["revision"] != candidate["revision"] or current["row_version"] != candidate["row_version"]
+                    or current["human_status"] != "pending")
+                if stale_recheck or current.get("human_status") == "confirmed" or waits_for_ontology(current):
                     state["skipped"] += 1
                     state["selected"] -= 1
                     pending.extend(children)
                     continue
                 # Another job may have finished this candidate since queue selection.
-                if not force and repository.has_healthy_audit(candidate["candidate_id"], candidate["revision"], versions, members):
+                candidate_versions = versions if candidate_config is config else versions_for(candidate_config)
+                if (inline_recheck or not force) and repository.has_healthy_audit(
+                        candidate["candidate_id"], candidate["revision"], candidate_versions, members):
                     state["skipped"] += 1
                     state["selected"] -= 1
                     pending.extend(children)
                     continue
                 payload = {"database": str(repository.database_path.resolve()), "run_id": run_id,
                     "candidate_id": candidate["candidate_id"], "revision": candidate["revision"],
-                    "audit_id": "audit_" + uuid4().hex, "config": dict(config),
+                    "audit_id": "audit_" + uuid4().hex, "config": dict(candidate_config),
                     "execution_id": execution_id, "memory_snapshot_id": memory,
                     "deadline_epoch": time.time() + timeout,'job_binding':job_binding}
                 payload["job_id"] = job_id
+                payload["inline_revision_owner"] = inline_owner
                 if config.get('experiment_id'):
                     payload['experiment_id']=config['experiment_id']
                 if request_pool is not None:
@@ -522,7 +657,7 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
                     payload["batch_screening"] = candidate["_batch_screening"]
                 elif resumed_screening:
                     payload["batch_screening"] = {"resumed_from": resumed_screening}
-                if not force and (config.get("planner") or {}).get("strategy") == "llm_react":
+                if not force and (candidate_config.get("planner") or {}).get("strategy") == "llm_react":
                     resume = repository.resumable_agent_audit(candidate["candidate_id"], candidate["revision"], versions, members)
                     if resume:
                         payload["audit_id"] = resume["audit_id"]
@@ -605,7 +740,13 @@ def run_review_batch(repository, run_id, config, *, candidate_ids=None, force=Fa
             while idle_slots:
                 _close_slot(idle_slots.pop())
             state["finished_at_epoch"] = time.time()
-            publish()
+            try:
+                for item, outcome in applied_jobs:
+                    finish_revision_job(item, outcome)
+            finally:
+                if inline_owner:
+                    repository.release_inline_revision_jobs(inline_owner, paused=bool(job_binding and state["paused"]))
+                publish()
         finally:
             if request_pool is not None:request_pool.close()
     if state['status'] == 'completed':

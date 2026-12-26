@@ -7,13 +7,22 @@ from unittest.mock import patch
 from ontologyBuild.config import OntologyPipelineConfig, public_config
 from ontologyBuild import ontology_candidate as candidate
 from ontologyBuild import pipeline
+from ontologyBuild.document_preprocessor import classify_chunk
 from llm_runtime import fingerprint
 
 
 class CompactOntologyTests(unittest.TestCase):
-    def test_chunk_filters_use_heading_ancestry_and_keep_definitions(self):
-        from ontologyBuild.document_preprocessor import classify_chunk
+    def test_math_filter_uses_display_math_without_counting_inline_prose(self):
+        formula = r'\frac{W}{W+1}' * 20
+        for content, expected in (
+            ('误差随参数变化 $' + formula + '$。', ('include', 'body')),
+            (f'代入上式。\n\\begin{{align}}\n{formula}\n\\end{{align}}', ('exclude', 'math_derivation')),
+            ('这个量用于衡量误差。\n$$' + formula + '$$', ('include', 'body')),
+        ):
+            with self.subTest(expected=expected):
+                self.assertEqual(classify_chunk({'content': content, 'breadcrumb_path': '推导'}), expected)
 
+    def test_chunk_filters_use_heading_ancestry_and_keep_definitions(self):
         cases = [
             ('第3章 事务 > 3.5 课后习题 > 选择题', '选择正确的选项。', 'exercise_section'),
             ('Chapter > Bibliography > Textbooks', 'Publication details.', 'reference_or_index'),

@@ -7,9 +7,10 @@ import json
 import time
 import threading
 import os
+import re
 from copy import deepcopy
 from types import SimpleNamespace
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from uuid import uuid4
@@ -17,6 +18,7 @@ from uuid import uuid4
 from document.snapshot import read_snapshot, json_hash
 from document.hierarchy_index import split_markdown_text, build_document_index
 from document.index_integrity import validate_document_index
+from ontologyBuild.document_preprocessor import EXERCISE_TITLE, normalize_heading_number
 from schema.subontology_retriever import SubOntologyRetriever
 from .candidate_contract import (LEGACY_RESPONSE_SCHEMA, RESPONSE_SCHEMA, SPARSE_QUALIFIER_WIRE,
                                  CandidateNormalizationContext, normalize_candidate)
@@ -26,6 +28,7 @@ from llm_runtime import (CallBudget, JsonCheckpoint, RequestGate, fingerprint,
 
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "extraction_v5.txt"
 DEFAULT_CHUNK_SIZE = 1600
+DEFAULT_CHUNK_OVERLAP = 150
 DEFAULT_MAX_TOKENS = 8192
 DEFAULT_SPLIT_DEPTH = 1
 
@@ -501,18 +504,31 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
     pre_split = {json_hash(scope) for scope in settings.get('pre_split_scopes', [])}
     if pre_split and (retry_scopes is None or not pre_split <= {json_hash(s) for _, s in work}):
         raise ValueError('pre-split scopes must be explicitly requested recovery scopes')
+    raw_chunk_count = len(index['chunks'])
+    effective_roots = {}
+    effective_chars = 0
+    filtered_chunks = {}
+    policy = settings.get("filter_policy") or {}
     for ordinal, (chunk, scope) in enumerate(work):
-        title = chunk["breadcrumb_path"].split(" > ")[-1].strip()
-        policy = settings.get("filter_policy") or {}
+        headings = [normalize_heading_number(part) for part in chunk["breadcrumb_path"].split(" > ")]
+        chunk_id = chunk['chunk_id']
         reason = None
-        if title in {"目录", "目 录"}: reason = "table_of_contents"
-        elif title in {"习题", "练习题", "思考题"} and policy.get("exercise_sections", "defer") != "include": reason = "exercise_policy_deferred"
-        elif not text[scope["core_start"]:scope["core_end"]].strip(): reason = "empty_scope"
-        if settings.get("max_chunks") is not None and ordinal >= int(settings["max_chunks"]): reason = "not_requested_chunk_limit"
+        if settings.get("max_chunks") is not None and ordinal >= int(settings["max_chunks"]):
+            reason = "not_requested_chunk_limit"
+        elif any(re.fullmatch(r"目\s*录", title) for title in headings):
+            reason = "table_of_contents"
+        elif policy.get("exercise_sections", "defer") != "include" and any(EXERCISE_TITLE.fullmatch(title) for title in headings):
+            reason = "exercise_policy_deferred"
+        elif not text[scope["core_start"]:scope["core_end"]].strip():
+            reason = "empty_scope"
         if reason:
+            if reason != 'not_requested_chunk_limit':
+                filtered_chunks.setdefault(chunk_id, reason)
             nodes[(ordinal,)] = {"scope": scope, "entry": {"scope": scope, "status": reason},
                                  "complete": reason in {"empty_scope", "table_of_contents", "exercise_policy_deferred"}}
             continue
+        effective_roots[ordinal] = chunk_id
+        effective_chars += scope['core_end'] - scope['core_start']
         if json_hash(scope) in retained:
             response = retained[json_hash(scope)]
             nodes[(ordinal,)] = {'scope': scope, 'response': response, 'complete': True,
@@ -529,17 +545,67 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
         else:
             ready.append(((ordinal,), scope))
 
+    effective_ids = set(effective_roots.values())
+    filtered_by_reason = Counter(reason for key, reason in filtered_chunks.items() if key not in effective_ids)
+    filtered_chunk_count = sum(filtered_by_reason.values())
+    effective_chunk_count = len(effective_ids)
+    # A resume or recovery run may use a previously frozen splitter configuration.
+    splitter = re.search(r'_chunk(\d+)_overlap(\d+)$', index['splitter_version'])
+    accounting = {
+        'chunk_size': int(splitter[1]) if splitter else settings.get('chunk_size'),
+        'chunk_overlap': int(splitter[2]) if splitter else settings.get('chunk_overlap'),
+        'max_split_depth': split_depth,
+        'max_output_tokens': int(settings.get('max_tokens', DEFAULT_MAX_TOKENS)),
+        'raw_chunk_count': raw_chunk_count,
+        'filtered_chunk_count': filtered_chunk_count,
+        'filtered_by_reason': dict(filtered_by_reason),
+        'effective_chunk_count': effective_chunk_count,
+        'unselected_chunk_count': raw_chunk_count - filtered_chunk_count - effective_chunk_count,
+        'accounting_scope': ('retry_scopes' if retry_scopes is not None else
+                             'chunk_limit' if settings.get('max_chunks') is not None else 'full_document'),
+    }
+    pending = {}
+    callback = settings.get('on_progress')
+
+    def update_accounting():
+        active_roots = {p[0] for p, _ in ready} | {p[0] for p, _ in pending.values()}
+        active_effective = {effective_roots[root] for root in active_roots if root in effective_roots}
+        entries = [node['entry'] for node in nodes.values()]
+        executed = [entry for entry in entries if entry.get('attempts') or entry.get('cached')]
+        accounting.update(
+            completed_effective_chunks=effective_chunk_count - len(active_effective),
+            split_subscope_count=sum(len(path) > 1 for path in nodes),
+            executed_scope_count=len(executed) + len(retained_overlap_nodes),
+            model_calls=budget.used,
+        )
+        return active_roots, entries
+
+    def report_progress():
+        active_roots, entries = update_accounting()
+        failures = sum(entry['status'] in {'failed', 'malformed_candidates', 'not_requested_budget'} for entry in entries)
+        callback({
+            **accounting,
+            'processed_scopes': len(nodes), 'queued_scopes': len(ready) + len(pending),
+            'completed_chunks': total_work - len(active_roots), 'total_chunks': total_work,
+            'truncated_count': sum(entry['status'] == 'truncated' or any(
+                attempt.get('finish_reason') == 'length' for attempt in entry.get('attempts', [])) for entry in entries),
+            'failed_count': failures, 'failed_scopes': failures,
+            'retried_count': sum(max(0, len(entry.get('attempts', [])) - 1)
+                                 for entry in entries if not entry.get('cached')),
+            'candidate_count': sum(entry.get('valid_candidate_count', 0) for entry in entries),
+            'malformed_count': sum(entry.get('malformed_candidate_count', 0) for entry in entries),
+            'resumed_scopes': sum(entry.get('cached', False) for entry in entries),
+            'elapsed_seconds': time.monotonic() - started,
+        })
+
     def request(scope):
         return extract_source_scope(scope, index=index, ontology=ontology, llm_client=llm_client, model=model, settings=settings)
 
-    if settings.get('on_progress'):
-        settings['on_progress']({'processed_scopes': len(nodes), 'queued_scopes': len(ready),
-            'completed_chunks': len(nodes), 'total_chunks': total_work, 'failed_scopes': 0,
-            'resumed_scopes': len(retained), 'model_calls': 0, 'elapsed_seconds': time.monotonic()-started})
+    if callback:
+        report_progress()
 
     # Only the coordinator schedules children or mutates aggregate results.
     with ThreadPoolExecutor(max_workers=options["max_workers"], thread_name_prefix="kg-source") as pool:
-        pending = {}
         while ready or pending:
             while ready and len(pending) < options["max_workers"]:
                 path, scope = ready.popleft()
@@ -578,20 +644,8 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
                     left, right = bisect_source_scope(index, scope)
                     ready.appendleft((path+(1,), right))
                     ready.appendleft((path+(0,), left))
-                callback = settings.get("on_progress")
                 if callback:
-                    active_chunks = {p[0] for p, _ in ready} | {p[0] for p, _ in pending.values()}
-                    callback({"processed_scopes": len(nodes), "queued_scopes": len(ready)+len(pending),
-                              'truncated_count': sum(n['entry']['status'] == 'truncated' or any(a.get('finish_reason') == 'length' for a in n['entry'].get('attempts', [])) for n in nodes.values()),
-                              'failed_count': sum(n['entry']['status'] in {'failed', 'malformed_candidates', 'not_requested_budget'} for n in nodes.values()),
-                              'retried_count': sum(max(0, len(n['entry'].get('attempts', [])) - 1) for n in nodes.values() if not n['entry'].get('cached')),
-                              'candidate_count': sum(n['entry'].get('valid_candidate_count', 0) for n in nodes.values()),
-                              'malformed_count': sum(n['entry'].get('malformed_candidate_count', 0) for n in nodes.values()),
-                              'resumed_scopes': sum(n['entry'].get('cached', False) for n in nodes.values()),
-                              "completed_chunks": total_work-len(active_chunks),
-                              "total_chunks": total_work,
-                              "failed_scopes": sum(n["entry"]["status"] in {"failed", "malformed_candidates", "not_requested_budget"} for n in nodes.values()),
-                              "model_calls": budget.used, "elapsed_seconds": time.monotonic()-started})
+                    report_progress()
 
     # Deterministic depth-first merge keeps candidate identities independent of completion order.
     for path in sorted(nodes, reverse=True):
@@ -632,9 +686,18 @@ def extract_candidates(index, ontology, release_binding, *, llm_client, model, r
                              extraction_response_id=last_attempt.get("response_id"))
             candidates.append(candidate)
     outcomes = [node["complete"] for path, node in nodes.items() if len(path) == 1]
+    update_accounting()
+    density_audit = {
+        'document_char_count': len(text), 'effective_char_count': effective_chars,
+        'filtered_ratio': round(filtered_chunk_count / raw_chunk_count, 4) if raw_chunk_count else 0.0,
+        'candidate_count': len(candidates),
+        'triplets_per_effective_chunk': round(len(candidates) / effective_chunk_count, 2) if effective_chunk_count else 0.0,
+        'triplets_per_10k_effective_chars': round(len(candidates) * 10000 / effective_chars, 2) if effective_chars else 0.0,
+    }
     result = {"candidates": candidates, "requests": ledger, "malformed_or_context_outputs": rejected_outputs,
             "status": "completed_for_selected_policy" if all(outcomes) else "incomplete",
             "source_scope_count": total_work, "model_calls": budget.used,
+            "chunk_accounting": accounting, "density_audit": density_audit,
             "resumed_scopes": sum(entry.get("cached", False) for entry in ledger),
             "elapsed_seconds": time.monotonic()-started, "performance": options,
             "usage_tokens": settings["_request_gate"].usage_tokens,
@@ -701,7 +764,7 @@ def run_v4_extraction(args, bridge):
     else:
         chunks = split_markdown_text(snapshot["canonical_text"], document_id=snapshot["document_id"],
                                     chunk_size=int(extraction_config.get("chunk_size", DEFAULT_CHUNK_SIZE)),
-                                    chunk_overlap=int(extraction_config.get("chunk_overlap", 120)), snapshot=snapshot)
+                                    chunk_overlap=int(extraction_config.get("chunk_overlap", DEFAULT_CHUNK_OVERLAP)), snapshot=snapshot)
         index = build_document_index(chunks)
     release = bridge.ONTOLOGY_RELEASE
     run_id = "run_" + uuid4().hex

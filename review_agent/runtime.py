@@ -146,6 +146,15 @@ class AgentRuntime:
         supplied = dict(context or {})
         audit_id = supplied.get("audit_id") or "audit_" + uuid4().hex
         versions = versions_for(self.orchestrator.config)
+        if supplied.get('open_candidate_experiment'):
+            from .open_review import PLANNER_PROMPT
+            import hashlib
+            if self.orchestrator.guard_enabled or self.policy.allowed - {
+                    'run_validation','recover_validation','search_evidence','inspect_context','finish_review'}:
+                raise ValueError('open review requires evidence-only tools and disabled guard')
+            versions.update(planner_prompt_version='open_candidate_planner_v1',
+                planner_prompt_hash=hashlib.sha256(PLANNER_PROMPT.encode()).hexdigest(),
+                planner_contract_hash=sha256_json(self.policy.definitions()))
         saved = self.repository.get_agent_checkpoint(audit_id)
         if saved:
             self.state = AgentState(**saved["state"])
@@ -230,6 +239,11 @@ class AgentRuntime:
         ctx['reliability_partition']=feedback_partition(self.orchestrator.config)
         self.state = AgentState(candidate=candidate, context=ctx, audit_id=audit_id)
         from .issue_ledger import IssueLedger
+        if ctx.get('open_candidate_experiment'):
+            from .ontology_guard import disabled_check
+            # Satisfy the legacy prerequisite without executing a lookup.
+            self.state.guard = disabled_check()
+            self.state.ontology_checked = True
         IssueLedger(self.state).inherit(self.repository)
         prior=self.repository.previous_revision_audit(candidate_id,revision,audit_id)
         if prior: self.state.votes=prior.get('votes',[])
@@ -271,6 +285,16 @@ class AgentRuntime:
             self.state.bundle=initial
             self.state.stop_reason='required_evidence_exceeds_bound'
             ctx['evidence_selection_error']=initial['selection_error']
+        elif ctx.get('open_candidate_experiment'):
+            # The open baselines use this same verified selection. Re-selecting
+            # would change both the selection receipt and the proposal digest.
+            from copy import deepcopy
+            self.state.bundle=initial
+            self.state.archive=deepcopy(initial['items'])
+            self.state.searched_scopes=list(initial.get('searched_levels',[]))
+            self.initial_ids={item['evidence_id'] for item in initial['items']}
+            ctx['initial_evidence_ids']=sorted(self.initial_ids)
+            ctx['frozen_initial_evidence_hash']=initial['evidence_hash']
         else:self.tools.merge_evidence(initial)
         self.repository.update_audit_context(audit_id, ctx)
         self.checkpoint()
@@ -508,7 +532,11 @@ class AgentRuntime:
             state.executed_strategy='fixed_workflow'
             state.context.update(configured_strategy='fixed_workflow',executed_strategy='fixed_workflow',
                                  fixed_workflow_policy=VERSION)
-        planner = LLMPlanner(self.orchestrator.planner_client,
+        planner_options = {}
+        if state.context.get('open_candidate_experiment'):
+            from .open_review import PLANNER_PROMPT
+            planner_options['system_prompt'] = PLANNER_PROMPT
+        planner = LLMPlanner(self.orchestrator.planner_client, **planner_options,
             max_retries=int(budget.config['max_planner_contract_repairs']) if 'max_planner_contract_repairs' in budget.config else
                 1 if self.planner_config.get('failure_policy')=='bounded_minimum_v1' else int(budget.config.get("max_retries_per_request", 1)),
             max_output_tokens=int(self.planner_config.get("max_output_tokens", 1024)),
@@ -533,6 +561,9 @@ class AgentRuntime:
                 if fixed_workflow:
                     from .fixed_candidate_workflow import next_action
                     fixed=next_action(state)
+                elif (state.context.get('open_candidate_experiment') and not state.validations
+                      and state.bundle.get('items') and state.step_no == 1):
+                    fixed=self.deterministic_action()
                 elif self.planner_config.get('state_driven_steps'):
                     from .resolution_obligations import ready_action,resolution_obligations
                     from .validation_recovery import recovery_plan

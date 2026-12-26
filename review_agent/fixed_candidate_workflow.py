@@ -21,6 +21,8 @@ def next_action(state):
     if not state.ontology_checked:
         return action('inspect_ontology',relation_id=triple.get('relation_id'),
                       surface_relation=triple.get('surface_relation',''),issue='Check common frozen ontology')
+    if state.context.get('open_candidate_experiment') and state.bundle.get('items') and not state.current_validation():
+        return action('run_validation')
     if not state.validations and not state.context.get('dispute_baseline') and 'run_validation' not in blocked:
         return action('run_validation')
     unresolved=any(i.get('critical') and i.get('status','open')!='resolved' for i in state.issues)

@@ -376,11 +376,16 @@ class RevisionService:
         return result
 
     def apply(self, draft_id, draft_hash, *, trigger_source=None, parent_audit_id=None, parent_task_id=None,
-              auto_revision_count=None, skip_approval_check=False):
+              auto_revision_count=None, skip_approval_check=False, inline_recheck_job_id=None,
+              inline_batch_binding=None):
         from .repository import ConflictError
+        if inline_recheck_job_id and trigger_source != 'auto_revise':
+            raise ConflictError('inline recheck requires an automatic revision')
         if skip_approval_check and trigger_source!='auto_revise':
             raise ConflictError('direct application is restricted to a frozen automatic recheck task')
         with self.repository.transaction(immediate=True) as c:
+            if inline_batch_binding:
+                self.repository.assert_job_lease(c, **inline_batch_binding)
             row=c.execute('SELECT * FROM revision_drafts WHERE draft_id=?',(draft_id,)).fetchone()
             if row and row['status']=='applied' and row['draft_hash']==draft_hash:
                 receipt=json.loads(row['result_json']).get('application_result')
@@ -448,7 +453,7 @@ class RevisionService:
             if revision_expression(candidate)!=revision_expression(draft['after']):
                 raise ConflictError('applied expression differs from independently reviewed revision')
             c.execute('UPDATE revision_drafts SET status=\'applied\' WHERE draft_id=?',(draft_id,))
-            job_id=self.repository.enqueue_job_in_transaction(c,'audit',{'run_id':draft['before']['run_id'],
+            job_id=inline_recheck_job_id or self.repository.enqueue_job_in_transaction(c,'audit',{'run_id':draft['before']['run_id'],
                 'candidate_ids':[draft['candidate_id']],'revision_draft_id':draft_id,'force':False,
                 **({'auto_recheck':True,'mode':'active','target_revision':candidate['revision'],
                     'recheck_baseline_row_version':candidate['row_version'],
@@ -456,6 +461,8 @@ class RevisionService:
             receipt={'status':'revision_applied','draft_id':draft_id,'new_revision':candidate['revision'],
                 'reaudit_job_id':job_id,'parent_task_id':parent_task_id,'parent_audit_id':parent_audit_id,
                 'old_votes_reusable':False,'new_version_requires_independent_review':True}
+            if inline_recheck_job_id:
+                receipt.update(inline_requeued=True, recheck_baseline_row_version=candidate['row_version'])
             if skip_approval_check:receipt.update(application_policy='direct_auto_recheck_v1',admission_granted=False)
             result['application_result']=receipt
             c.execute('UPDATE revision_drafts SET result_json=? WHERE draft_id=?',(canonical_json(result),draft_id))

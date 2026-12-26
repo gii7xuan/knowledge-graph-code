@@ -22,6 +22,10 @@ export function auditProgressLabel(job) {
   const { phase } = job?.progress || {};
   if (job?.status === 'running' && phase === 'preparing') return '正在筛选待审核候选';
   if (job?.status === 'running' && phase === 'batch_screening') return '分段批量初审';
+  if (job?.status === 'running' && phase === 'auto_revision') return '正在自动修订候选';
+  if (job?.status === 'running' && phase === 'candidate_review' && job.progress.auto_revised_requeued) {
+    return '正在复审修订版本';
+  }
   return { queued: '排队中', pending: '排队中', running: '审核中', paused: '已暂停',
     completed: '已完成', failed: '任务失败', cancelled: '已取消' }[job?.status] || '空闲';
 }
@@ -31,7 +35,8 @@ export function duration(seconds) {
 }
 export function extractionMetrics(job, elapsed = 0) {
   const p = job.progress || {};
-  const done = Number(p.chunks_done ?? p.completed_chunks ?? 0), total = Number(p.chunks_total ?? p.total_chunks ?? 0);
+  const done = Number(p.completed_effective_chunks ?? p.chunks_done ?? p.completed_chunks ?? 0);
+  const total = Number(p.effective_chunk_count ?? p.chunks_total ?? p.total_chunks ?? 0);
   const rate = Number(p.chunks_per_min ?? (elapsed > 0 ? done * 60 / elapsed : 0));
   const avg = p.avg_triplets_per_chunk ?? (done > 0 && p.candidate_count != null ? p.candidate_count / done : null);
   return { ...p, done, total, percent: total ? percent(done, total) : Number(p.percent || 0), rate,

@@ -655,20 +655,19 @@ class ReviewService:
             effective_config["budget"] = {**(effective_config.get("budget") or {}),
                 "max_validation_rounds": (self.config.get("batch_review") or {}).get("fallback_validation_rounds", 1)}
         if payload.get('auto_recheck'):
+            from .auto_revision import recheck_config
             ids = payload.get('candidate_ids') or []
             candidate = self.repository.get_candidate(ids[0]) if len(ids) == 1 else {}
             if not candidate or candidate['revision'] != payload.get('target_revision'):
                 return {'status':'superseded','completed':0}
-            effective_config['planner'] = {**effective_config.get('planner',{}),'enabled':False,'strategy':'deterministic'}
-            effective_config.update(prefilter={'enabled':False},batch_review={'enabled':False})
-            if (candidate.get('revision_provenance') or {}).get('source_only'):
-                for key in ('ontology_guard', 'ontology_alignment', 'mapping_preflight',
-                            'ontology_extension', 'synonym_normalization'):
-                    effective_config[key] = {**(effective_config.get(key) or {}), 'enabled': False}
+            effective_config = recheck_config(effective_config, candidate)
 
         def publish_progress(progress):
             try:
                 self.repository.heartbeat_job(str(job_id), progress, **fence)
+            except ConflictError:
+                if not cancel_requested():
+                    raise
             except sqlite3.OperationalError as exc:
                 if not sqlite_busy(exc):
                     raise

@@ -2,6 +2,7 @@
 import json
 import time
 from contextlib import nullcontext
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 from .contracts import canonical_json, sha256_json
 
@@ -14,6 +15,12 @@ REVIEW_BUCKET = """CASE
     WHEN d.final_decision IN ('auto_accept','auto_revise','manual_review') THEN d.final_decision
     END"""
 REVIEW_BUCKETS = ('auto_accept', 'auto_revise', 'manual_review', 'human_confirm', 'human_accept', 'rejected')
+INLINE_REVISION_LEASE_SECONDS = 210
+
+
+def inline_lease_expiry():
+    return (datetime.now(timezone.utc) + timedelta(seconds=INLINE_REVISION_LEASE_SECONDS)).isoformat(
+        timespec='seconds').replace('+00:00', 'Z')
 
 
 def initialize_auto_review(c):
@@ -104,8 +111,56 @@ class AutoReviewRepository:
                 (baseline_row_version,audit_id,canonical_json(payload),time.time(),task_id))
             task=c.execute('SELECT * FROM auto_revision_tasks WHERE task_id=?',(task_id,)).fetchone()
         if task['status'] == 'auto_revision_pending' and task['parent_audit_id'] == audit_id:
-            self.enqueue_job_in_transaction(c, 'auto_revise', {'task_id': task_id, 'mode': 'active','parent_audit_id':audit_id})
+            job_id = self.enqueue_job_in_transaction(c, 'auto_revise',
+                {'task_id': task_id, 'mode': 'active', 'parent_audit_id': audit_id})
+            if owner := context.get('inline_revision_owner'):
+                c.execute("""UPDATE jobs SET status='running',lease_owner=?,lease_token=?,lease_expires_at=?
+                    WHERE job_id=? AND status='queued' AND cancel_requested=0""",
+                    (owner, uuid4().hex, inline_lease_expiry(), job_id))
         return task_id
+
+    def inline_revision_jobs(self, owner, batch_job_id=None):
+        """Return owned work and reclaim unfinished handoffs when a batch resumes."""
+        from .repository import utc_now
+        with self.transaction(immediate=True) as c:
+            if batch_job_id:
+                c.execute("""UPDATE jobs SET status='running',lease_owner=?,lease_token=?,lease_expires_at=?,updated_at=?
+                    WHERE job_type='auto_revise' AND status IN ('queued','paused') AND cancel_requested=0 AND EXISTS (
+                        SELECT 1 FROM auto_revision_tasks t JOIN audit_runs a ON a.audit_id=t.parent_audit_id
+                        WHERE t.task_id=json_extract(jobs.payload_json,'$.task_id')
+                        AND t.parent_audit_id=json_extract(jobs.payload_json,'$.parent_audit_id')
+                        AND t.status LIKE 'auto_revision_%'
+                        AND json_extract(a.context_json,'$.job_id')=?
+                        AND json_extract(a.context_json,'$.inline_revision_owner') IS NOT NULL)""",
+                    (owner, uuid4().hex, inline_lease_expiry(), utc_now(), batch_job_id))
+            return [dict(row) for row in c.execute("""SELECT j.job_id, j.lease_token, t.task_id,
+                t.candidate_id,t.parent_audit_id FROM jobs j JOIN auto_revision_tasks t
+                ON t.task_id=json_extract(j.payload_json,'$.task_id')
+                AND t.parent_audit_id=json_extract(j.payload_json,'$.parent_audit_id')
+                WHERE j.job_type='auto_revise' AND j.lease_owner=? AND j.status='running'
+                AND j.cancel_requested=0 AND j.lease_expires_at>? AND t.status LIKE 'auto_revision_%'
+                ORDER BY t.updated_epoch,t.task_id""", (owner, utc_now()))]
+
+    def inline_revision_baselines(self, connection, batch_job_id):
+        return {(row['candidate_id'], row['base_revision'], row['baseline_row_version'])
+                for row in connection.execute("""SELECT t.candidate_id,t.base_revision,t.baseline_row_version
+                    FROM auto_revision_tasks t JOIN audit_runs a ON a.audit_id=t.parent_audit_id
+                    WHERE t.status LIKE 'auto_revision_%' AND json_extract(a.context_json,'$.job_id')=?
+                    AND json_extract(a.context_json,'$.inline_revision_owner') IS NOT NULL""", (batch_job_id,))}
+
+    def renew_inline_revision_jobs(self, owner):
+        from .repository import utc_now
+        with self.transaction(immediate=True) as c:
+            c.execute("""UPDATE jobs SET lease_expires_at=? WHERE job_type='auto_revise'
+                AND status='running' AND lease_owner=? AND lease_expires_at>? AND cancel_requested=0""",
+                (inline_lease_expiry(), owner, utc_now()))
+
+    def release_inline_revision_jobs(self, owner, *, paused=False):
+        from .repository import utc_now
+        with self.transaction(immediate=True) as c:
+            c.execute("""UPDATE jobs SET status=?,lease_owner=NULL,lease_token=NULL,
+                lease_expires_at=NULL,updated_at=? WHERE job_type='auto_revise'
+                AND status='running' AND lease_owner=?""", ('paused' if paused else 'queued', utc_now(), owner))
 
     def auto_revision_task(self, task_id):
         from .repository import NotFoundError

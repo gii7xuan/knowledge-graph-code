@@ -2,6 +2,7 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 import time
+from unittest.mock import patch
 
 from review_agent.repository import ReviewRepository
 from tests.test_review_agent_v3 import candidate
@@ -17,6 +18,22 @@ def blocked_recheck_worker(sender, payload):
 
 def uninitialized_recheck_worker(sender, payload):
     time.sleep(20)
+
+
+def inline_review_worker(sender, payload):
+    repo = ReviewRepository(payload["database"])
+    repo.job_lease_binding = payload["job_binding"]
+    cid, revision = payload["candidate_id"], payload["revision"]
+    audit = repo.start_audit(cid, revision, {
+        "audit_id": payload["audit_id"], "mode": "active", "job_id": payload["job_id"],
+        "inline_revision_owner": payload["inline_revision_owner"],
+    })
+    decision = "auto_revise" if revision == 1 else "manual_review"
+    if revision > 1 and payload["config"]["planner"]["enabled"]:
+        raise AssertionError("inline recheck must use the deterministic planner")
+    result = {"decision": decision, "independent_review_completed": True}
+    committed = repo.commit_audit_if_current(cid, revision, audit, result)
+    sender.send({"status": "completed", "result": {**result, "committed": committed}})
 
 
 class AutoReviewLifecycleTests(unittest.TestCase):
@@ -62,6 +79,67 @@ class AutoReviewLifecycleTests(unittest.TestCase):
         self.assertEqual(task['baseline_row_version'],self.repo.get_candidate('cand_test')['row_version'])
         with self.repo.connect() as c:
             self.assertEqual(c.execute("SELECT COUNT(*) FROM jobs WHERE job_type='auto_revise'").fetchone()[0],1)
+
+    def test_batch_reserves_revision_and_rechecks_new_version_before_completion(self):
+        from review_agent.batch import run_review_batch
+
+        parent = self.repo.create_job("audit", {"run_id": "run_test"})
+        job_id = parent["job_id"]
+        lease = self.repo.claim_job("batch_owner", job_id=job_id)
+        binding = {"job_id": job_id, "owner": "batch_owner", "lease_token": lease["lease_token"]}
+        phases = []
+
+        def apply_stub(service, payload, *, inline_recheck_job_id, inline_batch_binding):
+            repo = service.repository
+            task = repo.auto_revision_task(payload["task_id"])
+            self.assertEqual(inline_recheck_job_id, job_id)
+            self.assertEqual(inline_batch_binding, binding)
+            self.assertIsNone(repo.claim_job("background", job_types=("auto_revise",)))
+            updated = repo.revise_candidate(task["candidate_id"], task["baseline_row_version"],
+                {"triple": {"tail": "corrected"}},
+                _auto_revision_metadata={"revision_source": "auto_revise", "auto_revision_count": 1})
+            repo.update_auto_revision_task(task["task_id"], "applied")
+            return {"status": "revision_applied", "inline_requeued": True, "new_revision": updated["revision"],
+                    "recheck_baseline_row_version": updated["row_version"]}
+
+        config = {"mode": "active", "planner": {"enabled": True, "strategy": "deterministic"},
+                  "routing": {"auto_routing_enabled": True, "auto_revise_enabled": True, "max_auto_revisions": 1}}
+        with patch("review_agent.auto_revision.execute_auto_revision", side_effect=apply_stub):
+            result = run_review_batch(self.repo, "run_test", config, candidate_ids=["cand_test"],
+                job_id=job_id, job_binding=binding, _worker_target=inline_review_worker,
+                on_progress=lambda progress: phases.append(progress["phase"]))
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual([r["revision"] for r in result["results"]], [1, 2])
+        self.assertEqual(result["auto_revised_requeued"], 1)
+        self.assertEqual(result["auto_revision_round"], 1)
+        self.assertEqual(self.repo.latest_decision("cand_test")["decision"], "manual_review")
+        self.assertEqual(phases[-1], "candidate_review")
+        self.assertIn("auto_revision", phases)
+        with self.repo.connect() as c:
+            jobs = c.execute("SELECT job_type,status FROM jobs ORDER BY job_type").fetchall()
+        self.assertEqual([tuple(job) for job in jobs], [("audit", "running"), ("auto_revise", "completed")])
+
+    def test_paused_batch_reclaims_its_frozen_revision_handoff_when_resumed(self):
+        from review_agent.auto_revision import recover_auto_reviews
+
+        parent = self.repo.create_job("audit", {"run_id": "run_test"})
+        job_id = parent["job_id"]
+        lease = self.repo.claim_job("batch_owner", job_id=job_id)
+        audit = self.repo.start_audit("cand_test", 1, {
+            "mode": "active", "job_id": job_id, "inline_revision_owner": "original_execution",
+        })
+        self.assertTrue(self.repo.commit_audit_if_current("cand_test", 1, audit, {"decision": "auto_revise"}))
+        task_job, = self.repo.inline_revision_jobs("original_execution", job_id)
+        self.repo.release_inline_revision_jobs("original_execution", paused=True)
+        self.repo.complete_job(job_id, {}, paused=True, owner="batch_owner", lease_token=lease["lease_token"])
+
+        self.assertIsNone(self.repo.claim_job("background", job_types=("auto_revise",)))
+        self.assertEqual(recover_auto_reviews(self.repo, stale_seconds=0)["repaired_jobs"], [])
+        self.repo.resume_job(job_id, "test resume")
+        self.repo.claim_job("batch_owner", job_id=job_id)
+        resumed_job, = self.repo.inline_revision_jobs("resumed_execution", job_id)
+        self.assertEqual(resumed_job["job_id"], task_job["job_id"])
+        self.assertNotEqual(resumed_job["lease_token"], task_job["lease_token"])
 
     def test_new_authoritative_audit_can_retry_failed_task_and_preserves_old_attempt(self):
         old=self.handoff()

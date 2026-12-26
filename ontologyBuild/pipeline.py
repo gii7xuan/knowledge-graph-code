@@ -675,7 +675,8 @@ def run_ontology_pipeline(
                                               for section, items in publication_candidates.items()}
                 manifest['stage_status']['auto_publish'] = 'linting'
                 formal_schema, lint_report = auto_lint_and_enrich_ontology(export_formal_schema(
-                    ontology, publication_candidates, source_chunks=chunks, allow_new_concepts=config.auto_accept_new))
+                    ontology, publication_candidates, source_chunks=chunks, allow_new_concepts=config.auto_accept_new,
+                    pruning_options=config.pruning_options()))
                 lint_report['run_id'] = run_id
                 lint_report['upstream_validation_summary'] = validation.get('quality_report', {})
                 formal_path = Path(config.project_root) / 'ontology' / 'ontology.json' if write_compatibility else run_dir / 'ontology.json'

@@ -250,13 +250,20 @@ class SourceCandidateV4Tests(unittest.TestCase):
             raw = raw_candidate() if "A relates B." in source["core_text"] else raw_candidate("C", "D", "C relates D.")
             return {"triplets": [raw], "coverage_status": "complete_for_supplied_scope"}
         client = FakeClient(respond)
+        progress = []
         result = extract_candidates(index, ONTOLOGY, {"ontology_version": "v1"}, llm_client=client, model="fixture", run_id="run",
-                                    settings={"min_scope_chars": 4, "max_split_depth": 1})
+                                    settings={"min_scope_chars": 4, "max_split_depth": 1, "on_progress": progress.append})
         self.assertEqual(result["model_calls"], 3)
         self.assertEqual(len(result["candidates"]), 2)
         self.assertTrue(result["requests"][0]["recovered_by_subscopes"])
         self.assertEqual(result["status"], "completed_for_selected_policy")
         self.assertTrue(all(attempt["request_hash"] for entry in result["requests"] for attempt in entry.get("attempts", [])))
+        expected = {'raw_chunk_count': 1, 'effective_chunk_count': 1, 'executed_scope_count': 3,
+                    'split_subscope_count': 2, 'completed_effective_chunks': 1}
+        for state in (progress[-1], result['chunk_accounting']):
+            self.assertEqual({key: state[key] for key in expected}, expected)
+        self.assertEqual(progress[0]['executed_scope_count'], 0)
+        self.assertEqual(result['density_audit']['triplets_per_effective_chunk'], 2.0)
 
     def test_failure_and_budget_exhaustion_do_not_become_successful_empty_output(self):
         client = FakeClient(lambda source, n: TimeoutError("fixture timeout"))
@@ -332,13 +339,20 @@ class SourceCandidateV4Tests(unittest.TestCase):
         with self.assertRaises(NotFoundError): repository.get_candidate(candidate["candidate_id"])
 
     def test_unrequested_scopes_and_explicit_exercise_policy_are_recorded(self):
-        index = self.index("# 习题\nA relates B.\n# 正文\nA relates B.\n")
+        index = self.index("# 1.1 习题\n## 选择题\nA relates B.\n# 正文\nA relates B.\n")
         client = FakeClient(lambda source, n: {"triplets": [], "coverage_status": "complete_for_supplied_scope"})
-        result = extract_candidates(index, ONTOLOGY, {}, llm_client=client, model="fixture", run_id="run", settings={"max_chunks": 1})
+        result = extract_candidates(index, ONTOLOGY, {}, llm_client=client, model="fixture", run_id="run", settings={"max_chunks": 2})
         self.assertEqual(result["status"], "incomplete")
         self.assertEqual(result["requests"][0]["status"], "exercise_policy_deferred")
-        self.assertEqual(result["requests"][1]["status"], "not_requested_chunk_limit")
+        self.assertEqual(result["requests"][1]["status"], "exercise_policy_deferred")
+        self.assertEqual(result["requests"][2]["status"], "not_requested_chunk_limit")
         self.assertEqual(result["model_calls"], 0)
+        counts = result['chunk_accounting']
+        self.assertEqual(counts['raw_chunk_count'], 3)
+        self.assertEqual(counts['filtered_by_reason'], {'exercise_policy_deferred': 2})
+        self.assertEqual(counts['unselected_chunk_count'], 1)
+        self.assertEqual(counts['effective_chunk_count'], 0)
+        self.assertEqual(counts['executed_scope_count'], 0)
 
     def test_v4_run_persists_full_source_and_candidates_in_isolated_database(self):
         from extract_triplets import extrct

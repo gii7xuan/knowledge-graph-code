@@ -73,6 +73,10 @@ const deferredCount = computed(() => progress.value.contract_upgrade_deferred?.l
         转单条复审 {{ screening.fallback }} 条，其中直接跳过批量筛查 {{ screening.low_risk_bypassed }} 条
         <template v-if="progress.dedup_reused">；复用代表项结论 {{ progress.dedup_reused }} 条</template>
       </p>
+      <p v-if="progress.auto_revised_requeued || progress.auto_revision_failed" class="muted">
+        已修订并进入复审 {{ progress.auto_revised_requeued || 0 }} 条
+        <template v-if="progress.auto_revision_failed">；修订失败并转人工复核 {{ progress.auto_revision_failed }} 条</template>
+      </p>
       <p v-if="screening?.tiers" class="muted">
         <span v-for="(stage, name) in screening.tiers" :key="name">
           {{ { tier1: '初审', tier2: '二审', tier3: '三审' }[name] }} {{ stage.model_calls }} 次

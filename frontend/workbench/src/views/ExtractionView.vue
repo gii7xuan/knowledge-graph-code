@@ -94,7 +94,12 @@ function stop() { return command('stop', {}); }
       <p v-if="job.failure?.message" class="alert error" role="alert">{{ job.failure.message }}<template v-if="job.failure.http_status">（HTTP {{ job.failure.http_status }}）</template></p>
       <p v-else-if="job.status === 'starting'" class="muted">正在加载本体并切分原文。</p>
       <p v-if="job.source === 'book_experiment'" class="muted">书籍实验<template v-if="job.updated_at"> · 最近同步 {{ new Date(job.updated_at).toLocaleTimeString() }}</template></p>
-      <div class="large-progress">{{ metrics.percent.toFixed(1) }}<span>%</span></div><progress :value="metrics.percent" max="100" /><p class="muted">已处理 {{ metrics.done }} / 总计 {{ metrics.total }} 分段</p>
+      <div class="large-progress">{{ metrics.percent.toFixed(1) }}<span>%</span></div><progress :value="metrics.percent" max="100" />
+      <p class="muted">
+        已处理 {{ metrics.done }} / {{ metrics.total }} {{ metrics.effective_chunk_count != null ? '有效分段' : '分段' }}
+        <span v-if="metrics.raw_chunk_count != null"> · 原始 {{ metrics.raw_chunk_count }} 段</span>
+        <span v-if="metrics.executed_scope_count != null"> · 执行单元 {{ metrics.executed_scope_count }}</span>
+      </p>
       <div class="metric-grid"><article><span>已跑时间</span><strong>{{ duration(elapsed) }}</strong></article><article><span>预计剩余时间 · ETA</span><strong>{{ duration(metrics.eta) }}</strong></article><article><span>抽取吞吐</span><strong>{{ metrics.rate.toFixed(1) }} <small>段/分钟</small></strong><small>均值 {{ metrics.avg_triplets_per_chunk ?? '—' }} 条/段</small></article><article><span>异常与截断</span><strong>{{ metrics.truncated_count ?? '—' }} <small>次截断</small></strong><small>失败 {{ metrics.failed_count ?? '—' }} · 重试 {{ metrics.retried_count ?? '—' }}</small></article></div>
       <div v-if="metrics.done > 0 && metrics.truncated_count / metrics.done > .2" class="alert warning">截断率超过 20%，建议调小分段大小或关闭思考模式。</div><div class="result-summary"><div><strong>{{ job.counts?.candidates ?? job.counts?.accepted ?? '—' }}</strong><span>{{ job.source === 'book_experiment' ? '已抽取候选三元组' : '已入库候选三元组' }}</span></div><div><strong>{{ job.counts?.rejected ?? '—' }}</strong><span>格式过滤</span></div></div><button v-if="job.review_monitor_source_id" class="primary" @click="emit('navigate', '/review-monitor?' + new URLSearchParams({ source_id: job.review_monitor_source_id }))">查看书籍实验审核 →</button><button v-else-if="job.run_id && job.review_available !== false && ['completed', 'incomplete'].includes(job.status)" class="primary" @click="emit('navigate', '/review?' + new URLSearchParams({ book: job.book_id || book, run_id: job.run_id }))">前往三元组审核 →</button>
     </section></div>

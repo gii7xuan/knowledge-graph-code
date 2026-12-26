@@ -25,22 +25,25 @@ except ImportError:
 
 
 SPLITTER_VERSION = "ontology_preprocess_v3"
-FILTER_VERSION = "ontology_chunk_filter_v2"
+FILTER_VERSION = "ontology_chunk_filter_v3"
 EXERCISE_TITLE = re.compile(
     r"(?:本章)?(?:习题|思考题|练习题|课后习题|复习题|自测题|实验题|上机题|编程题|思考与练习|复习思考题|exercises?|problems?)", re.I)
 REFERENCE_TITLE = re.compile(
     r"(?:本章)?(?:参考文献|参考书目|延伸阅读|推荐阅读|进一步阅读|索引|附录|致谢|references?|bibliography|further\s+reading|index|appendix)", re.I)
 CODE_TITLE = re.compile(r"代码清单|程序清单|示例代码|实现代码|完整代码|源码|伪代码|code\s+listing", re.I)
-DERIVATION_TITLE = re.compile(r"证明|推导|推证|例题|算例|计算示例|proof|derivation|worked\s+example", re.I)
 CODE_LINE = re.compile(
     r"^\s*(?:#include\b|import\s+|from\s+\S+\s+import\b|(?:def|class|void|int|char|struct|public|private|static|const|var|let|function)\s+"
     r"|return\b|(?:if|for|while|switch)\s*\(|//|/\*|\*/|[{};])")
 FENCE = re.compile(r"^ {0,3}(?P<fence>(?P<mark>[`~])(?P=mark){2,})[^\n]*\n.*?^ {0,3}(?P=fence)(?P=mark)*[ \t]*$", re.M | re.S)
-MATH = re.compile(
-    r"\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\$[^$\n]+\$|"
-    r"\\(?:frac|sum|int|prod|sqrt|lim|begin|end|alpha|beta|gamma|lambda|sigma|theta|leq|geq|neq|approx|times|cdot)\b")
-DERIVATION_MARKER = re.compile(r"证明|证[:：]|推证|推导如下|代入上式|整理得|联立|由此可得|故有|即得|证毕|Q\.E\.D\.", re.I)
+DISPLAY_MATH = re.compile(
+    r"^[ \t]*(?:\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|"
+    r"\\begin\{(?P<environment>equation\*?|align\*?|aligned|gather\*?|multline\*?)\}"
+    r"[\s\S]*?\\end\{(?P=environment)\})[ \t]*$", re.M)
+INLINE_MATH = re.compile(r"\$[^$\n]+\$|\\\([^\n]*?\\\)")
+MATH_COMMAND = re.compile(r"\\[A-Za-z]+")
+SYMBOL_OPERATOR = re.compile(r"[=<>+*/^_≤≥≈≠∑∏∫√×÷−]|\\[A-Za-z]+")
 DEFINITION = re.compile(r"定义为|称为|是指|指的是|定义[:：]|基本概念|基本原理|\bis defined as\b|\bis called\b|\brefers to\b", re.I)
+MATH_PROSE_CUE = re.compile(r"用于|属于")
 
 
 def now_iso() -> str:
@@ -89,13 +92,19 @@ def _body_filter_reason(content: str, headings: list[str]) -> str | None:
             and (fenced_size * 100 >= 55 * max(1, _compact_size(body))
                  or (len(lines) >= (1 if named_code else 6) and code_count * 100 >= 60 * len(lines)))):
         return "code_listing"
-    math_size = sum(_compact_size(match[0]) for match in MATH.finditer(unfenced))
-    prose = MATH.sub("", unfenced)
-    named_derivation = any(DERIVATION_TITLE.fullmatch(part) for part in headings)
-    if math_size and not DEFINITION.search(prose) and (
-            (named_derivation and math_size >= 40 and _prose_size(prose) < 180)
-            or (_prose_size(prose) <= 35 and (math_size * 100 >= 45 * max(1, _compact_size(unfenced))
-                                             or (math_size >= 40 and DERIVATION_MARKER.search(prose))))):
+    math_size = sum(_compact_size(match[0]) for match in DISPLAY_MATH.finditer(unfenced))
+    remaining = DISPLAY_MATH.sub("\n", unfenced)
+    prose = []
+    for line in remaining.splitlines():
+        stripped = line.strip()
+        if (SYMBOL_OPERATOR.search(stripped)
+                and not _prose_size(MATH_COMMAND.sub("", stripped))):
+            math_size += _compact_size(stripped)
+        else:
+            prose.append(INLINE_MATH.sub("", line))
+    prose = "\n".join([*headings, *prose])
+    if (math_size * 100 > 55 * _compact_size(unfenced)
+            and not DEFINITION.search(prose) and not MATH_PROSE_CUE.search(prose)):
         return "math_derivation"
     return None
 

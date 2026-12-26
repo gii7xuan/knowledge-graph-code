@@ -114,6 +114,31 @@ class DirectRevisionTests(unittest.TestCase):
         with self.assertRaises(ConflictError):service.apply(data['draft_id'],data['draft_hash'],**data['kwargs'])
         self.assertEqual(repo.get_candidate(draft['candidate_id'])['revision'],1)
 
+    def test_inline_apply_has_no_extra_audit_job_and_recovers_an_undispatched_recheck(self):
+        from review_agent.auto_revision import recover_auto_reviews
+
+        data = self.prepared()
+        repo = data["repo"]
+        batch = repo.create_job("audit", {"run_id": "inline"})
+        lease = repo.claim_job("batch", job_id=batch["job_id"])
+        binding = {"job_id": lease["job_id"], "owner": "batch", "lease_token": lease["lease_token"]}
+        receipt = RevisionService(repo).apply(data["draft_id"], data["draft_hash"], **data["kwargs"],
+            inline_recheck_job_id=lease["job_id"], inline_batch_binding=binding)
+        self.assertTrue(receipt["inline_requeued"])
+        task = repo.auto_revision_task(receipt["parent_task_id"])
+        self.assertEqual(task["recheck_task_id"], lease["job_id"])
+        self.assertEqual(task["applied_revision"], task["base_revision"] + 1)
+        self.assertEqual(recover_auto_reviews(repo, stale_seconds=0)["repaired_jobs"], [])
+        with repo.connect() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM jobs WHERE job_type='audit'").fetchone()[0], 1)
+        repo.complete_job(lease["job_id"], {}, failed=True, owner="batch", lease_token=lease["lease_token"])
+        recovered = recover_auto_reviews(repo, stale_seconds=0)["repaired_jobs"]
+        self.assertEqual(len(recovered), 1)
+        payload = repo.get_job(recovered[0])["payload"]
+        self.assertTrue(payload["auto_recheck"])
+        self.assertEqual(payload["target_revision"], task["applied_revision"])
+        self.assertEqual(recover_auto_reviews(repo, stale_seconds=0)["repaired_jobs"], [])
+
     def test_direct_application_requires_frozen_authorization_and_exact_draft_binding(self):
         data=self.prepared();repo=data['repo'];service=RevisionService(repo)
         task=repo.auto_revision_task(data['kwargs']['parent_task_id'])

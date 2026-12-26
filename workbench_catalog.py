@@ -15,6 +15,7 @@ from ontologyBuild.release_catalog import ReleaseCatalog
 from ontologyBuild.release_service import load_release
 from ontologyBuild.ontology_adapter import iter_classes
 from ontologyBuild.auto_publish import property_rows
+from extract_triplets.pipeline_v4 import DEFAULT_CHUNK_SIZE
 from review_agent.repository import NotFoundError, ConflictError
 from workbench_experiments import experiments, monitor_sources, valid_id
 
@@ -37,6 +38,15 @@ def elapsed(start, end=None):
         return max(0, (parse(end) if end else datetime.now(timezone.utc)).timestamp() - parse(start).timestamp())
     except (ValueError, TypeError):
         return 0
+
+
+def extraction_progress(progress, manifest=None):
+    accounting = (manifest or {}).get('chunk_accounting') or {}
+    progress = {**(progress or {}), **accounting}
+    done = progress.get('completed_effective_chunks', progress.get('chunks_done', progress.get('completed_chunks', 0)))
+    total = progress.get('effective_chunk_count', progress.get('chunks_total', progress.get('total_chunks', 0)))
+    return {**progress, 'chunks_done': done, 'chunks_total': total}
+
 
 def experiment_extractions(root):
     """Project isolated book experiments from their own durable extraction receipts."""
@@ -61,13 +71,17 @@ def experiment_extractions(root):
             continue
 
         raw_status = manifest.get('extraction_status') or receipt.get('status') or experiment.get('extraction_status')
-        progress = receipt.get('progress') or {}
+        progress = receipt.get('progress') or manifest.get('chunk_accounting') or {}
         original_run = experiment.get('extraction_original_run_id')
         if not progress and valid_id(original_run) and raw_status == 'completed_for_selected_policy':
             original = read_json(runs / (original_run + '.pending') / 'status.json')
             if original.get('run_id') == original_run and original.get('book_id') == book_id:
-                original_total = (original.get('progress') or {}).get('total_chunks')
-                progress = {'completed_chunks': original_total, 'total_chunks': original_total}
+                legacy_progress = original.get('progress') or {}
+                progress = {**legacy_progress, 'completed_chunks': legacy_progress.get('total_chunks', 0)}
+                if 'effective_chunk_count' in progress:
+                    progress['completed_effective_chunks'] = progress['effective_chunk_count']
+                    # A merged recovery has no single-run total for reused and retried scopes.
+                    progress.pop('executed_scope_count', None)
         if raw_status == 'completed_for_selected_policy':
             status = 'completed'
         elif raw_status in {'failed', 'interrupted_or_failed', 'persistence_failed'}:
@@ -84,13 +98,11 @@ def experiment_extractions(root):
             updated_at = datetime.fromtimestamp(stamp_file.stat().st_mtime, timezone.utc).isoformat()
         except OSError:
             continue
-        done = progress.get('chunks_done', progress.get('completed_chunks', 0))
-        total = progress.get('chunks_total', progress.get('total_chunks', 0))
         job = {'exists': True, 'running': status in {'running', 'starting'}, 'status': status,
                'can_stop': False, 'review_available': False, 'source': 'book_experiment',
                'book_id': book_id, 'run_id': run_id, 'updated_at': updated_at,
                'elapsed_sec': progress.get('elapsed_seconds', 0),
-               'progress': {**progress, 'chunks_done': done, 'chunks_total': total},
+               'progress': extraction_progress(progress, manifest),
                'counts': {'candidates': manifest.get('extraction_candidate_count', progress.get('candidate_count', 0)),
                           'rejected': (receipt.get('counts') or {}).get('rejected', progress.get('malformed_count', 0))},
                'failure': receipt.get('failure'), 'ontology_release_id': receipt.get('ontology_release_id') or manifest.get('ontology_release_id')}
@@ -302,18 +314,34 @@ class BookCatalog:
             ontology = self.ontology_summary(path)
             latest = matched[0] if matched else {}
             state = read_json(self.root / 'runs' / 'v3' / (latest.get('run_id', '') + '.pending') / 'status.json') if latest else {}
-            progress = state.get('progress', {})
+            progress = extraction_progress(state.get('progress'), latest)
             review = self.review_counts([r['run_id'] for r in matched])
-            extraction = {'status': latest.get('extraction_status', 'idle'), 'latest_run_id': latest.get('run_id'), 'chunks_done': progress.get('chunks_done', progress.get('completed_chunks', 0)), 'chunks_total': progress.get('chunks_total', progress.get('total_chunks', 0)), 'triplet_count': review['total']}
+            extraction = {'status': latest.get('extraction_status', 'idle'), 'latest_run_id': latest.get('run_id'),
+                          'triplet_count': review['total']}
             local = self.extraction_job if self.matches(self.extraction_job, path, meta) else {}
             experiment = experiments.get(self.book_id(path), {})
             job = latest_extraction_job(local, experiment)
             if job:
                 live = job.get('progress') or {}
+                if job['run_id'] != latest.get('run_id'):
+                    progress = extraction_progress(live)
+                else:
+                    progress = extraction_progress({**progress, **live})
                 extraction.update(status=job['status'], running=job['running'], latest_run_id=job['run_id'],
-                                  chunks_done=live.get('chunks_done', 0), chunks_total=live.get('chunks_total', 0),
                                   triplet_count=(job.get('counts') or {}).get('candidates', live.get('candidate_count', review['total'])))
-            books.append({'book_id': self.book_id(path), 'title': meta['title'], 'markdown_path': self.relative(path), 'char_count': meta['char_count'], 'estimated_chunks': math.ceil(meta['char_count'] / 600), 'updated_at': datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(), 'is_active_corpus': bool(active_path and path.resolve() == Path(active_path).resolve()), 'ontology': ontology, 'extraction': extraction, 'review': review})
+            extraction.update(chunks_done=progress['chunks_done'], chunks_total=progress['chunks_total'])
+            for field in ('raw_chunk_count', 'effective_chunk_count', 'executed_scope_count', 'accounting_scope'):
+                if progress.get(field) is not None:
+                    extraction[field] = progress[field]
+            raw_chunks = extraction.get('raw_chunk_count')
+            books.append({'book_id': self.book_id(path), 'title': meta['title'], 'markdown_path': self.relative(path),
+                          'char_count': meta['char_count'], 'estimated_chunks': math.ceil(meta['char_count'] / DEFAULT_CHUNK_SIZE),
+                          'estimated_chunk_size': DEFAULT_CHUNK_SIZE,
+                          'chunk_count_source': 'actual' if raw_chunks is not None else 'estimated',
+                          'raw_chunk_count': raw_chunks,
+                          'updated_at': datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+                          'is_active_corpus': bool(active_path and path.resolve() == Path(active_path).resolve()),
+                          'ontology': ontology, 'extraction': extraction, 'review': review})
         totals = self.review_counts([run['run_id'] for run in runs])
         return {'books': books, 'summary': {'total_books': len(books), 'published_ontologies': sum(b['ontology']['status'] == 'published' for b in books), 'total_triplets': totals['total'], 'manual_review_pending': totals['manual_review']}}
 

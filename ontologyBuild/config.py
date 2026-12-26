@@ -17,6 +17,15 @@ VALID_ENGINES = {"llm", "mock"}
 VALID_BASE_POLICIES = {"strict", "draft"}
 VALID_CORPUS_ROLES = {"build", "train", "validation", "test"}
 
+PRUNING_ENV = {
+    "min_class_support_chunks": "ONTOLOGY_MIN_CLASS_SUPPORT_CHUNKS",
+    "min_relation_support_chunks": "ONTOLOGY_MIN_RELATION_SUPPORT_CHUNKS",
+    "max_published_classes": "ONTOLOGY_MAX_CLASSES",
+    "max_published_relations": "ONTOLOGY_MAX_RELATIONS",
+    "exclude_instance_like": "ONTOLOGY_EXCLUDE_INSTANCE_LIKE",
+    "keep_concept_vocabulary": "ONTOLOGY_KEEP_VOCABULARY_POOL",
+}
+
 
 def _legacy_candidate_defaults() -> dict[str, str]:
     """Read legacy single-file extractor defaults without exposing credentials."""
@@ -70,6 +79,15 @@ class OntologyPipelineConfig:
     auto_publish_ontology: bool = True
     fail_fast_model_errors: bool = False
     tls_certificate_file: str = ''
+    min_class_support_chunks: int = 2
+    min_relation_support_chunks: int = 2
+    max_published_classes: int = 400
+    max_published_relations: int = 120
+    exclude_instance_like: bool = True
+    keep_concept_vocabulary: bool = True
+
+    def pruning_options(self) -> dict[str, Any]:
+        return {name: getattr(self, name) for name in PRUNING_ENV}
 
     @classmethod
     def from_env(cls, environ: Optional[dict[str, str]] = None, **overrides: Any) -> "OntologyPipelineConfig":
@@ -132,6 +150,10 @@ class OntologyPipelineConfig:
             "skip_human_ontology_review": boolean(env.get('ONTOLOGY_SKIP_HUMAN_REVIEW', 'true')),
             "auto_publish_ontology": boolean(env.get('ONTOLOGY_AUTO_PUBLISH', 'true')),
         }
+        for name, env_name in PRUNING_ENV.items():
+            default = getattr(cls, name)
+            values[name] = (boolean(env.get(env_name) or str(default))
+                            if isinstance(default, bool) else int_env(env_name, default))
         values.update(overrides)
         values['module_rules']=normalize_module_rules(values['module_rules'])
         config = cls(**values)
@@ -139,6 +161,15 @@ class OntologyPipelineConfig:
         return config
 
     def validate(self) -> None:
+        for name, value in self.pruning_options().items():
+            default = getattr(type(self), name)
+            if type(default) is bool:
+                if type(value) is not bool:
+                    raise ValueError(f"{PRUNING_ENV[name]} 必须是布尔值")
+            else:
+                minimum = int(name.startswith("min_"))
+                if type(value) is not int or value < minimum:
+                    raise ValueError(f"{PRUNING_ENV[name]} 必须是大于等于 {minimum} 的整数")
         if self.thinking_mode not in {'enabled', 'disabled', 'unset'}:
             raise ValueError('ONTOLOGY_THINKING_MODE must be enabled, disabled or unset')
         for name in ('skip_llm_ontology_review', 'skip_human_ontology_review', 'auto_publish_ontology', 'auto_accept_new', 'stream_responses', 'compact_output'):
@@ -254,6 +285,7 @@ def create_llm_client(config: OntologyPipelineConfig, *, environ: Optional[dict[
 def public_config(config: OntologyPipelineConfig) -> dict[str, Any]:
     """Return run configuration without credentials."""
     return {
+        **config.pruning_options(),
         "domain":config.domain,
         "ontology_name":config.ontology_name,
         "module_rules":[{'name':n,'keywords':list(k)} for n,k in normalize_module_rules(config.module_rules)],

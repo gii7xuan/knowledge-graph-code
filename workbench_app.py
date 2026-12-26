@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from email.parser import BytesParser
 from email.policy import default as email_policy
 from workbench_catalog import (BookCatalog, UploadTooLarge, UPLOAD_LIMIT, elapsed, text_metadata,
-                               experiment_extractions, latest_extraction_job)
+                               experiment_extractions, extraction_progress, latest_extraction_job)
 from workbench_experiments import book_experiment_tasks
 from workbench_import import ImportTooLarge
 
@@ -417,8 +417,8 @@ def triplet_status():
             'reason_code': 'EXTRACTION_PROCESS_FAILED',
             'message': '抽取进程已退出。请重试，或查看本次运行日志中的错误。',
         }
-    done = progress.get('chunks_done', progress.get('completed_chunks', 0))
-    total = progress.get('chunks_total', progress.get('total_chunks', 0))
+    progress = extraction_progress(progress)
+    done, total = progress['chunks_done'], progress['chunks_total']
     rate = done * 60 / seconds if seconds > 0 else 0
     progress = {**progress, 'chunks_done': done, 'chunks_total': total, 'percent': min(100, done * 100 / total) if total else 0, 'chunks_per_min': rate, 'avg_triplets_per_chunk': progress.get('candidate_count', 0) / done if done else 0, 'truncated_count': progress.get('truncated_count', 0), 'failed_count': progress.get('failed_count', progress.get('failed_scopes', 0)), 'retried_count': progress.get('retried_count', 0)}
     return {

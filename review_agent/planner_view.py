@@ -148,6 +148,10 @@ def planner_view(state,budget,tools):
         from .resolution_obligations import resolution_obligations
         if any(o['legal_next_tool'] and o['ready'] for o in resolution_obligations(state,budget,set(tools))):
             blocked['finish_review']='known funded recovery remains; select a listed target and legal action'
+    if state.context.get('open_candidate_experiment') and (
+            budget.usage['validation_rounds'] >= budget.config.get('max_validation_rounds', 2)):
+        for name in ('search_evidence', 'inspect_context', 'run_validation'):
+            blocked[name] = 'no validation rounds remaining for changed evidence'
     enabled={name:copy.deepcopy(schema) for name,schema in tools.items() if name not in blocked}
     from .extension_eligibility import extension_eligibility
     from .revision_patch import expression_diagnostics
@@ -257,6 +261,9 @@ def planner_view(state,budget,tools):
     if state.context.get('review_experience'):
         result['learned_review_experience']=copy.deepcopy(state.context['review_experience'])
     result['action_parameter_schemas']=copy.deepcopy(enabled)
+    if state.context.get('open_candidate_experiment'):
+        from .open_review import planner_projection
+        return planner_projection(state, result)
     result['ontology_lookup'].pop('full_reference_catalog',None)
     result['ontology_view']={'version':'dynamic_relevant_ontology_v1','returned_scope':'candidate_relevant_subgraph',
         'full_catalogue_in_decision_input':False,'retrieved_context_hash':lookup.get('retrieved_context_hash'),

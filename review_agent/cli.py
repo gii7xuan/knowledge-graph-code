@@ -181,18 +181,22 @@ def command_audit(args: Any) -> Dict[str, Any]:
         if state.get("phase") == "preparing" and state["status"] == "preparing":
             print(f'[review] preparing scanned={state["scanned"]}/{state["total"]}', flush=True)
             return
-        key = (state["status"], state["completed"], state["failed"], state["skipped"])
+        key = (state["status"], state.get("phase"), state["completed"], state["failed"], state["skipped"])
         if key != previous:
-            print(f'[review] status={state["status"]} completed={state["completed"]}/{state["selected"]} '
+            print(f'[review] status={state["status"]} phase={state.get("phase", "-")} '
+                  f'completed={state["completed"]}/{state["selected"]} '
                   f'skipped={state["skipped"]} failed={state["failed"]}', flush=True)
             previous = key
 
     print(f"[review] status_file={status_file}", flush=True)
     runner=None
-    if (config.get('ontology_extension') or {}).get('enabled') and not getattr(args,'no_consumer',False):
+    extensions_enabled = (config.get('ontology_extension') or {}).get('enabled')
+    auto_routing_enabled = (config.get('routing') or {}).get('auto_routing_enabled')
+    if (extensions_enabled or auto_routing_enabled) and not getattr(args, 'no_consumer', False):
         from .jobs import JobRunner
         service=ReviewService(repository,config=config)
-        runner=JobRunner(repository,service.execute_audit_job,max_workers=1)
+        kinds = ('audit', 'auto_revise', 'ontology_extension') if extensions_enabled else ('audit', 'auto_revise')
+        runner=JobRunner(repository,service.execute_audit_job,max_workers=1,job_types=kinds)
         service.job_runner=runner
         runner.start()
     try:

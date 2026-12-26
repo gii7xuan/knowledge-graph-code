@@ -1,10 +1,13 @@
 """Deterministic schema export and contract enrichment; no model calls."""
+from collections import Counter
 from copy import deepcopy
 import hashlib
 import json
 import math
 
 from .ontology_adapter import iter_classes, normalize_name
+from .ontology_normalizer import candidate_evidence_rows, evidence_chunk_ids, is_instance_like
+from schema.candidate_metadata import class_name_index, unique_class_id
 from review_agent.ontology_guard import validate_ontology
 
 VERSION = 'ontology_auto_lint_v3'
@@ -57,8 +60,113 @@ def property_rows(schema, kind):
                 yield item
 
 
-def export_project_schema(base, candidates, *, source_chunks=(), allow_new_concepts=True):
+def _support_order(row):
+    return (-row.get('support_chunk_count', 0), -row.get('support_count', 0), row['id'])
+
+
+def _prune_schema(schema, protected, base_endpoints, pruning, profile_semantics, repairs):
+    classes = schema['classes']
+    properties = ('object_properties', 'data_properties')
+    class_names = class_name_index(classes)
+
+    def resolve(ref):
+        return unique_class_id(classes, ref, name_index=class_names)
+
+    def endpoints(field):
+        return ('domain', 'range') if field == 'object_properties' else ('domain',)
+
+    class_limit = pruning['max_published_classes']
+    qualified = sorted(
+        (row for key, row in classes.items() if key not in protected['classes']
+         and row.get('support_chunk_count', 0) >= pruning['min_class_support_chunks']),
+        key=_support_order,
+    )
+    selected = qualified[:max(0, class_limit - len(protected['classes']))] if class_limit else qualified
+    kept = protected['classes'] | {row['id'] for row in selected}
+    kept.update(target for ref in base_endpoints if (target := resolve(ref)))
+
+    # Keep ancestors, including hierarchies stored as inverse subclass edges.
+    inverse_parents = {}
+    for key, row in classes.items():
+        for ref in values(row.get('subclasses')):
+            if child := resolve(ref):
+                inverse_parents.setdefault(child, []).append(key)
+    pending = list(kept)
+    while pending:
+        key = pending.pop()
+        row = classes[key]
+        parents = values(row.get('parents')) or values(row.get('parent'))
+        for ref in parents + inverse_parents.get(key, []):
+            if (parent := resolve(ref)) and parent not in kept:
+                kept.add(parent)
+                pending.append(parent)
+
+    reasons = {}
+    vocabulary = deepcopy(schema.get('concept_vocabulary') or {})
+    for key, row in classes.items():
+        if key in kept:
+            vocabulary.pop(key, None)
+            continue
+        reason = 'low_support' if row.get('support_chunk_count', 0) < pruning['min_class_support_chunks'] else 'cap'
+        if pruning['keep_concept_vocabulary']:
+            reason = 'demoted_to_vocabulary_' + reason
+            vocabulary[key] = {**row, 'demotion_reason': reason}
+        else:
+            reason = 'pruned_class_' + reason
+        reasons['classes', key] = reason
+    if vocabulary or 'concept_vocabulary' in schema or pruning['keep_concept_vocabulary']:
+        schema['concept_vocabulary'] = vocabulary
+
+    retained_relations = []
+    for field in properties:
+        for key, row in schema[field].items():
+            is_protected = key in protected[field]
+            if not is_protected and row.get('support_chunk_count', 0) < pruning['min_relation_support_chunks']:
+                reasons[field, key] = 'pruned_low_support_relation'
+                continue
+            removed_endpoint = False
+            default_semantics = 'all' if profile_semantics == 'required_all' else 'any'
+            for endpoint in endpoints(field):
+                refs = values(row.get(endpoint))
+                removed = [ref for ref in refs if (target := resolve(ref)) and target not in kept]
+                if not removed:
+                    continue
+                remaining = [ref for ref in refs if resolve(ref) in kept]
+                if not is_protected and (not remaining or row.get(endpoint + '_semantics', default_semantics) == 'all'):
+                    removed_endpoint = True
+                    break
+                row[endpoint] = remaining
+                repairs.append({'code': 'PRUNED_ENDPOINT_REFERENCES', 'id': key, 'field': endpoint,
+                                'removed': removed})
+            if removed_endpoint:
+                reasons[field, key] = 'pruned_relation_endpoint'
+                continue
+            for observation in values(row.get('observed_endpoint_pairs')):
+                for endpoint in endpoints(field):
+                    if endpoint in observation:
+                        observation[endpoint] = [ref for ref in observation[endpoint] if resolve(ref) in kept]
+            if 'observed_endpoint_pairs' in row:
+                row['observed_endpoint_pairs'] = [pair for pair in row['observed_endpoint_pairs']
+                                                  if pair.get('domain') and pair.get('range')]
+            if not is_protected:
+                retained_relations.append((field, key, row))
+
+    relation_limit = pruning['max_published_relations']
+    if relation_limit:
+        slots = max(0, relation_limit - sum(len(protected[field]) for field in properties))
+        retained_relations.sort(key=lambda item: (*_support_order(item[2]), item[0]))
+        for field, key, _ in retained_relations[slots:]:
+            reasons[field, key] = 'pruned_relation_cap'
+    for field, key in reasons:
+        del schema[field][key]
+    return reasons
+
+
+def export_project_schema(base, candidates, *, source_chunks=(), allow_new_concepts=True, pruning_options=None):
     """Materialize structurally validated candidates instead of a preview-only copy."""
+    from .config import OntologyPipelineConfig
+
+    pruning = {**OntologyPipelineConfig().pruning_options(), **(pruning_options or {})}
     schema = deepcopy(base)
     schema['classes'] = {}
     export_repairs = []
@@ -92,12 +200,19 @@ def export_project_schema(base, candidates, *, source_chunks=(), allow_new_conce
         for field in ('object_properties', 'data_properties', 'datatype_properties'):
             row.pop(field, None)
     schema.pop('datatype_properties', None)
+    protected = {field: set(schema[field]) for field in ('classes', 'object_properties', 'data_properties')}
+    base_endpoints = [
+        ref for field, endpoints in (('object_properties', ('domain', 'range')), ('data_properties', ('domain',)))
+        for row in schema[field].values() for endpoint in endpoints for ref in values(row.get(endpoint))
+    ]
     exported, skipped = [], []
     source_texts = {chunk['chunk_id']: chunk.get('content', '') for chunk in source_chunks}
-    from schema.candidate_metadata import unique_class_id
     profile_semantics = (base.get('application_profile') or {}).get('constraint_semantics', 'allowed_any')
 
-    def eligibility(item):
+    def eligibility(item, section):
+        if pruning['exclude_instance_like'] and (item.get('status') == 'instance_like'
+                or (section == 'candidate_classes' and is_instance_like(item.get('name') or item.get('normalized_name')))):
+            return False, 'instance_like_excluded'
         # Dependency-pending references are resolved jointly in the final schema.
         if item.get('validation_status') == 'passed':
             for field in ('format_passed', 'evidence_passed', 'business_passed'):
@@ -135,13 +250,16 @@ def export_project_schema(base, candidates, *, source_chunks=(), allow_new_conce
         return (explicit if explicit in collection else matches[0] if len(matches) == 1 else
                 str(item.get('id') or kind + '_' + hashlib.sha256(label.encode('utf-8')).hexdigest()[:20])), label
 
-    for section, collection, kind in (
-        ('candidate_classes', schema['classes'], 'class'),
-        ('candidate_object_properties', schema['object_properties'], 'object_property'),
-        ('candidate_datatype_properties', schema['data_properties'], 'data_property'),
-        ('candidate_constraints', schema['object_properties'], 'object_property')):
+    for section, collection_field, kind in (
+        ('candidate_classes', 'classes', 'class'),
+        ('candidate_object_properties', 'object_properties', 'object_property'),
+        ('candidate_datatype_properties', 'data_properties', 'data_property'),
+        ('candidate_constraints', 'object_properties', 'object_property')):
+        collection = schema[collection_field]
+        if section == 'candidate_object_properties':
+            class_names = class_name_index(schema['classes'])
         for item in candidates.get(section, []):
-            eligible, reason = eligibility(item)
+            eligible, reason = eligibility(item, section)
             if not eligible:
                 skipped.append({'candidate_id': item.get('candidate_id'), 'validation_status': item.get('validation_status'),
                                 'section': section, 'reason': reason, 'validation_issues': deepcopy(item.get('validation_issues') or [])})
@@ -154,7 +272,12 @@ def export_project_schema(base, candidates, *, source_chunks=(), allow_new_conce
             row = collection.setdefault(key, {'id': key, 'label': label})
             row.setdefault('aliases', [])
             row['aliases'] = sorted(set(values(row['aliases']) + values(item.get('aliases'))))
-            row['support_count'] = row.get('support_count', 0) + len(item.get('evidence') or [])
+            observations = list(candidate_evidence_rows(item))
+            chunk_ids = {str(chunk) for chunk in values(row.get('support_chunk_ids')) if chunk}
+            chunk_ids.update(evidence_chunk_ids(observations))
+            row['support_chunk_ids'] = sorted(chunk_ids)
+            row['support_chunk_count'] = len(chunk_ids)
+            row['support_count'] = row.get('support_count', 0) + sum(len(obs.get('evidence') or []) for obs in observations)
             if item.get('definition_candidate') and not has_definition(row):
                 row['definition'] = item['definition_candidate']
             if kind == 'class':
@@ -166,13 +289,13 @@ def export_project_schema(base, candidates, *, source_chunks=(), allow_new_conce
                     incoming = values(item.get(field + '_candidate'))
                     if not incoming:
                         continue
-                    resolved = [unique_class_id(schema['classes'], ref) for ref in incoming]
+                    resolved = [unique_class_id(schema['classes'], ref, name_index=class_names) for ref in incoming]
                     legal = sorted({ref for ref in resolved if ref})
                     if any(ref is None for ref in resolved):
                         export_repairs.append({'code': 'UNRESOLVED_ENDPOINT_OBSERVATION', 'id': key,
                             'field': field, 'candidate_id': item.get('candidate_id'), 'references': incoming})
                     previous = values(row.get(field))
-                    canonical = [unique_class_id(schema['classes'], ref) or ref for ref in previous]
+                    canonical = [unique_class_id(schema['classes'], ref, name_index=class_names) or ref for ref in previous]
                     semantics = row.get(field + '_semantics', 'all' if profile_semantics == 'required_all' else 'any')
                     if semantics == 'all' and previous and set(legal) - set(canonical):
                         export_repairs.append({'code': 'INTERSECTION_CONSTRAINT_PRESERVED', 'id': key,
@@ -201,16 +324,41 @@ def export_project_schema(base, candidates, *, source_chunks=(), allow_new_conce
                     row.setdefault('observed_endpoint_pairs', []).append(observation)
                 if kind == 'data_property' and item.get('range_datatype') and not row.get('datatype'):
                     row['datatype'] = item['range_datatype']
-            exported.append({'candidate_id': item.get('candidate_id'), 'schema_id': key, 'eligibility_basis': reason})
+            exported.append((collection_field, section, {'candidate_id': item.get('candidate_id'), 'schema_id': key,
+                                                         'eligibility_basis': reason}))
     for section in ('ontology_mapping', 'uncertain_candidates'):
         for item in candidates.get(section, []):
             skipped.append({'candidate_id': item.get('candidate_id'), 'validation_status': item.get('validation_status'),
                             'section': section, 'reason': 'not_a_formal_schema_element'})
-    schema.setdefault('normalization', {}).update(candidate_policy='deterministic_auto_publish', exported_candidates=exported,
+    raw_class_count = len(schema['classes'])
+    raw_relation_count = len(schema['object_properties']) + len(schema['data_properties'])
+    reasons = _prune_schema(schema, protected, base_endpoints, pruning, profile_semantics, export_repairs)
+    if raw_class_count and not schema['classes']:
+        root = 'Thing'
+        while root in (schema.get('concept_vocabulary') or {}):
+            root += '_root'
+        schema['classes'][root] = {'id': root, 'label': 'Thing', 'parents': [], 'definition': '通用对象根类。',
+                                   'definition_source': 'deterministic_contract_fallback'}
+        export_repairs.append({'code': 'ROOT_CLASS_ADDED', 'id': root})
+    published = []
+    for field, section, item in exported:
+        if reason := reasons.get((field, item['schema_id'])):
+            skipped.append({**item, 'section': section, 'reason': reason})
+        else:
+            published.append(item)
+    schema.setdefault('normalization', {}).update(candidate_policy='deterministic_auto_publish', exported_candidates=published,
                                                  excluded_candidates=skipped, export_repairs=export_repairs)
-    from collections import Counter
-    schema['normalization']['export_stats'] = {'exported_count': len(exported), 'excluded_count': len(skipped),
-        'excluded_by_reason': dict(Counter(item['reason'] for item in skipped)), 'allow_new_concepts': allow_new_concepts}
+    schema['normalization']['export_stats'] = {
+        'exported_count': len(published), 'excluded_count': len(skipped),
+        'excluded_by_reason': dict(Counter(item['reason'] for item in skipped)), 'allow_new_concepts': allow_new_concepts,
+        'raw_class_count': raw_class_count, 'published_class_count': len(schema['classes']),
+        'protected_class_count': len(protected['classes']),
+        'vocabulary_concept_count': len(schema.get('concept_vocabulary') or {}),
+        'raw_relation_count': raw_relation_count,
+        'published_relation_count': len(schema['object_properties']) + len(schema['data_properties']),
+        'protected_relation_count': len(protected['object_properties']) + len(protected['data_properties']),
+        'pruning_config': pruning,
+    }
     return schema
 
 
@@ -412,7 +560,6 @@ def auto_lint_and_enrich_ontology(ontology, *, root_fallback_warning_ratio=0.5):
     if not isinstance(result['application_profile'], dict):
         raise ValueError('illegal ontology application profile')
     validation = validate_ontology(result)
-    from collections import Counter
     relations = {**objects, **data}
     fallbacks = [repair for repair in repairs if repair.get('code') == 'ENDPOINT_CONSTRAINT_FALLBACK']
     root_fallbacks = [repair for repair in fallbacks if repair.get('fallback_kind') == 'root']
@@ -422,9 +569,13 @@ def auto_lint_and_enrich_ontology(ontology, *, root_fallback_warning_ratio=0.5):
     root_ratio = len(root_relation_ids) / relation_count if relation_count else 0.0
     template_count = sum(row.get('definition_source') == 'deterministic_contract_fallback'
                          for row in [*classes.values(), *relations.values()])
-    export_stats = deepcopy((result.get('normalization') or {}).get('export_stats') or {})
+    counts = {'published_class_count': len(classes), 'published_relation_count': relation_count,
+              'vocabulary_concept_count': len(result.get('concept_vocabulary') or {})}
+    export_stats = (result.get('normalization') or {}).get('export_stats') or {}
+    if export_stats:
+        export_stats.update(counts)
     report.update(repair_counts_by_code=dict(Counter(repair['code'] for repair in repairs)), candidate_export_stats=export_stats,
-        quality_metrics={'relation_count': relation_count, 'endpoint_constraint_count': constraint_count,
+        quality_metrics={**counts, 'relation_count': relation_count, 'endpoint_constraint_count': constraint_count,
             'endpoint_fallback_count': len(fallbacks), 'root_fallback_count': len(root_fallbacks),
             'root_fallback_relation_count': len(root_relation_ids), 'root_fallback_relation_ids': root_relation_ids,
             'root_fallback_relation_ratio': root_ratio,

@@ -1308,6 +1308,9 @@ def write_v3_run(candidates, document_index, ontology, *, run_id=None, extractio
         manifest.update(candidate_contract_version="extraction_candidate_v4", extraction_status=extraction_report["status"],
                         extraction_report_path=str(report_path), extraction_prompt_hash=prompt_hash,
                         extraction_candidate_count=len(candidates), extraction_model_calls=extraction_report["model_calls"])
+        for field in ('chunk_accounting', 'density_audit'):
+            if field in extraction_report:
+                manifest[field] = extraction_report[field]
     v4_run = extraction_report is not None or any(item.get("contract_version") == "extraction_candidate_v4" for item in candidates)
     if v4_run:
         manifest["candidate_contract_version"] = "extraction_candidate_v4"

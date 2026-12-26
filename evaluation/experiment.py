@@ -6,17 +6,13 @@ import hashlib
 import json
 from pathlib import Path
 import re
-import shutil
 import time
-from uuid import uuid4
-from ontologyBuild.release_catalog import ReleaseCatalog
-from ontologyBuild.release_service import load_release
 from document.hierarchy_index import persist_document_index
 from document.index_integrity import validate_document_index
 from review_agent.contracts import sha256_json
-from review_agent.memory_scope import scope_from_split,scope_allows,scope_hash
+from review_agent.memory_scope import scope_from_split,scope_hash
 from review_agent.repository import ReviewRepository
-from review_agent.ontology_guard import OntologyGuard,load_snapshot
+from review_agent.ontology_guard import disabled_check
 from review_agent.orchestrator import ReviewOrchestrator
 from review_agent.batch import versions_for
 from .manifest import freeze_manifest,validate_manifest,key
@@ -35,9 +31,7 @@ def save(path,value):
 def default_services(config):
     from review_agent.cli import _configured_validators
     from review_agent.model_settings import create_planner_client
-    from ontology_review.service import effective_config
-    return {'validators':_configured_validators(config),'planner':create_planner_client(config),
-        'ontology_planner':create_planner_client(effective_config(config))}
+    return {'validators':_configured_validators(config),'planner':create_planner_client(config)}
 
 
 def configure(config,group,scope,limits):
@@ -47,83 +41,101 @@ def configure(config,group,scope,limits):
         if mode not in {'legacy','equal','static','dynamic'}:raise ValueError('unknown experiment weighting mode')
         result['vote_weighting']={'mode':'legacy'} if mode=='legacy' else {**(result.get('vote_weighting') or {}),'mode':mode}
         if mode=='legacy':result.setdefault('consensus',{})['weighted_quorum_enabled']=False
+    if group['method'] in {'single','majority'}:
+        result['vote_weighting']={'mode':'legacy'}
+        result.setdefault('consensus',{})['weighted_quorum_enabled']=False
+        if group['method']=='single':
+            result['consensus'].update(committee_size=1,required_votes=1,minimum_distinct_families=1)
     from review_agent.vote_weighting import configured_policy
     configured_policy(result)
     result.update(mode='shadow',case_budget={k:limits[k] for k in ('llm_calls','tokens','tool_calls','extension_requests','rebinds')})
     result.setdefault('memory',{}).update(scope=scope)
-    result.setdefault('routing',{}).update(auto_accept_enabled=False,semantic_auto_reject_enabled=False)
+    result['validator_contract_version']='validator_response_v8'
+    result['review_evidence_selection']='review_evidence_selection_v1'
+    for name in ('ontology_guard','ontology_alignment','mapping_preflight','ontology_extension',
+                 'ontology_evolution','constraint_repair','agent_resolution','dispute_review'):
+        result.setdefault(name,{})['enabled']=False
+    result['ontology_extension']['auto_publish_enabled']=False
+    result.setdefault('synonym_normalization',{}).update(allow_open_relations=True,use_book_ontology_aliases=False)
+    result['memory'].update(enabled=False,experience={'enabled':False})
+    result.setdefault('routing',{}).update(auto_routing_enabled=True,auto_accept_enabled=True,
+        semantic_auto_reject_enabled=True,auto_revise_enabled=False,direct_apply_auto_revision=False)
     result.setdefault('neo4j',{})['auto_import_enabled']=False
     planner=result.setdefault('planner',{})
-    planner.update(enabled=group['method']=='agent',strategy='llm_react' if group['method']=='agent' else 'deterministic')
-    planner.pop('fixed_workflow_policy',None)
-    if group.get('workflow_policy'):
-        if group['method']!='fixed_workflow' or group['workflow_policy']!='fixed_candidate_workflow_v1':
-            raise ValueError('unknown fixed workflow policy')
-        planner.update(enabled=True,strategy='llm_react',fixed_workflow_policy=group['workflow_policy'])
+    agent=group['method']=='agent'
+    planner.update(enabled=agent,strategy='llm_react' if agent else 'deterministic',
+        compact_view=False,state_driven_steps=False,durable_requests=True)
+    for option in ('fixed_workflow_policy','delivery_version','fixed_candidate_limits'):
+        planner.pop(option,None)
+    if group.get('workflow_policy') and (group['method']!='fixed_workflow' or group['workflow_policy']!='fixed_candidate_workflow_v1'):
+        raise ValueError('unknown fixed workflow policy')
+    if group['method']=='fixed_workflow':
+        planner['fixed_workflow_policy']='fixed_candidate_workflow_v1'
+    if group.get('planner_voter_id'):
+        slots=[v for v in result.get('validators',[]) if v['id']==group['planner_voter_id']]
+        if not agent or len(slots)!=1:
+            raise ValueError('planner_voter_id requires one configured voter in the agent group')
+        # Resolve the complete connection as one unit, without mixing API keys.
+        for name in ('model','family','model_identity','connection_config','connection_model_id',
+                     'model_env','family_env','api_key_env','base_url_env','verify_ssl','thinking_mode','stream_responses'):
+            planner.pop(name,None)
+            if name in slots[0]: planner[name]=slots[0][name]
     if group.get('single_voter_id'):
         result['experiment_single_voter_id']=group['single_voter_id']
-    from review_agent.planner_contracts import TOOL_SCHEMAS
-    allowed=set(planner.get('allowed_tools') or TOOL_SCHEMAS)
-    ablations=group.get('ablations',[])
-    if 'no_targeted_retrieval' in ablations: allowed-={'search_evidence','inspect_context'}
-    dynamic=group.get('ontology_mode','fixed')=='dynamic' and 'no_extension' not in ablations
-    if not dynamic: allowed-={'request_ontology_extension','get_ontology_extension_status'}
+    allowed={'run_validation','recover_validation','finish_review'}
+    if 'no_targeted_retrieval' not in group.get('ablations',[]):
+        allowed.update({'search_evidence','inspect_context'})
     planner['allowed_tools']=sorted(allowed)
     result.setdefault('budget',{}).update(max_llm_calls_per_candidate=limits['llm_calls'],max_total_tokens=limits['tokens'],
         max_tool_calls=limits['tool_calls'],total_timeout_seconds=limits['seconds'])
-    extension=result.setdefault('ontology_extension',{})
-    extension.update(enabled=dynamic,auto_publish_enabled=False)
-    extension.setdefault('budget',{}).update(max_llm_calls_per_candidate=limits['llm_calls'],max_total_tokens=limits['tokens'],
-        max_tool_calls=limits['tool_calls'],total_timeout_seconds=limits['seconds'])
+    # Initial ballot plus up to two source supplements and fresh ballots.
+    result['budget']['max_validation_rounds']=3
     return result
 
 
-def seed_catalog(base,root):
-    destination=root/base.manifest['release_id'];destination.mkdir(parents=True)
-    for name in [*base.manifest['artifacts'],'release_manifest.json']: shutil.copyfile(base.path/name,destination/name)
-    catalog=ReleaseCatalog(root);connection=catalog.connect()
-    try:
-        with connection:
-            event={**base.binding(),'event_type':'isolated_experiment_baseline','base_release_id':None}
-            connection.execute('INSERT INTO ontology_release_events(release_id,base_release_id,event_json) VALUES(?,NULL,?)',(base.manifest['release_id'],json.dumps(event)))
-            connection.execute('INSERT INTO ontology_release_head VALUES(1,?,1)',(base.manifest['release_id'],))
-    finally: connection.close()
-    return catalog
+def review_copy(original):
+    # Repository.add_candidate rebinds metadata when given a release path.
+    # Keep the frozen original intact. The legacy SQLite column is NOT NULL.
+    row=deepcopy(original)
+    for field in ('ontology_release_path','ontology_path','ontology_release_root'):
+        row.pop(field,None)
+    if not row.get('ontology_version'):
+        row['ontology_version']='not_applicable'
+    return row
 
 
-def baseline(repository,candidate,document,release,config,voters,method):
+def baseline(repository,candidate,document,config,voters,method):
     if method=='all_keep':
         return {'predicted_decision':'accept','baseline':'all_original_candidates_kept',
                 'evidence_anchors':candidate.get('evidence_items',[]),'model_calls':0}
-    from evidence.hierarchical_retriever import retrieve_initial
-    from evidence.verification import verify_evidence_bundle
+    from review_agent.evidence_selection import initial
     from review_agent.validators import judge_independently,model_request_count
     from review_agent.case_budget import CaseBudget
-    from review_agent.memory import ReviewMemory
-    from review_agent.memory_scope import resolve_scope
     budget=CaseBudget(config['budget'],repository,[repository.ensure_case(candidate['candidate_id'],config['case_budget'])],task_type='triple_review',task_id=candidate['candidate_id'])
-    if not budget.consume_tool() or not budget.consume_tool(): raise RuntimeError('baseline tool budget exhausted')
-    guard=OntologyGuard(load_snapshot(release.snapshot_path)).check(candidate)
-    bundle=verify_evidence_bundle(retrieve_initial(candidate,document),document,candidate)
+    if not budget.consume_tool(): raise RuntimeError('baseline tool budget exhausted')
+    bundle=initial(candidate,document)
+    if not bundle.get('items') or bundle.get('selection_error'):
+        return {'predicted_decision':'defer','stop_reason':'no_verified_evidence','model_calls':0}
     if method=='rules':
         triple=candidate['triple']; surface=triple.get('surface_relation') or triple.get('relation_label') or ''
         terms=[triple['head'],surface,triple['tail'],*[str(v) for k,v in triple['qualifiers'].items() if k not in {'polarity','modality','quantifier'} and v]]
         positive=triple['qualifiers'].get('polarity')=='positive' and triple['qualifiers'].get('modality')=='asserted'
         supported=positive and all(terms) and any(all(term in ev['quote'] for term in terms) for ev in bundle['items'])
-        return {'predicted_decision':'accept' if guard['status']=='pass' and supported else 'defer','baseline':'literal_cooccurrence_with_guard',
+        return {'predicted_decision':'accept' if supported else 'defer','baseline':'literal_cooccurrence',
             'source_support':'rule_supported' if supported else 'unknown','evidence_anchors':bundle['items']}
     if not voters: raise ValueError('baseline model services are not configured')
     if method=='single':
         selected=config.get('experiment_single_voter_id')
         voters=[v for v in voters if v['id']==selected] if selected else voters[:1]
         if len(voters)!=1:raise ValueError('single-model baseline needs one configured frozen voter')
-    owner=ReviewOrchestrator(repository,OntologyGuard(load_snapshot(release.snapshot_path)),voters,config=config)
-    scope=resolve_scope(config);memory=ReviewMemory(repository).lookup(scope=scope,exclude_candidate_id=candidate['candidate_id'],domain=candidate.get('domain'))
+    from review_agent.memory_scope import resolve_scope
+    owner=ReviewOrchestrator(repository,None,voters,config=config)
+    scope=resolve_scope(config)
     context={**versions_for(config),'mode':'shadow','memory_scope':scope,'memory_scope_hash':scope_hash(scope),
-        'memory_snapshot_id':memory['snapshot_id'],'memory_bundle_hash':sha256_json(memory),'review_memory':memory,
+        'admission_policy':owner.admission_policy(),'memory_snapshot_id':0,'memory_bundle_hash':sha256_json({}),'review_memory':{},
         'configured_strategy':method,'executed_strategy':method}
     audit_id=repository.start_audit(candidate['candidate_id'],candidate['revision'],context)
-    proposal=owner._proposal(audit_id,candidate,guard,bundle,1,context)
+    proposal=owner._proposal(audit_id,candidate,disabled_check(),bundle,1,context)
     retry=min(int(config['budget'].get('max_retries_per_request',0)),max(0,budget.remaining_calls()//len(voters)-1))
     reserved=len(voters)*(1+retry)
     if not budget.reserve_calls(reserved): raise RuntimeError('cannot reserve baseline reviewers within shared budget')
@@ -137,19 +149,21 @@ def baseline(repository,candidate,document,release,config,voters,method):
     from review_agent.repository import utc_now
     with repository.transaction(immediate=True) as connection:
         connection.execute("UPDATE audit_runs SET status='completed',completed_at=? WHERE audit_id=?",(utc_now(),audit_id))
-    prediction='accept' if result['verdict']=='valid' and guard['status']=='pass' else 'reject' if result['verdict']=='invalid' else 'defer'
+    prediction='accept' if result['verdict']=='valid' else 'reject' if result['verdict']=='invalid' else 'defer'
     incomplete=result['verdict'] not in {'valid','invalid'} and any(v.get('response_status')!='ok' for v in votes)
     return {'audit_id':audit_id,'predicted_decision':prediction,'baseline_result':result,'evidence_anchors':bundle['items'],
             'status':'failed' if incomplete else 'completed',
             'stop_reason':'baseline_technical_incomplete' if incomplete else None}
 
 
-def run_experiment(spec,candidates,documents,base_release,output,config,*,services_factory=None,memory_cases=None,manifest=None,development_candidates=None):
+def run_experiment(spec,candidates,documents,base_release=None,output=None,config=None,*,services_factory=None,memory_cases=None,manifest=None,development_candidates=None,preflight=False,resume_b1=None):
     """No truth labels are accepted by this execution API. Evaluation is separate."""
     from review_agent.configuration import normalize_config
-    config=normalize_config(config)
-    if set(spec)-{'split','groups','limits','study_limits','prices','experiment_id','evaluation_partition'}: raise ValueError('unknown experiment spec fields; labels are evaluated separately')
-    scope=scope_from_split(spec['split'])
+    if memory_cases: raise ValueError('fixed candidate review does not use training labels')
+    config=normalize_config(config or {})
+    if set(spec)-{'split','groups','limits','study_limits','prices','experiment_id','evaluation_partition','tencent_fallback_id'}: raise ValueError('unknown experiment spec fields; labels are evaluated separately')
+    scope_from_split(spec['split'])
+    scope={'mode':'disabled'}
     groups=spec.get('groups') or []
     if not groups or len({g['id'] for g in groups})!=len(groups): raise ValueError('unique experimental groups required')
     limits={'llm_calls':48,'tokens':120000,'tool_calls':48,'extension_requests':1,'rebinds':2,'seconds':240,**spec.get('limits',{})}
@@ -163,33 +177,31 @@ def run_experiment(spec,candidates,documents,base_release,output,config,*,servic
             raise ValueError('study limits require positive integer llm_calls, known_tokens and seconds')
     study=StudyBudget(study_limits) if study_limits is not None else None
     for group in groups:
-        if set(group)-{'id','method','ontology_mode','ablations','weighting_mode','single_voter_id','workflow_policy'}: raise ValueError('unknown experiment group field')
+        if set(group)-{'id','method','ontology_mode','ablations','weighting_mode','single_voter_id','workflow_policy','planner_voter_id'}: raise ValueError('unknown experiment group field')
         if 'single_voter_id' in group and (group['method']!='single' or not isinstance(group['single_voter_id'],str) or not group['single_voter_id']):
             raise ValueError('single_voter_id applies only to a single-model baseline')
         if 'weighting_mode' in group and group['method'] not in {'agent','fixed_workflow'}:raise ValueError('weighting controls apply to agent/fixed_workflow groups')
         if (not re.fullmatch('[a-z][a-z0-9_-]{0,63}',group['id']) or group.get('method') not in METHODS
-                or set(group.get('ablations',[]))-ABLATIONS or group.get('ontology_mode','fixed') not in {'fixed','dynamic'}): raise ValueError('invalid experimental group')
-        if group.get('ontology_mode')=='dynamic' and group['method']!='agent': raise ValueError('dynamic extensions require the full agent')
+                or set(group.get('ablations',[]))-ABLATIONS or group.get('ontology_mode','fixed') not in {'fixed','open'}): raise ValueError('invalid experimental group')
         if group.get('ablations') and group['method']!='agent': raise ValueError('ablations apply to the full agent')
-    if any(set(c)&{'label','labels','gold','truth','revision_truth','annotation'} for c in candidates): raise ValueError('experiment candidates must be label-blind')
+    if any(set(c)&{'label','labels','gold','truth','revision_truth','annotation','direct_admission','gold_action','error_codes'} for c in candidates): raise ValueError('experiment candidates must be label-blind')
     partition=spec.get('evaluation_partition','test')
     if partition not in {'test','calibration','train','development'}: raise ValueError('unknown evaluation partition')
     permitted=set(spec['split'].get(partition+'_document_ids',[]))
     if any(c.get('document_id') not in permitted for c in candidates): raise ValueError('candidate outside the declared evaluation partition')
     from .split_integrity import verify_split
-    training=[case['candidate'] for case in memory_cases or [] if case.get('candidate') and scope_allows(scope,case['candidate'])]
     role={'test':'independent_test','train':'training','calibration':'calibration','development':'development'}[partition]
     assigned={};all_rows=[]
-    for rows,assigned_role in ((training,'training'),(development_candidates or [],'development'),(candidates,role)):
+    for rows,assigned_role in ((development_candidates or [],'development'),(candidates,role)):
         for c in rows:
             identity=(c['candidate_id'],c['revision'])
             if identity in assigned and assigned[identity]!=assigned_role: raise ValueError('candidate revision crosses experiment partitions')
             assigned[identity]=assigned_role;all_rows.append(c)
     split_check=verify_split(all_rows,assigned)
-    base=load_release(base_release)
     for candidate in candidates:
         if candidate.get('contract_version')!='extraction_candidate_v4': raise ValueError('controlled experiments require v4 source candidates')
-        if any(candidate.get(k)!=v for k,v in base.binding().items() if k in {'ontology_release_id','ontology_version','profile_hash'}): raise ValueError('initial candidate release differs from the common baseline')
+    if len({c['candidate_id'] for c in candidates})!=len(candidates):
+        raise ValueError('one frozen revision per candidate is required')
     manifest=manifest or freeze_manifest(candidates,run_id=spec.get('experiment_id','controlled_experiment'))
     validate_manifest(manifest)
     if {key(c):sha256_json(c) for c in candidates}!={key(c):c['candidate_content_hash'] for c in manifest['candidates']}: raise ValueError('candidate pool differs from frozen manifest')
@@ -200,45 +212,95 @@ def run_experiment(spec,candidates,documents,base_release,output,config,*,servic
         if len(found)!=1: raise ValueError('missing or ambiguous frozen source index')
         return found[0]
     for candidate in candidates: document_for(candidate)
-    output=Path(output).resolve();output.mkdir(parents=True,exist_ok=False)
+    # Check the complete roster before the first paid request, including FULL.
+    ready={}
+    for group in groups:
+        effective=configure(config,group,scope,limits)
+        if group['method'] in {'all_keep','rules'}: continue
+        versions=versions_for(effective)
+        raw=(services_factory or default_services)(effective)
+        ids=[v['id'] for v in raw.get('validators',[])]
+        if not ids or len(set(ids))!=len(ids) or (group['method']!='single' and len(ids)!=3):
+            raise ValueError('configure three distinct experiment validators for committee review')
+        if group.get('single_voter_id') and group['single_voter_id'] not in ids:
+            raise ValueError('selected baseline validator unavailable')
+        if group['method']=='agent' and raw.get('planner') is None:
+            raise ValueError('FULL requires KG_PLANNER_* settings or explicit planner_voter_id')
+        ready[group['id']]={'prompt':versions['prompt_version'],'validators':ids,
+            'planner':getattr(raw.get('planner'),'model_id',None)}
+    if preflight:
+        return {'candidate_count':len(candidates),'document_count':len(indexes),'groups':ready,
+                'population_hash':manifest['manifest_hash'],'model_calls':0,'ontology_guard_enabled':False}
+    output=Path(output).resolve()
+    if resume_b1:
+        previous=Path(resume_b1).resolve()
+        old=json.loads((previous/'experiment_manifest.json').read_text(encoding='utf8'))
+        if old['population_hash']!=manifest['manifest_hash'] or old['spec']!=spec or old['config_hash']!=sha256_json(config) or study:
+            raise ValueError('incompatible B1 checkpoint')
+    output.mkdir(parents=True,exist_ok=False)
     save(output/'population_manifest.json',manifest)
     root=Path(__file__).resolve().parents[1]
-    paths=[p for directory in ('evaluation','review_agent','ontology_review','schema','document','evidence','ontologyBuild','prompts') for p in (root/directory).rglob('*')
+    paths=[p for directory in ('evaluation','review_agent','schema','document','evidence','prompts') for p in (root/directory).rglob('*')
         if p.is_file() and p.suffix in {'.py','.txt','.md'} and '__pycache__' not in p.parts]
     save(output/'experiment_manifest.json',{'version':'controlled_review_experiment_v1','spec':spec,'population_hash':manifest['manifest_hash'],
         'evaluation_partition':partition,'split_integrity':split_check,'development_reference_checked':development_candidates is not None,
-        'base_release_id':base.manifest['release_id'],'memory_scope':scope,'config_hash':sha256_json(config),
+        'resolved_services':ready,'base_release_id':None,'review_policy':'open_relations_v1','memory_scope':scope,'config_hash':sha256_json(config),
         'source_sha256':{p.relative_to(root).as_posix():hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(paths)},
         'model_pool':[{k:s.get(k) for k in ('id','model','family','model_identity')} for s in config.get('validators',[])],
         'production_graph_connected':False,'actual_admission_enabled':False,
         'test_text_policy':'unlabeled test text may be read; no held-out truth is provided to models'})
     summaries=[];reference_pool=None
+    fallback_id=spec.get('tencent_fallback_id')
+    switched=False
+    def switch_provider(group,folder,cid,record):
+        nonlocal switched,reference_pool
+        slot=next(v for v in config['validators'] if v['id']=='judge_c')
+        from review_agent.model_settings import validator_settings
+        from urllib.parse import urlsplit
+        replacement={'id':'judge_c','model':'deepseek-flash','family':'deepseek',
+            'connection_config':'config/workbench_models.json','connection_model_id':fallback_id}
+        target=validator_settings(replacement)
+        if urlsplit(target['base_url']).hostname!='api.deepseek.com' or not target['api_key']:
+            raise ValueError('DeepSeek fallback connection unavailable')
+        save(output/'provider_switch.json',{'after_candidate':cid,'group':group['id'],
+            'request_id':record['request_id'],'reason':record.get('error_type'),'http_status':record.get('http_status'),
+            'from':'tencent_auto','to':target['model'],'effective':'next candidate, including planner'})
+        slot.clear()
+        slot.update(replacement)
+        switched=True
+        reference_pool=None
+        updated=configure(config,group,scope,limits)
+        updated['database_path']=str(folder/'review.sqlite3')
+        return updated
     for group in groups:
         folder=output/group['id'];folder.mkdir();started=time.monotonic()
-        catalog=seed_catalog(base,folder/'releases');repository=ReviewRepository(folder/'review.sqlite3');repository.initialize()
-        effective=configure(config,group,scope,limits);effective['ontology_release_root']=str(folder/'releases')
-        seeded=0
-        with repository.transaction(immediate=True) as connection:
-            for case in memory_cases or []:
-                if not scope_allows(scope,case.get('candidate') or {}): continue
-                if case.get('label_source')!='human_confirmed': raise ValueError('training memory must have explicit human provenance')
-                from review_agent.labels import validate_labels
-                validate_labels(case.get('labels') or {});seeded+=1
-                triple=(case['candidate'].get('triple') or {})
-                connection.execute('INSERT INTO memory_cases(case_id,source_event_id,memory_version,relation_id,domain,issue_type,case_json,created_at) VALUES(?,?,?,?,?,?,?,?)',
-                    ('training_'+str(seeded),'training_event_'+str(seeded),seeded,triple.get('relation_id'),case['candidate'].get('domain'),case.get('reason_code'),json.dumps(case),str(seeded)))
+        restoring=resume_b1 and group['id']=='b1' and group['method']=='single'
+        if restoring:
+            import sqlite3,shutil
+            from contextlib import closing
+            prior=previous/'b1'
+            with closing(sqlite3.connect((prior/'review.sqlite3').as_uri()+'?mode=ro',uri=True)) as src, closing(sqlite3.connect(folder/'review.sqlite3')) as dst:
+                src.backup(dst)
+            for name in ('progress.jsonl','request_journal.jsonl'):
+                shutil.copyfile(prior/name,folder/name)
+        repository=ReviewRepository(folder/'review.sqlite3');repository.initialize()
+        effective=configure(config,group,scope,limits)
+        effective['database_path']=str(folder/'review.sqlite3')
+        save(folder/'review_policy.json',{'ontology_guard_enabled':False,'semantic_revision_enabled':False,
+            'allowed_tools':effective['planner']['allowed_tools'],'config_hash':sha256_json(effective)})
         runs={}
         for candidate in candidates:
+            if restoring: break
             document=document_for(candidate)
             if candidate['run_id'] in runs and runs[candidate['run_id']]!=document['index_content_hash']: raise ValueError('one run cannot bind multiple documents')
             if candidate['run_id'] not in runs:
                 path=persist_document_index(document,folder/('source_'+str(len(runs))+'.json'))
                 repository.create_run({'run_id':candidate['run_id'],'mode':'shadow','document_path':str(path),'source_index_hash':document['index_content_hash'],
-                    'ontology_path':str(catalog.current().snapshot_path),'ontology_hash':base.manifest['ontology_version'],'candidate_contract_version':'extraction_candidate_v4'})
+                    'candidate_contract_version':'extraction_candidate_v4'})
                 runs[candidate['run_id']]=document['index_content_hash']
-            repository.add_candidate(deepcopy(candidate))
+            repository.add_candidate(review_copy(candidate))
         meter=RequestMeter(folder/'request_journal.jsonl',limits,study=study)
-        def services(case_ids,ontology=False):
+        def services(case_ids):
             nonlocal reference_pool
             raw=(services_factory or default_services)(effective)
             pool=[{'id':v['id'],'model_id':v.get('model_id') or v['client'].model_id,
@@ -246,85 +308,87 @@ def run_experiment(spec,candidates,documents,base_release,output,config,*,servic
                 'identity':v.get('model_identity') or v.get('model_id') or v['client'].model_id} for v in raw.get('validators',[])]
             if reference_pool is None: reference_pool=pool
             elif pool!=reference_pool: raise ValueError('model pool changed between controlled groups/tasks')
-            prefix='ontology' if ontology else 'triple'
-            return {'validators':[{**v,'client':meter.wrap(v['client'],prefix+'_validator',case_ids)} for v in raw.get('validators',[])],
-                'planner':meter.wrap(raw.get('ontology_planner' if ontology else 'planner'),prefix+'_planner',case_ids)}
+            if group['method']=='agent' and raw.get('planner') is None:
+                raise ValueError('FULL requires a configured planner')
+            return {'validators':[{**v,'client':meter.wrap(v['client'],'triple_validator',case_ids)} for v in raw.get('validators',[])],
+                'planner':meter.wrap(raw.get('planner'),'triple_planner',case_ids)}
         errors={};results={};extensions=[]
+        if restoring:
+            for line in (folder/'request_journal.jsonl').read_text(encoding='utf8').splitlines():
+                req=json.loads(line)
+                meter.records[req['request_id']]=req
+            for i,line in enumerate((folder/'progress.jsonl').read_text(encoding='utf8').splitlines(),1):
+                row=json.loads(line)
+                cid=row['candidate_id']
+                if row['index']!=i or cid!=candidates[i-1]['candidate_id']:
+                    raise ValueError('B1 candidate order changed')
+                result={'predicted_decision':row['decision'],'status':'completed'}
+                if row['error']:
+                    errors[cid]=row['error']
+                elif row['calls']:
+                    audit_record=repository.get_audit(cid)
+                    result['audit_id']=audit_record['audit_id']
+                    if not any(v['response_status']=='ok' for v in audit_record['votes']):
+                        result.update(status='failed',stop_reason='baseline_technical_incomplete')
+                else:
+                    result['stop_reason']='no_verified_evidence'
+                results[cid]=result
+            if any(set(req['case_ids'])-results.keys() for req in meter.records.values()):
+                raise ValueError('unreconciled B1 request beyond checkpoint')
+            save(folder/'resume.json',{'previous':str(previous),'restored':len(results)})
         def audit(cid):
             candidate=repository.get_revision(cid);document=document_for(candidate)
-            release=load_release(folder/'releases'/candidate['ontology_release_id'])
-            svc=services([cid])
+            svc=services([cid]) if group['method'] not in {'all_keep','rules'} else {'validators':[]}
             if group['method'] in {'all_keep','rules','single','majority'}:
-                result=baseline(repository,candidate,document,release,effective,svc['validators'],group['method'])
+                result=baseline(repository,candidate,document,effective,svc['validators'],group['method'])
             else:
-                context={'request_cache_namespace':'experiment:'+group['id'],'experimental_policy':{a:True for a in group.get('ablations',[])}}
-                result=ReviewOrchestrator(repository,OntologyGuard(load_snapshot(release.snapshot_path)),svc['validators'],config=effective,planner_client=svc['planner']).audit_candidate(cid,candidate['revision'],document,context=context)
+                from review_agent.runtime import AgentRuntime
+                owner=ReviewOrchestrator(repository,None,svc['validators'],config=effective,planner_client=svc['planner'])
+                context={'request_cache_namespace':'experiment:'+group['id'],'experimental_policy':{a:True for a in group.get('ablations',[])},
+                    'admission_policy':owner.admission_policy(),'open_candidate_experiment':True}
+                # The production open orchestrator defaults to deterministic review.
+                # Both controlled arms need the same tool runtime and different action policies.
+                result=AgentRuntime(owner).run(cid,candidate['revision'],document,context=context)
             results[cid]=result
             errors.pop(cid,None)
-        for candidate in candidates:
+        unavailable=Counter()
+        for index,candidate in enumerate(candidates,1):
+            if restoring and candidate['candidate_id'] in results: continue
+            before=len(meter.records)
             try: audit(candidate['candidate_id'])
-            except Exception as exc: errors[candidate['candidate_id']]=type(exc).__name__+': '+str(exc)
+            except Exception as exc:
+                from review_agent.review_observability import redact
+                errors[candidate['candidate_id']]=type(exc).__name__+': '+redact(str(exc))
             finally:
                 # A returned timeout may leave its transport thread running.
                 # Fence other candidates and groups before dispatching again.
                 if study:meter.snapshot()
-        if effective['ontology_extension']['enabled']:
-            from ontology_review.runtime import OntologyReviewRuntime
-            from ontology_review.publisher import OntologyPublisher
-            publisher_config=deepcopy(effective);publisher_config['mode']='active';publisher_config['ontology_extension']['auto_publish_enabled']=True
-            publisher=OntologyPublisher(repository,folder/'releases',publisher_config)
-            for _ in range(limits['rebinds']+1):
-                tasks=[t for t in repository.extensions(limit=1_000_000) if t['status'] in {'proposed','needs_rebase'}]
-                if not tasks: break
-                published=False
-                for task in tasks:
-                    task=repository.extension_status(task['extension_id']);record={'extension_id':task['extension_id'],'delta_revision':task['delta_revision'],'recommendation':'unknown'}
-                    case_ids=[s['candidate_id'] for s in task['subscriptions'] if s['status']=='active']
-                    try:
-                        if task['base_release_id']!=catalog.current().manifest['release_id']:
-                            task=publisher.rebase(task['extension_id'],task['row_version'],catalog.current().manifest['release_id'])
-                        svc=services(case_ids,ontology=True)
-                        result=OntologyReviewRuntime(repository,folder/'releases',svc['validators'],svc['planner'],effective).run(task['extension_id'])
-                        audited=repository.ontology_audit(result['audit_id']);proposal=next((p for p in audited['proposals'] if p['proposal_digest']==result.get('selected_proposal_digest')),None)
-                        record.update(delta_revision=task['delta_revision'],recommendation=result['recommendation'],audit_id=result['audit_id'],proposal_digest=result.get('selected_proposal_digest'))
-                        if proposal:
-                            record['modeling_signature']=sha256_json([proposal['base_release_id'],[{k:o[k] for k in ('kind','target','changes')} for o in proposal['operations']]])
-                            record['affected_candidate_ids']=[c['candidate_id'] for c in proposal['check_records']['impact']['affected_candidates']]
-                        if result['recommendation']=='approve' and proposal and proposal['risk_category']=='additive':
-                            preview=publisher.preview(task['extension_id'])
-                            if not preview['requires_difference_confirmation']:
-                                publication=publisher.publish(task['extension_id'],{'expected_row_version':preview['expected_row_version'],
-                                    'proposal_digest':preview['proposal_digest'],'expected_base_release_id':preview['base_release_id'],
-                                    'approved_by':'isolated_experiment_additive_policy','reason':'Fixed committee approved within isolated experiment.'},automatic=True)
-                                record['published_release_id']=publication['ontology_release_id'];published=True
-                    except Exception as exc: record['error']=type(exc).__name__+': '+str(exc)
-                    extensions.append(record)
-                if not published: break
-                for candidate in candidates:
-                    current=repository.get_candidate(candidate['candidate_id'])
-                    if current.get('workflow_state')=='reaudit_required':
-                        try: audit(candidate['candidate_id'])
-                        except Exception as exc: errors[candidate['candidate_id']]=type(exc).__name__+': '+str(exc)
-        # The experiment executes synchronously, so acknowledge only jobs backed
-        # by an actual saved audit. Unexecuted/human-held work stays explicit.
-        with repository.connect() as connection:
-            queued=connection.execute("SELECT job_id,job_type,payload_json FROM jobs WHERE status='queued'").fetchall()
-        for job in queued:
-            payload=json.loads(job['payload_json']);audits=[]
-            if job['job_type']=='ontology_extension':
-                record=next((r for r in reversed(extensions) if r['extension_id']==payload.get('extension_id') and r.get('audit_id')),None)
-                if record: audits=[repository.ontology_audit(record['audit_id'])]
-            else:
-                for cid in payload.get('candidate_ids',[]):
-                    result=results.get(cid,{})
-                    if result.get('audit_id') and result.get('revision')==repository.get_candidate(cid)['revision']:
-                        audits.append(repository.get_audit(cid,result['audit_id']))
-            if audits:
-                owner='isolated_experiment:'+group['id']
-                claimed=repository.claim_job(owner,job_id=job['job_id'])
-                if claimed is None: continue
-                repository.complete_job(job['job_id'],{'execution':'synchronous_isolated_experiment','audit_ids':[a['audit_id'] for a in audits]},
-                    failed=any(a['status']!='completed' for a in audits),owner=owner,lease_token=claimed['lease_token'])
+            cid=candidate['candidate_id']
+            with (folder/'progress.jsonl').open('a',encoding='utf8') as log:
+                log.write(json.dumps({'index':index,'candidate_id':cid,'error':errors.get(cid),
+                    'decision':results.get(cid,{}).get('predicted_decision') or results.get(cid,{}).get('decision'),
+                    'calls':len(meter.records)-before,'fallback':switched})+'\n')
+            with meter.lock:
+                recent=list(meter.records.values())[before:]
+            for family in {r['model_family'] for r in recent}:
+                if family=='tencent_auto' and fallback_id and not switched:
+                    continue
+                requests_for_model=[r for r in recent if r['model_family']==family]
+                if any(r['status']=='completed' for r in requests_for_model):
+                    unavailable[family]=0
+                    continue
+                unavailable[family]+=1
+                if unavailable[family]>=5 or any(r.get('http_status') in {401,402,403} for r in requests_for_model):
+                    save(folder/'provider_stop.json',{'family':family,'candidate_id':cid,'index':index,
+                        'consecutive_failures':unavailable[family]})
+                    raise RuntimeError('Provider unavailable: '+family+'; stopping before further charges')
+            if fallback_id and not switched and group['method'] not in {'single','all_keep','rules'}:
+                failures=[r for r in recent if r['model_family']=='tencent_auto' and
+                    r['status'] in {'failed','outcome_unknown'} and
+                    (r.get('http_status') in {401,402,403,404,408,429,500,502,503,504}
+                     or any(x in str(r.get('error_type','')).lower() for x in ('timeout','connection','connecterror','protocol','readerror')))]
+                if failures and not any(r['model_family']=='tencent_auto' and r['status']=='completed' for r in recent):
+                    effective=switch_provider(group,folder,cid,failures[-1])
         predictions=[]
         for original in candidates:
             cid=original['candidate_id'];current=repository.get_revision(cid);result=results.get(cid,{})
@@ -332,16 +396,15 @@ def run_experiment(spec,candidates,documents,base_release,output,config,*,servic
             rounds=(audit_record or {}).get('rounds',[])
             selected=next((r for r in rounds if r['proposal_digest']==result.get('selected_proposal_digest')),None)
             anchors=result.get('evidence_anchors') or (selected or (rounds[-1] if rounds else {})).get('evidence_bundle',{}).get('items',[])
-            consensus=result.get('admission_consensus') or result.get('consensus') or {}
-            verdict=consensus.get('result') if isinstance(consensus,dict) else None
-            overall=(result.get('consensus') or {}).get('result')
-            prediction=result.get('predicted_decision') or ('accept' if verdict=='accept_consensus' else 'reject' if overall=='reject_consensus' else 'defer')
-            if result.get('research_operation'):
-                prediction={'accept':'accept','discard':'reject','revise':'defer','manual_review':'defer'}[result['research_operation']]
+            route=result.get('shadow_decision') or result.get('decision')
+            prediction=result.get('predicted_decision') or {'auto_accept':'accept','auto_reject':'reject'}.get(route,'defer')
+            if current!=review_copy(original):
+                raise RuntimeError('fixed candidate changed during review')
             status=result.get('status','completed')
             if status not in {'timeout','interrupted','paused','failed','cancelled'}: status='completed'
+            if cid in errors or status!='completed': prediction='defer'
             predictions.append({'candidate_id':cid,'revision':original['revision'],'candidate_content_hash':sha256_json(original),
-                'candidate':original,'final_candidate':current,'final_revision':current['revision'],'decision':result.get('decision','manual_review'),
+                'candidate':original,'final_candidate':original,'final_revision':current['revision'],'decision':result.get('decision','manual_review'),
                 'predicted_decision':prediction,'decision_is_official_admission':False,
                 **({k:result.get(k) for k in ('research_operation','research_operation_basis','weight_snapshot')} if result.get('research_operation') else {}),
                 'status':'failed' if cid in errors else status,'error':errors.get(cid),'audit_id':result.get('audit_id'),
@@ -352,9 +415,9 @@ def run_experiment(spec,candidates,documents,base_release,output,config,*,servic
                 'configured_strategy':group['method'],'executed_strategy':(audit_record or {}).get('context',{}).get('executed_strategy',group['method'])})
         requests=meter.snapshot()
         save(folder/'predictions.json',predictions);save(folder/'extensions.json',extensions);save(folder/'requests.json',requests)
-        summary={'id':group['id'],'method':group['method'],'ontology_mode':group.get('ontology_mode','fixed'),'ablations':group.get('ablations',[]),
-            'population_hash':manifest['manifest_hash'],'initial_release_id':base.manifest['release_id'],'final_release_id':catalog.current().manifest['release_id'],
-            'memory_scope_hash':scope_hash(scope),'seeded_training_cases':seeded,'limits':limits,'runtime_seconds':time.monotonic()-started,
+        summary={'id':group['id'],'method':group['method'],'ontology_mode':'open','ablations':group.get('ablations',[]),
+            'population_hash':manifest['manifest_hash'],'initial_release_id':None,'final_release_id':None,
+            'memory_scope_hash':scope_hash(scope),'seeded_training_cases':0,'limits':limits,'runtime_seconds':time.monotonic()-started,
             'completed':sum(p['status']=='completed' for p in predictions),'failed':sum(p['status']=='failed' for p in predictions),
             'status_counts':dict(Counter(p['status'] for p in predictions)),'usage':usage_metrics(requests,spec.get('prices')),
             'formal_admission_count':sum(len(repository.current_admitted_contributions(c['candidate_id'])['desired']) for c in candidates)}
@@ -372,20 +435,66 @@ def run_experiment(spec,candidates,documents,base_release,output,config,*,servic
     return report
 
 
+def sample_inputs(directory):
+    """Read only frozen originals and source indexes. Never open the label CSV."""
+    from document.hierarchy_index import load_document_index
+    directory=Path(directory)
+    meta=json.loads((directory/'清单.json').read_text(encoding='utf-8-sig'))
+    source=directory/'候选原始版本.jsonl'
+    if hashlib.sha256(source.read_bytes()).hexdigest()!=meta['files_sha256'][source.name]:
+        raise ValueError('original candidate file changed')
+    rows=[json.loads(line) for line in source.read_text(encoding='utf-8-sig').splitlines() if line.strip()]
+    if not rows or len(rows)!=meta['sample_count'] or len({r['sample_id'] for r in rows})!=len(rows):
+        raise ValueError('sample count or identity mismatch')
+    originals=[]
+    for row in rows:
+        candidate=row['original_candidate']
+        if sha256_json(candidate)!=row['input_hash'] or candidate['revision']!=1:
+            raise ValueError('changed original candidate '+row['sample_id'])
+        originals.append(candidate)
+    documents=[]
+    for book in meta['books']:
+        path=Path(book['canonical_index_path'])
+        if hashlib.sha256(path.read_bytes()).hexdigest()!=book['canonical_index_sha256']:
+            raise ValueError('source index changed for '+book['book'])
+        documents.append(load_document_index(path,require_verified=True))
+    manifest=freeze_manifest(originals,run_id=meta['dataset_version'],settings={
+        'formal_freeze':meta.get('formal_freeze',False),'originals_sha256':meta['files_sha256'][source.name],
+        'development_exclusions_complete':meta.get('development_exclusions_complete',False)})
+    return originals,documents,manifest
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--spec',required=True);parser.add_argument('--candidates',required=True);parser.add_argument('--documents',required=True)
-    parser.add_argument('--initial-release',required=True);parser.add_argument('--config',required=True);parser.add_argument('--output',required=True)
-    parser.add_argument('--manifest');parser.add_argument('--training-memory')
+    parser.add_argument('--spec',required=True)
+    parser.add_argument('--sample-dir',help='Experiment A directory with original JSONL and source index manifest')
+    parser.add_argument('--candidates')
+    parser.add_argument('--documents')
+    parser.add_argument('--initial-release',help='Deprecated and ignored in open review')
+    parser.add_argument('--config',default='config/review_agent.json')
+    parser.add_argument('--output')
+    parser.add_argument('--resume-b1',help='Completed B1 prefix from a stopped experiment directory')
+    parser.add_argument('--preflight',action='store_true',help='Verify inputs and model settings without calling providers')
+    parser.add_argument('--manifest')
     parser.add_argument('--development-candidates',help='Frozen development candidates used to detect test leakage')
     args=parser.parse_args()
-    def read(path): return json.loads(Path(path).read_text(encoding='utf-8'))
-    from document.hierarchy_index import load_document_index
-    documents=[load_document_index(p,require_verified=True) for p in read(args.documents)]
-    result=run_experiment(read(args.spec),read(args.candidates),documents,args.initial_release,args.output,read(args.config),
-        manifest=read(args.manifest) if args.manifest else None,memory_cases=read(args.training_memory) if args.training_memory else None,
+    if not args.preflight and not args.output: parser.error('--output required for execution')
+    def read(path): return json.loads(Path(path).read_text(encoding='utf-8-sig'))
+    if args.sample_dir:
+        if args.candidates or args.documents or args.manifest:
+            parser.error('sample directory already supplies candidates, documents and manifest')
+        candidates,documents,manifest=sample_inputs(args.sample_dir)
+    else:
+        if not args.candidates or not args.documents:
+            parser.error('supply --sample-dir or both --candidates and --documents')
+        from document.hierarchy_index import load_document_index
+        documents=[load_document_index(p,require_verified=True) for p in read(args.documents)]
+        candidates=read(args.candidates)
+        manifest=read(args.manifest) if args.manifest else None
+    result=run_experiment(read(args.spec),candidates,documents,output=args.output,config=read(args.config),
+        manifest=manifest,preflight=args.preflight,resume_b1=args.resume_b1,
         development_candidates=read(args.development_candidates) if args.development_candidates else None)
-    print(json.dumps({'output':args.output,'groups':len(result['groups']),'quality_evaluated':False}))
+    print(json.dumps(result if args.preflight else {'output':args.output,'groups':len(result['groups']),'quality_evaluated':False}))
 
 
 if __name__=='__main__': main()

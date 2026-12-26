@@ -29,11 +29,38 @@ RESULT_FIELDS = (
     "uncertain_candidates",
 )
 
-RELATION_ALIASES = {}
+RELATION_ALIASES = {
+    "包括": "包含",
+    "含有": "包含",
+    "涵盖": "包含",
+    "内含": "包含",
+    "由...组成": "组成",
+    "属于一种": "属于",
+    "是一种": "属于",
+    "为...的一种": "属于",
+    "归类为": "属于",
+    "依赖于": "依赖",
+    "应用于": "用于",
+    "适用于": "用于",
+    "用来": "用于",
+    "实现为": "实现",
+    "实现了": "实现",
+    "引起": "导致",
+    "造成": "导致",
+    "引发": "导致",
+    "决定了": "决定",
+    "定义为": "定义",
+    "转化为": "转换为",
+    "映射为": "映射到",
+}
 
 MODULE_CLASS_HINTS = {}
 
-INSTANCE_PATTERNS = (re.compile(r"^(?:实例|样本|编号|序号|instance|sample|serial(?: number)?|No\.)[：:\s]+\S+", re.IGNORECASE),)
+INSTANCE_PATTERNS = (
+    re.compile(r"^(?:实例|样本|编号|序号|instance|sample|serial(?: number)?)[：:\s]+\S+|^No\.\s*\d", re.IGNORECASE),
+    re.compile(r"^(?:例|示例|图|表|式|公式|习题|练习|思考题|算法)\s*\(?\d+(?:[.\-]\d+)*(?=$|[\s:：、.，,)）-])"),
+    re.compile(r"^(?:Figure|Fig\.|Table|Eq\.|Example|Algorithm)\s*\(?\d+(?:[.\-]\d+)*(?=$|[\s:：、.，,)）-])", re.IGNORECASE),
+)
 
 
 def now_iso():
@@ -172,15 +199,31 @@ def canonical_relation_name(value):
     if not value:
         return None
     normalized = normalize_name(value)
-    for alias, canonical in RELATION_ALIASES.items():
-        if normalize_name(alias) == normalized:
-            return canonical
-    return value
+    return RELATION_ALIASES.get(normalized, value)
 
 
 def is_instance_like(name):
-    text = str(name or "")
+    text = str(name or "").strip().replace("（", "(")
     return any(pattern.search(text) for pattern in INSTANCE_PATTERNS)
+
+
+def candidate_evidence_rows(item):
+    """Yield source observations from the canonical candidate and its duplicates."""
+    pending = [item]
+    while pending:
+        current = pending.pop()
+        yield current
+        pending.extend(duplicate for duplicate in current.get("merged_duplicates") or []
+                       if isinstance(duplicate, dict))
+
+
+def evidence_chunk_ids(rows):
+    chunks = set()
+    for row in rows:
+        chunks.update(str(chunk) for chunk in (row.get("support_chunk_ids") or []) if chunk)
+        chunks.update(str(piece["chunk_id"]) for piece in row.get("evidence") or []
+                      if isinstance(piece, dict) and piece.get("chunk_id"))
+    return chunks
 
 
 def merge_duplicate_candidates(candidates):
@@ -226,11 +269,18 @@ def merge_duplicate_candidates(candidates):
                     "confidence": item_confidence(item),
                     "source_module": item.get("source_module"),
                     "evidence": item.get("evidence", []),
+                    "merged_duplicates": item.get("merged_duplicates", []),
+                    "support_chunk_ids": item.get("support_chunk_ids", []),
                 }
             )
             if item_confidence(item) > item_confidence(previous):
                 previous["confidence"] = item_confidence(item)
             previous.setdefault("normalization", {})["duplicate_role"] = "canonical"
+    for items in result.values():
+        for item in items:
+            chunk_ids = evidence_chunk_ids(candidate_evidence_rows(item))
+            item["support_chunk_ids"] = sorted(chunk_ids)
+            item["support_chunk_count"] = len(chunk_ids)
     return result
 
 
@@ -286,6 +336,8 @@ def normalize_relations_and_constraints(candidates, ontology):
                 continue
             raw_name = relation_label(item)
             canonical = canonical_relation_name(raw_name)
+            if raw_name and canonical != raw_name:
+                item["aliases"] = sorted(set((item.get("aliases") or []) + [raw_name]))
             if section == "candidate_object_properties":
                 item["name"] = canonical
                 item["normalized_name"] = canonical
@@ -526,10 +578,11 @@ def build_normalized_ontology(base_ontology, candidates, corpus_role, allow_new_
     return ontology
 
 
-def export_formal_schema(base_ontology, candidates, *, source_chunks=(), allow_new_concepts=True):
+def export_formal_schema(base_ontology, candidates, *, source_chunks=(), allow_new_concepts=True, pruning_options=None):
     """Export the completed build for deterministic lint and automatic publication."""
     from .auto_publish import export_project_schema
-    return export_project_schema(base_ontology, candidates, source_chunks=source_chunks, allow_new_concepts=allow_new_concepts)
+    return export_project_schema(base_ontology, candidates, source_chunks=source_chunks,
+                                 allow_new_concepts=allow_new_concepts, pruning_options=pruning_options)
 
 
 def normalize_candidate_data(

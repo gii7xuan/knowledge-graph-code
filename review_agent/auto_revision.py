@@ -181,7 +181,19 @@ def model_task(repository, client, candidate, task_id, kind, payload, budget, *,
     return result
 
 
-def execute_auto_revision(service, payload):
+def recheck_config(config, candidate):
+    """Use the same deterministic policy for inline and standalone rechecks."""
+    effective = {**config,
+        'planner': {**(config.get('planner') or {}), 'enabled': False, 'strategy': 'deterministic'},
+        'prefilter': {'enabled': False}, 'batch_review': {'enabled': False}}
+    if (candidate.get('revision_provenance') or {}).get('source_only'):
+        for key in ('ontology_guard', 'ontology_alignment', 'mapping_preflight',
+                    'ontology_extension', 'synonym_normalization'):
+            effective[key] = {**(effective.get(key) or {}), 'enabled': False}
+    return effective
+
+
+def execute_auto_revision(service, payload, *, inline_recheck_job_id=None, inline_batch_binding=None):
     from .revision_service import RevisionService
     from .admission import load_admission_artifacts
     from .case_budget import CaseBudget
@@ -190,9 +202,11 @@ def execute_auto_revision(service, payload):
     source_only = (service.config.get('ontology_guard') or {}).get('enabled') is False
     if payload.get('_job_id') and payload.get('_job_lease_token'):
         from .repository import ReviewRepository
-        repository = ReviewRepository(repository.database_path)
+        repository = ReviewRepository(repository.database_path, busy_timeout_ms=repository.busy_timeout_ms)
         repository.job_lease_binding = {'job_id':payload['_job_id'],'owner':payload['_job_owner'],
                                         'lease_token':payload['_job_lease_token']}
+        repository.parent_job_lease_binding = inline_batch_binding
+        repository.request_pool_endpoint = getattr(service.repository, 'request_pool_endpoint', None)
     task = repository.auto_revision_task(payload['task_id'])
     if payload.get('parent_audit_id') and payload['parent_audit_id']!=task['parent_audit_id']:
         return {'status':'superseded_by_newer_audit','task_id':task['task_id']}
@@ -296,10 +310,15 @@ def execute_auto_revision(service, payload):
                                             draft_id=draft['draft_id'], draft_hash=draft['draft_hash'],parent_audit_id=task['parent_audit_id'])
         return revision.apply(draft['draft_id'], draft['draft_hash'], trigger_source='auto_revise',
                               parent_audit_id=task['parent_audit_id'], parent_task_id=task['task_id'],
-                              skip_approval_check=direct_apply)
+                              skip_approval_check=direct_apply,
+                              **({'inline_recheck_job_id': inline_recheck_job_id,
+                                  'inline_batch_binding': inline_batch_binding} if inline_recheck_job_id else {}))
     except Exception as exc:
         if getattr(exc, 'abort_source_dispatch', False):
             raise
+        from .execution import AuditPaused
+        if isinstance(exc, AuditPaused):
+            return {'status': 'paused', 'paused': True, 'pause_reason': exc.vote}
         return repository.escalate_failed_revision_to_manual_review(candidate['candidate_id'], candidate['revision'],
             task['baseline_row_version'], task['task_id'], ['AUTO_REVISE_UNRESOLVED'], {'error': str(exc)})
 
@@ -350,11 +369,17 @@ def recover_auto_reviews(repository, *, stale_seconds=300, max_attempts=3):
     """Repair handoff jobs and escalate abandoned authoritative child reviews."""
     repaired = []
     with repository.transaction(immediate=True) as c:
-        rows = c.execute("SELECT * FROM auto_revision_tasks WHERE status LIKE 'auto_revision_%' AND updated_epoch<?",
-                         (time.time() - stale_seconds,)).fetchall()
+        rows = c.execute("""SELECT t.*, batch.status AS inline_batch_status FROM auto_revision_tasks t
+            LEFT JOIN audit_runs a ON a.audit_id=t.parent_audit_id
+            LEFT JOIN jobs batch ON batch.job_id=json_extract(a.context_json,'$.job_id')
+                AND json_extract(a.context_json,'$.inline_revision_owner') IS NOT NULL
+            WHERE t.status LIKE 'auto_revision_%' AND t.updated_epoch<?""",
+            (time.time() - stale_seconds,)).fetchall()
         exhausted = []
         for row in rows:
             if repository._reconcile_auto_revision_application(c,row):
+                continue
+            if row['inline_batch_status'] in {'paused', 'queued'}:
                 continue
             live = c.execute("SELECT 1 FROM jobs WHERE job_type='auto_revise' AND json_extract(payload_json,'$.task_id')=? AND status='running' AND lease_expires_at>?",
                              (row['task_id'], datetime.now(timezone.utc).isoformat().replace('+00:00','Z'))).fetchone()
@@ -364,6 +389,8 @@ def recover_auto_reviews(repository, *, stale_seconds=300, max_attempts=3):
                 exhausted.append(dict(row))
             else:
                 job = repository.enqueue_job_in_transaction(c, 'auto_revise', {'task_id': row['task_id'], 'mode': 'active','parent_audit_id':row['parent_audit_id']})
+                if row['inline_batch_status'] in {'completed', 'failed', 'cancelled'}:
+                    c.execute("UPDATE jobs SET status='queued' WHERE job_id=? AND status='paused'", (job,))
                 c.execute('UPDATE auto_revision_tasks SET attempts=attempts+1,updated_epoch=? WHERE task_id=?', (time.time(), row['task_id']))
                 repaired.append(job)
     with repository.connect() as c:
@@ -372,6 +399,7 @@ def recover_auto_reviews(repository, *, stale_seconds=300, max_attempts=3):
         dispatch_failures=c.execute("""SELECT t.candidate_id,t.applied_revision,j.job_id,j.created_at,j.payload_json
             FROM auto_revision_tasks t JOIN jobs j ON j.job_id=t.recheck_task_id
             WHERE t.status='applied' AND j.status IN ('failed','paused','cancelled','completed')
+            AND COALESCE(json_extract(t.result_json,'$.inline_requeued'),0)=0
             AND julianday(j.created_at)<julianday(?) AND NOT EXISTS(SELECT 1 FROM audit_runs a
                 WHERE a.candidate_id=t.candidate_id AND a.revision=t.applied_revision AND a.mode='active')""",
             (datetime.fromtimestamp(time.time()-stale_seconds,timezone.utc).isoformat().replace('+00:00','Z'),)).fetchall()
@@ -395,4 +423,39 @@ def recover_auto_reviews(repository, *, stale_seconds=300, max_attempts=3):
         if record_failed_recheck_dispatch(repository,failed['candidate_id'],failed['applied_revision'],audit_id,
                 payload['recheck_baseline_row_version'],failed['created_at']):
             escalate_recheck_failure(repository,failed['candidate_id'],audit_id)
+    repaired.extend(recover_inline_rechecks(repository, stale_seconds))
     return {'repaired_jobs': repaired}
+
+
+def recover_inline_rechecks(repository, stale_seconds):
+    """Restore the durable handoff if the owning batch exits before dispatch."""
+    from .repository import utc_now
+
+    cutoff = time.time() - stale_seconds
+    with repository.transaction(immediate=True) as c:
+        rows = c.execute("""SELECT t.*, cand.run_id FROM auto_revision_tasks t
+            JOIN candidates cand USING(candidate_id)
+            LEFT JOIN jobs j ON j.job_id=t.recheck_task_id
+            WHERE t.status='applied' AND t.updated_epoch<=?
+              AND json_extract(t.result_json,'$.inline_requeued')=1
+              AND cand.current_revision=t.applied_revision AND cand.human_status='pending'
+              AND cand.row_version=json_extract(t.result_json,'$.recheck_baseline_row_version')
+              AND (j.job_id IS NULL OR j.status IN ('completed','failed','cancelled')
+                   OR (j.status='running' AND j.lease_expires_at<=?))
+              AND NOT EXISTS (SELECT 1 FROM audit_runs a WHERE a.candidate_id=t.candidate_id
+                  AND a.revision=t.applied_revision AND a.mode='active' AND a.status!='interrupted')""",
+            (cutoff, utc_now())).fetchall()
+        repaired = []
+        for row in rows:
+            receipt = json.loads(row['result_json'])
+            job_id = repository.enqueue_job_in_transaction(c, 'audit', {
+                'run_id': row['run_id'], 'candidate_ids': [row['candidate_id']],
+                'revision_draft_id': row['draft_id'], 'force': False, 'auto_recheck': True, 'mode': 'active',
+                'target_revision': row['applied_revision'],
+                'recheck_baseline_row_version': receipt['recheck_baseline_row_version'],
+                'parent_task_id': row['task_id'], 'parent_audit_id': row['parent_audit_id'],
+            })
+            c.execute('UPDATE auto_revision_tasks SET recheck_task_id=?,result_json=? WHERE task_id=?',
+                      (job_id, json.dumps({**receipt, 'inline_requeued': False, 'reaudit_job_id': job_id}), row['task_id']))
+            repaired.append(job_id)
+        return repaired

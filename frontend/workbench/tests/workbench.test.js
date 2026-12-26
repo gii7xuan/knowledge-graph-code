@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { duration, percent, extractionMetrics, queryString } from '../src/workbench.js';
+import { auditProgressLabel, duration, percent, extractionMetrics, queryString } from '../src/workbench.js';
 import { api, post, uploadFile, previewBookImport, uploadBookImport } from '../src/api.js';
 
 test('progress and ETA handle zero throughput, real zero ETA and finished jobs', () => {
@@ -16,6 +16,13 @@ test('progress and ETA handle zero throughput, real zero ETA and finished jobs',
   assert.equal(experiment.avg_triplets_per_chunk, '6.0');
   assert.equal(duration(null), '—');
   assert.equal(duration(3661), '01:01:01');
+});
+
+test('audit progress identifies revision and recheck inside the running batch', () => {
+  assert.equal(auditProgressLabel({ status: 'running', progress: { phase: 'auto_revision' } }), '正在自动修订候选');
+  const progress = { phase: 'candidate_review', auto_revised_requeued: 2 };
+  assert.equal(auditProgressLabel({ status: 'running', progress }), '正在复审修订版本');
+  assert.equal(auditProgressLabel({ status: 'completed', progress }), '已完成');
 });
 
 test('book import sends all parts with the reviewed title and order as one request', async () => {
